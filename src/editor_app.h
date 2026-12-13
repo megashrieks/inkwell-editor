@@ -310,7 +310,7 @@ inline Node* WordCount(Ui& ui, const WordCountProps& p) {
   if (!counts) return nullptr;
   app->count_label.clear();
   append_words(app->count_label, counts->words);
-  return ui.text("shrink-0", ui.str(app->count_label.str()))->test_id("editor-words");
+  return ui.text("shrink-0 tabular-nums", ui.str(app->count_label.str()))->test_id("editor-words");
 }
 
 // The status line: the save ("Saving", "Saved", a failure), the word count, then the file's front
@@ -323,7 +323,7 @@ inline Node* status_line(Ui& ui, App* app, bool dirty) {
   else if (dirty) text = "Unsaved";
   else if (app->on_disk) text = "Saved";
   return ui
-      .div("flex h-6 shrink-0 items-center gap-3 border-t px-3 text-xs text-muted-foreground",
+      .div("flex h-6 shrink-0 items-center gap-3 border-t border-border bg-background px-3 text-xs text-muted-foreground",
            ui.text("min-w-0 flex-1 truncate", text)->role("status")->test_id("editor-status"),
            ui.c(WordCount, WordCountProps{.app = app}), app->front.len() ? ui.text("shrink-0", "Front matter") : nullptr,
            app->crlf ? ui.text("shrink-0", "CRLF") : nullptr, app->bom ? ui.text("shrink-0", "UTF-8 BOM") : nullptr)
@@ -454,11 +454,13 @@ inline constexpr Str kOutlineIndent[] = {"pl-[10px]", "pl-[22px]", "pl-[34px]", 
 inline Node* OutlineItem(Ui& ui, const OutlineItemProps& p) {
   App* app = p.app;
   Document* doc = ui.document();
-  const Str state = p.active ? Str("border-primary font-medium text-primary")
-                             : Str("border-border text-muted-foreground hover:text-foreground");
+  const Str state = p.active ? Str("border-primary-text font-medium text-primary-text")
+                             : Str("border-border text-muted-foreground hover:bg-primary-text/10 hover:text-primary-text");
   const Str indent = kOutlineIndent[min(p.depth, (u32)IW_COUNT(kOutlineIndent) - 1)];
   Node* entry = ui.el(Tag::Button,
-                      ui.fmt("flex w-full shrink-0 border-l-2 py-1 pr-2 outline-none focus-visible:bg-accent %.*s %.*s",
+                      ui.fmt("flex w-full shrink-0 cursor-pointer rounded-none border-l-2 py-1 pr-2 text-sm "
+                             "transition-colors outline-none focus-visible:bg-primary-text/10 "
+                             "focus-visible:text-primary-text %.*s %.*s",
                              (int)state.len(), state.ptr, (int)indent.len(), indent.ptr),
                       ui.text("min-w-0 truncate", p.text))
                     ->on_click([app, doc, index = p.index, popover = (u32)p.popover] {
@@ -611,18 +613,22 @@ inline Node* SuggestMenu(Ui& ui, const SuggestMenuProps& p) {
   Node** rows = ui.alloc<Node*>(n);
   for (u32 i = 0; i < n; ++i) {
     const MenuItem& item = app->menu_list[i];
-    rows[i] = ui.div("flex shrink-0 items-center gap-2 rounded-sm px-2 py-1.5 aria-selected:bg-accent "
-                     "aria-selected:text-accent-foreground",
-                     ui.icon("size-4 shrink-0 text-muted-foreground", item.icon), ui.text("min-w-0 truncate", ui.str(item.label)))
+    const bool selected = i == marked;
+    rows[i] = ui.div("flex shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1.5 text-sm select-none "
+                     "hover:bg-primary-text/10 hover:text-primary-text "
+                     "aria-selected:bg-primary-text/10 aria-selected:text-primary-text",
+                     ui.icon(selected ? Str("size-4 shrink-0 text-primary-text") : Str("size-4 shrink-0 text-muted-foreground"),
+                             item.icon),
+                     ui.text("min-w-0 truncate", ui.str(item.label)))
                   ->role("option")
-                  ->attr("aria-selected", i == marked ? Str("true") : Str("false"))
+                  ->attr("aria-selected", selected ? Str("true") : Str("false"))
                   // The focus stays in the document.
                   ->on_pointer_down([](Event& e) { e.prevent_default(); })
                   ->on_click([app, index = (usize)i] { menu_click(app, (u32)index); })
                   ->key(i);
   }
-  return ui.div("absolute bottom-2 left-10 z-10 flex max-h-72 w-72 flex-col overflow-y-auto rounded-md border "
-                "bg-popover p-1 text-popover-foreground shadow-md",
+  return ui.div("absolute bottom-2 left-10 z-10 flex max-h-72 w-72 flex-col overflow-y-auto rounded-none border "
+                "border-border bg-popover p-1 text-popover-foreground shadow-lg",
                 Slice<Node*>(rows, n))
       ->role("listbox")
       ->aria("label", kMenuLabels[(u32)kind])
@@ -673,7 +679,7 @@ inline Node* FindBar(Ui& ui, const FindBarProps& p) {
         // The focus stays in the field.
         ->on_pointer_down([](Event& e) { e.prevent_default(); });
   };
-  Node* field = Input(ui, InputProps{.classes = "h-7 w-48",
+  Node* field = Input(ui, InputProps{.classes = "h-7 w-48 border-border",
                                      .placeholder = "Find",
                                      .default_value = ui.str(app->find_query.str()),
                                      .on_input = [app](Event& e) { find_set_query(app, e.text); }})
@@ -692,10 +698,10 @@ inline Node* FindBar(Ui& ui, const FindBarProps& p) {
                       }
                     });
   return ui
-      .div(p.outline ? Str("absolute top-2 right-10 z-20 flex items-center gap-1 rounded-md border bg-popover p-1 "
-                           "text-popover-foreground shadow-md min-[900px]:right-[264px]")
-                     : Str("absolute top-2 right-10 z-20 flex items-center gap-1 rounded-md border bg-popover p-1 "
-                           "text-popover-foreground shadow-md"),
+      .div(p.outline ? Str("absolute top-2 right-10 z-20 flex items-center gap-1 rounded-none border border-border "
+                           "bg-popover p-1 text-popover-foreground shadow-lg min-[900px]:right-[264px]")
+                     : Str("absolute top-2 right-10 z-20 flex items-center gap-1 rounded-none border border-border "
+                           "bg-popover p-1 text-popover-foreground shadow-lg"),
            field,
            ui.text("min-w-20 px-1 text-xs text-muted-foreground tabular-nums", ui.str(app->find_label.str()))
                ->role("status")
@@ -758,7 +764,7 @@ inline Node* LinkBar(Ui& ui, const LinkBarProps& p) {
   const model::LinkState* ls = model::link_state(*state);
   const model::MarkType* type = state->schema()->mark_type("link");
   const bool linked = type && ls->from < ls->to && state->doc->range_has_mark(ls->from, ls->to, type);
-  Node* field = Input(ui, InputProps{.classes = "h-7 w-72",
+  Node* field = Input(ui, InputProps{.classes = "h-7 w-72 border-border",
                                      .placeholder = "Paste or type a link",
                                      .default_value = ui.str(app->link_text.str()),
                                      .invalid = app->link_refused,
@@ -795,8 +801,8 @@ inline Node* LinkBar(Ui& ui, const LinkBarProps& p) {
                               ->test_id("editor-link-remove")
                         : nullptr;
   return ui
-      .div("absolute bottom-2 left-10 z-20 flex items-center gap-1 rounded-md border bg-popover p-1 "
-           "text-popover-foreground shadow-md",
+      .div("absolute bottom-2 left-10 z-20 flex items-center gap-1 rounded-none border border-border bg-popover p-1 "
+           "text-popover-foreground shadow-lg",
            ui.icon("mx-1 size-4 shrink-0 text-muted-foreground", icons::Link), field, remove)
       ->role("group")
       ->aria("label", "Edit link")
@@ -844,7 +850,7 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
                     e.prevent_default();
                     focus_document(app, doc, true);
                   });
-  Node* dot = dirty ? ui.div("size-2 shrink-0 rounded-full bg-muted-foreground")
+  Node* dot = dirty ? ui.div("size-2 shrink-0 rounded-full bg-primary-text group-data-[active=false]/titlebar:bg-muted-foreground")
                           ->role("img")
                           ->aria("label", "Unsaved changes")
                           ->test_id("editor-dirty")

@@ -501,18 +501,24 @@ TEST(editor_app_outline_nests_the_headings) {
     EXPECT_EQ(f.s.box(items[i]->first).x0, x[i]);
   }
   EXPECT_EQ(marked(f.s).str(), "A");
-  // The marked entry in the primary color, its text and its 2 px bar (#176557 in the light theme);
-  // the others in the muted text (#506257).
-  EXPECT_EQ(items[0]->style->text.color, rgb(0x176557));
-  EXPECT_EQ(items[0]->style->border_color[ui::SideLeft], rgb(0x176557));
+  // The marked entry in the primary-text color, its text and its 2 px bar (#2563EB in the light
+  // theme, #60A5FA in dark); the others in the muted text (#64646D light, #A1A1AA dark).
+  EXPECT_EQ(items[0]->style->text.color, rgb(0x2563EB));
+  EXPECT_EQ(items[0]->style->border_color[ui::SideLeft], rgb(0x2563EB));
   EXPECT_EQ(items[0]->style->layout.border[ui::SideLeft], 2.0f);
-  EXPECT_EQ(items[1]->style->text.color, rgb(0x506257));
+  EXPECT_EQ(items[0]->style->radius[0], 0.0f);
+  EXPECT_EQ(items[1]->style->text.color, rgb(0x64646D));
+  f.s.rt.theme.set_mode(ui::ThemeMode::Dark);
+  f.s.act();
+  EXPECT_EQ(items[0]->style->text.color, rgb(0x60A5FA));
+  EXPECT_EQ(items[0]->style->border_color[ui::SideLeft], rgb(0x60A5FA));
+  EXPECT_EQ(items[1]->style->text.color, rgb(0xA1A1AA));
   Element* button = f.s.get_by_role(Role::Button, "On this page");
   REQUIRE(button);
   EXPECT_EQ(button->style->layout.display, ui::Display::None);
 }
 
-// Below 900 px the outline is a button at the window's top right (x 764 to 792 at 800 px) that
+// Below 900 px the outline is a button at the window's top right (x 768 to 792 at 800 px) that
 // opens it in a popover. An entry's click closes the popover and gives the document the focus with
 // the caret at the start of the heading: X then types "XC".
 TEST(editor_app_outline_popover_below_900_px) {
@@ -528,7 +534,7 @@ TEST(editor_app_outline_popover_below_900_px) {
   Element* button = f.s.get_by_role(Role::Button, "On this page");
   REQUIRE(button);
   const Rect b = f.s.box(button);
-  EXPECT_EQ(b.x0, 764.0f);
+  EXPECT_EQ(b.x0, 768.0f);
   EXPECT_EQ(b.x1, 792.0f);
   EXPECT(!f.s.query_by_role(Role::Dialog));
   f.s.click(button);
@@ -2843,8 +2849,16 @@ TEST(editor_app_screenshot_routes) {
     if (name == "") {
       EXPECT_EQ(marked(s).str(), "Release notes");
       EXPECT_EQ(s.within(s.get_by_test_id("editor-outline")).query_all_by_role(Role::Button).len, 6u);
+    } else if (name == "dirty") {
+      Element* dot = s.get_by_test_id("editor-dirty");
+      REQUIRE(dot);
+      EXPECT(dot->style->radius[0] > 0.0f);
     } else if (name == "mention") {
       EXPECT_EQ(menu_rows(s).str(), "[Dana Whitfield]|Dario Costa");
+      Element* menu = s.get_by_test_id("editor-menu");
+      REQUIRE(menu && menu->first);
+      EXPECT_EQ(menu->style->radius[0], 0.0f);
+      EXPECT_EQ(menu->first->style->radius[0], 0.0f);
     } else if (name == "slash") {
       const String rows = menu_rows(s);
       u32 bars = 0;
@@ -2853,9 +2867,11 @@ TEST(editor_app_screenshot_routes) {
     } else if (name == "link") {
       REQUIRE(link_field(s));
       EXPECT(link_field(s)->text == Str("example.com"));
+      EXPECT_EQ(s.get_by_test_id("editor-link")->style->radius[0], 0.0f);
     } else if (name == "find") {
       const String count = find_count(s);
       EXPECTF(count.str() == Str("1 of 28"), "%s", count.c_str());
+      EXPECT_EQ(s.get_by_test_id("editor-find")->style->radius[0], 0.0f);
     } else if (name == "close") {
       REQUIRE(s.query_by_role(Role::AlertDialog));
       EXPECT(s.query_by_text("Save changes to Notes.md?"));
