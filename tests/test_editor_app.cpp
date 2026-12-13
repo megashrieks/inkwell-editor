@@ -574,7 +574,11 @@ TEST(editor_app_outline_marks_the_heading_at_the_top) {
   f.s.act();
   EXPECT_EQ(ed.scroll_offset(), ed.block_top(2000));
   EXPECT_EQ(marked(f.s).str(), "Part 10");
-  constexpr f64 kWheelStep = IW_OS_MACOS ? 40.0 : 100.0;
+#if IW_OS_MACOS
+  constexpr f64 kWheelStep = 40.0;
+#else
+  constexpr f64 kWheelStep = 100.0;
+#endif
   f.s.wheel(document_box(f.s), {0, 1});
   EXPECT_EQ(ed.scroll_offset(), ed.block_top(2000) - kWheelStep);
   EXPECT_EQ(marked(f.s).str(), "Part 9");

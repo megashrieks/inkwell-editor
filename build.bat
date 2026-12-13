@@ -25,27 +25,26 @@ if defined TESTS_ONLY call :test_args %*
 
 if not defined INKWELL_DIR set "INKWELL_DIR=deps\inkwell"
 for %%i in ("%INKWELL_DIR%") do set "INKWELL_ABS=%%~fi"
-if not exist "%INKWELL_ABS%\src\inkwell.cpp" (
-  echo error: Inkwell library not found at "%INKWELL_ABS%" ^(missing src\inkwell.cpp^).
-  echo Set INKWELL_DIR to a valid Inkwell checkout or place it at deps\inkwell.
-  exit /b 1
-)
+if exist "%INKWELL_ABS%\src\inkwell.cpp" goto :inkwell_ok
+echo error: Inkwell library not found at "%INKWELL_ABS%" ^(missing src\inkwell.cpp^).
+echo Set INKWELL_DIR to a valid Inkwell checkout or place it at deps\inkwell.
+exit /b 1
+:inkwell_ok
 
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-if not defined VCToolsInstallDir (
-  set VSDIR=
-  for /f "usebackq delims=" %%i in (`"!VSWHERE!" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
-  if not defined VSDIR for /f "usebackq delims=" %%i in (`"!VSWHERE!" -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
-  if not defined VSDIR (
-    echo error: Visual Studio C++ build tools not found
-    exit /b 1
-  )
-  call "!VSDIR!\VC\Auxiliary\Build\vcvars64.bat" >nul 2>nul
-  if not defined VCToolsInstallDir (
-    echo error: vcvars64.bat failed
-    exit /b 1
-  )
-)
+if defined VCToolsInstallDir goto :vs_ok
+set VSDIR=
+for /f "usebackq delims=" %%i in (`"!VSWHERE!" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+if not defined VSDIR for /f "usebackq delims=" %%i in (`"!VSWHERE!" -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+if defined VSDIR goto :vs_found
+echo error: Visual Studio C++ build tools not found
+exit /b 1
+:vs_found
+call "!VSDIR!\VC\Auxiliary\Build\vcvars64.bat" >nul 2>nul
+if defined VCToolsInstallDir goto :vs_ok
+echo error: vcvars64.bat failed
+exit /b 1
+:vs_ok
 
 set LLVM_BIN=
 set LLVM_SKIPPED=
@@ -59,12 +58,12 @@ if not defined LLVM_BIN (
     call :llvm_candidate
   )
 )
-if not defined LLVM_BIN (
-  if defined LLVM_SKIPPED echo error: clang-cl 23 or newer not found ^(skipped !LLVM_SKIPPED:~2!^).
-  if not defined LLVM_SKIPPED echo error: clang-cl not found.
-  echo Set IW_LLVM to the bin folder of LLVM 23.1.7, for example %%LOCALAPPDATA%%\Programs\clang+llvm-23.1.7-x86_64-pc-windows-msvc\bin
-  exit /b 1
-)
+if defined LLVM_BIN goto :llvm_ok
+if defined LLVM_SKIPPED echo error: clang-cl 23 or newer not found ^(skipped !LLVM_SKIPPED:~2!^).
+if not defined LLVM_SKIPPED echo error: clang-cl not found.
+echo Set IW_LLVM to the bin folder of LLVM 23.1.7, for example %%LOCALAPPDATA%%\Programs\clang+llvm-23.1.7-x86_64-pc-windows-msvc\bin
+exit /b 1
+:llvm_ok
 set "CC=%LLVM_BIN%\clang-cl.exe"
 
 if defined TESTS_ONLY (
@@ -102,10 +101,10 @@ if "!STALE!"=="0" goto :shaders_done
 "%FXC%" %FXCFLAGS% /T ps_4_0 /E ps_side_border /Vn kQuadPSSideBorder /Fh "%GEN%\quad_ps_side_border.h" "%SHADERS%\quad.hlsl" >nul || exit /b 1
 "%FXC%" %FXCFLAGS% /T ps_4_0 /E ps_effects /Vn kQuadPSEffects /Fh "%GEN%\quad_ps_effects.h" "%SHADERS%\quad.hlsl" >nul || exit /b 1
 "%FXC%" %FXCFLAGS% /T ps_4_0 /E ps_plain /Vn kQuadPSPlain /Fh "%GEN%\quad_ps_plain.h" "%SHADERS%\quad.hlsl" >nul || exit /b 1
-if exist "%INKWELL_ABS%\tools\check_quad_temps.bat" (
-  call "%INKWELL_ABS%\tools\check_quad_temps.bat" "%GEN%\quad_ps_effects.h" 11 || exit /b 1
-  call "%INKWELL_ABS%\tools\check_quad_temps.bat" "%GEN%\quad_ps.h" 14 || exit /b 1
-)
+if not exist "%INKWELL_ABS%\tools\check_quad_temps.bat" goto :skip_quad_temps
+call "%INKWELL_ABS%\tools\check_quad_temps.bat" "%GEN%\quad_ps_effects.h" 11 || exit /b 1
+call "%INKWELL_ABS%\tools\check_quad_temps.bat" "%GEN%\quad_ps.h" 14 || exit /b 1
+:skip_quad_temps
 xcopy /d /y /q "%SHADERS%\*" "%GEN%\shaders\" >nul || exit /b 1
 :shaders_done
 
@@ -134,17 +133,17 @@ if "%CONFIG%"=="debug" (
   set "GUI=/SUBSYSTEM:WINDOWS"
 )
 
-if "%CONFIG%"=="release" (
-  "%CC%" /nologo /c /O2 /MT /GS- /W4 /WX /clang:-march=x86-64 "%INKWELL_ABS%\src\platform\x86_64_v2.cpp" /Fo"%OBJ%\x86_64_v2.obj" || exit /b 1
-)
+if not "%CONFIG%"=="release" goto :skip_x86_64_v2
+"%CC%" /nologo /c /O2 /MT /GS- /W4 /WX /clang:-march=x86-64 "%INKWELL_ABS%\src\platform\x86_64_v2.cpp" /Fo"%OBJ%\x86_64_v2.obj" || exit /b 1
+:skip_x86_64_v2
 
-if defined TESTS_ONLY (
-  "%CC%" %FLAGS% %INCLUDES% /I "%INKWELL_ABS%\tests" /DIW_EXCLUDE_FS /FI test_hooks.h /c src\inkwell_debug.cpp /Fo"%OBJ%\inkwell_test.obj" || exit /b 1
-  "%CC%" %FLAGS% %INCLUDES% /I "%INKWELL_ABS%\tests" /c tests\editor_tests.cpp /Fo"%OBJ%\editor_tests.obj" || exit /b 1
-  "%CC%" %RTFLAGS% "%OBJ%\editor_tests.obj" "%OBJ%\inkwell_test.obj" /Fe"%OUT%\editor_tests.exe" %LFLAGS% /SUBSYSTEM:CONSOLE user32.lib gdi32.lib dwmapi.lib || exit /b 1
-  "%OUT%\editor_tests.exe"!TEST_ARGS! || exit /b 1
-  exit /b 0
-)
+if not defined TESTS_ONLY goto :build_app
+"%CC%" %FLAGS% %INCLUDES% /I "%INKWELL_ABS%\tests" /DIW_EXCLUDE_FS /FI test_hooks.h /c src\inkwell_debug.cpp /Fo"%OBJ%\inkwell_test.obj" || exit /b 1
+"%CC%" %FLAGS% %INCLUDES% /I "%INKWELL_ABS%\tests" /c tests\editor_tests.cpp /Fo"%OBJ%\editor_tests.obj" || exit /b 1
+"%CC%" %RTFLAGS% "%OBJ%\editor_tests.obj" "%OBJ%\inkwell_test.obj" /Fe"%OUT%\editor_tests.exe" %LFLAGS% /SUBSYSTEM:CONSOLE user32.lib gdi32.lib dwmapi.lib || exit /b 1
+"%OUT%\editor_tests.exe"!TEST_ARGS! || exit /b 1
+exit /b 0
+:build_app
 
 if "%CONFIG%"=="release" (
   set "INKWELL_TU=src\inkwell_ship.cpp"
