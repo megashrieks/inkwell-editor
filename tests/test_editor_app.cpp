@@ -1203,6 +1203,116 @@ TEST(editor_app_menu_renders_when_it_changes) {
   EXPECT_EQ(menu_rows(f.s).str(), "");
 }
 
+// Suggestion menus anchor beside the trigger cursor (coords_at_pos(match.from)): right below line
+// 1 on an empty document (not pinned to the bottom), flipping above the line when placing below
+// would clip past the column's bottom, and clamping horizontally inside the column.
+TEST(editor_app_menu_anchored_to_cursor) {
+  {
+    Fixture f;
+    type_text(f.s, "/");
+    Element* menu = f.s.get_by_test_id("editor-menu");
+    Element* col = f.app.column.get();
+    REQUIRE(menu && col);
+    const editor_app::MenuMatch match = editor_app::open_menu(*f.app.ed.state());
+    REQUIRE(match.kind == editor_app::MenuKind::Insert);
+    const Rect r = f.app.ed.coords_at_pos(match.from);
+    REQUIRE(r.y1 > r.y0);
+    const Rect col_box = f.s.box(col);
+    const Rect menu_box = f.s.box(menu);
+    EXPECT_NEAR(menu_box.x0, col_box.x0 + r.x0, 1.0f);
+    EXPECT_NEAR(menu_box.y0, col_box.y0 + r.y1 + 4.0f, 1.0f);
+    EXPECT(menu_box.y1 < col_box.y1 - 100.0f);
+  }
+  {
+    ArenaScope scope(scratch());
+    TempDir dir("edmenupos");
+    const Str path = dir.at("tall.md");
+    String md;
+    for (u32 i = 0; i < 16; ++i) md.appendf("line %u\n\n", i);
+    REQUIRE(write_file(path, md.str()));
+    Fixture f(path);
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), f.end_of("line 14")));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+    f.s.key(Key::Enter);
+    type_text(f.s, "/");
+    Element* menu = f.s.get_by_test_id("editor-menu");
+    Element* col = f.app.column.get();
+    REQUIRE(menu && col);
+    const editor_app::MenuMatch match = editor_app::open_menu(*f.app.ed.state());
+    REQUIRE(match.kind == editor_app::MenuKind::Insert);
+    const Rect r = f.app.ed.coords_at_pos(match.from);
+    REQUIRE(r.y1 > r.y0);
+    const Rect col_box = f.s.box(col);
+    const Rect menu_box = f.s.box(menu);
+    EXPECT_NEAR(menu_box.y1, col_box.y0 + r.y0 - 4.0f, 1.0f);
+    EXPECT(menu_box.y0 >= col_box.y0 + 8.0f);
+    EXPECT(menu_box.y1 <= col_box.y1 - 8.0f);
+  }
+  {
+    ArenaScope scope(scratch());
+    TempDir dir("edmenuclamp");
+    const Str path = dir.at("wide.md");
+    REQUIRE(write_file(path, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"));
+    Fixture f(path);
+    f.s.resize({520, 480});
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), f.end_of("aaaa")));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+    type_text(f.s, " @");
+    Element* menu = f.s.get_by_test_id("editor-menu");
+    Element* col = f.app.column.get();
+    REQUIRE(menu && col);
+    const Rect col_box = f.s.box(col);
+    const Rect menu_box = f.s.box(menu);
+    EXPECT(menu_box.x0 >= col_box.x0 + 8.0f);
+    EXPECT(menu_box.x1 <= col_box.x1 - 7.5f);
+  }
+}
+
+// Empty documents focus the editor with a visible caret and show the document/block placeholders;
+// fenced code blocks with a known language receive syntax-highlight runs from code_highlight_plugin.
+TEST(editor_app_placeholder_caret_and_code_highlight) {
+  {
+    Fixture f;
+    EXPECT(f.s.doc.focus == document_box(f.s));
+    const Rect caret = f.app.ed.caret_box();
+    EXPECT(caret.y1 > caret.y0);
+    EXPECT(f.s.query_by_text("Start writing, or type '/' for commands...") != nullptr);
+    type_text(f.s, "# ");
+    EXPECT(f.s.query_by_text("Start writing, or type '/' for commands...") == nullptr);
+    EXPECT(f.s.query_by_text("Heading 1") != nullptr);
+    f.s.key(Key::Enter);
+    type_text(f.s, "## ");
+    EXPECT(f.s.query_by_text("Heading 2") != nullptr);
+    f.s.key(Key::Enter);
+    type_text(f.s, "### ");
+    EXPECT(f.s.query_by_text("Heading 3") != nullptr);
+    f.s.key(Key::Enter);
+    type_text(f.s, "#### ");
+    EXPECT(f.s.query_by_text("Heading") != nullptr);
+    f.s.key(Key::Enter);
+    type_text(f.s, "``` ");
+    EXPECT(f.s.query_by_text("Write code...") != nullptr);
+  }
+  {
+    ArenaScope scope(scratch());
+    TempDir dir("edhl");
+    const Str path = dir.at("code.md");
+    REQUIRE(write_file(path, "```cpp\nint x = 1; // note\n```\n"));
+    Fixture f(path);
+    EXPECT(f.s.doc.focus == document_box(f.s));
+    EXPECT(f.app.ed.caret_box().y1 > f.app.ed.caret_box().y0);
+    Element* code = f.s.query_by_text("int x = 1; // note");
+    REQUIRE(code);
+    const ui::TextRuns* runs = code->text_runs();
+    REQUIRE(runs);
+    EXPECT(runs->len >= 5u);
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Block move
 

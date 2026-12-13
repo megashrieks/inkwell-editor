@@ -13,6 +13,7 @@
 // (document.h) rather than the marks plugin's strike; Alt-Up and Alt-Down move blocks (block_move.h),
 // with both sets.
 #include "block_move.h"
+#include "editor/editor_highlight.h"
 #include "model/history.h"
 #include "model/keymap.h"
 #include "model/plugins/basics.h"
@@ -61,6 +62,7 @@ inline void make_plugins(PluginSet set, Array<model::PluginRef>& out) {
     out.push(model::lists_plugin());
     out.push(model::quote_divider_plugin());
     out.push(model::code_block_plugin());
+    out.push(editor::code_highlight_plugin());
     out.push(model::toggle_callout_plugin());
     out.push(model::images_plugin());
     out.push(model::tables_plugin());

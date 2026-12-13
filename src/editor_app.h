@@ -24,7 +24,7 @@
 // the view's top in the accent color with a 2 px bar. A click scrolls its heading to the top and
 // puts the caret at its start. Below 900 px a list button there opens it as a popover.
 //
-// The suggestion menus (suggest_menu.h), docked above the status line: "@Da" lists people, "[[Qu"
+// The suggestion menus (suggest_menu.h), anchored to the trigger cursor: "@Da" lists people, "[[Qu"
 // the markdown files beside the document, "/ta" at a textblock's start the blocks a plugin can put
 // there. Up and Down move the marked item, Enter, Tab or a click chooses it, Escape hides the menu;
 // the focus stays in the document.
@@ -562,11 +562,12 @@ inline Node* OutlineArea(Ui& ui, const OutlineAreaProps& p) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The suggestion menu: the items of the open suggestion (suggest_menu.h), docked above the status
-// line at the text's left edge until the view tells where the caret is (T4). "@Da" lists Dana
-// Whitfield and Dario Costa with the first marked; Down marks the next, Enter or a click chooses
-// (the menu keys, document.h). The menu renders when the suggestion, its query or the marked item
-// changes, not for a key in a paragraph.
+// The suggestion menu: the items of the open suggestion (suggest_menu.h), anchored beside the
+// trigger's cursor position (flipping above the line when placing below would clip past the bottom
+// of the column, and clamped horizontally inside the column). "@Da" lists Dana Whitfield and Dario
+// Costa with the first marked; Down marks the next, Enter or a click chooses (the menu keys,
+// document.h). The menu renders when the suggestion, its query or the marked item changes, not for
+// a key in a paragraph.
 
 struct SuggestMenuProps {
   App* app = nullptr;
@@ -586,6 +587,43 @@ inline void menu_click(App* app, u32 i) {
   menu_choose_item(*state, &dispatch, match, item, app->pages.slice());
 }
 
+// Positions the open suggestion menu next to its trigger (coords_at_pos(match.from), falling back
+// to caret_box(), then to the bottom-left fallback before the first layout). Returns true when a
+// live cursor rect anchored the menu.
+inline bool place_suggest_menu(App* app) {
+  Element* el = app->menu_el.get();
+  if (!el || !app->ed.alive()) return false;
+  const model::StateRef state = app->ed.state();
+  if (!state) return false;
+  const MenuMatch match = open_menu(*state);
+  if (match.kind == MenuKind::None) return false;
+  Rect r;
+  if (match.from >= 0 && match.from <= state->doc->content_size()) r = app->ed.coords_at_pos(match.from);
+  if (r.y1 <= r.y0) r = app->ed.caret_box();
+  Element* col = app->column.get();
+  const f32 col_w = col ? col->rect.w() : 0.0f;
+  const f32 col_h = col ? col->rect.h() : 0.0f;
+  const f32 menu_w = el->rect.w() > 0.0f ? el->rect.w() : 288.0f;
+  const f32 menu_h = el->rect.h() > 0.0f ? el->rect.h() : 288.0f;
+  constexpr f32 kPad = 8.0f;
+  constexpr f32 kGap = 4.0f;
+  f32 x = 40.0f;
+  f32 y = col_h > 0.0f ? max(kPad, col_h - menu_h - kPad) : 0.0f;
+  const bool anchored = r.y1 > r.y0;
+  if (anchored) {
+    const f32 max_x = col_w > 0.0f ? max(kPad, col_w - menu_w - kPad) : r.x0;
+    x = clamp(r.x0, kPad, max_x);
+    y = r.y1 + kGap;
+    if (col_h > 0.0f && y + menu_h > col_h - kPad) {
+      const f32 above = r.y0 - menu_h - kGap;
+      y = above >= kPad ? above : max(kPad, col_h - menu_h - kPad);
+    }
+    y = max(kPad, y);
+  }
+  el->set_offset({x, y});
+  return anchored;
+}
+
 inline Node* SuggestMenu(Ui& ui, const SuggestMenuProps& p) {
   App* app = p.app;
   app->menu_tick = ui.use_state<u32>(0);
@@ -602,13 +640,23 @@ inline Node* SuggestMenu(Ui& ui, const SuggestMenuProps& p) {
       (u32)kind);
   const u32 n = (u32)app->menu_list.len;
   const u32 marked = n ? min(app->menu_index, n - 1) : 0;
-  const Ref<Element*> list = ui.use_ref<Element*>(nullptr);
+  app->menu_el = ui.use_ref<Element*>(nullptr);
+  const Ref<i32> retried_from = ui.use_ref<i32>(-1);
+  if (kind == MenuKind::None) retried_from.set(-1);
   ui.use_layout_effect(
-      [list, at = (usize)marked] {
-        Element* const* l = list.ptr();
-        reveal_entry(l ? *l : nullptr, (u32)at);
+      [app, retried_from, at = (usize)marked, from = match.from] {
+        Element* el = app->menu_el.get();
+        reveal_entry(el, (u32)at);
+        if (!el) return;
+        if (place_suggest_menu(app)) {
+          retried_from.set(-1);
+        } else if (retried_from.get() != from) {
+          // A brand-new row may finish mounting in the next layout pass of this frame; retry once.
+          retried_from.set(from);
+          menu_bump(app);
+        }
       },
-      marked, app->menu_tick.get());
+      (u32)kind, match.from, n, marked, app->menu_tick.get());
   if (kind == MenuKind::None || !n) return nullptr;
   Node** rows = ui.alloc<Node*>(n);
   for (u32 i = 0; i < n; ++i) {
@@ -627,12 +675,12 @@ inline Node* SuggestMenu(Ui& ui, const SuggestMenuProps& p) {
                   ->on_click([app, index = (usize)i] { menu_click(app, (u32)index); })
                   ->key(i);
   }
-  return ui.div("absolute bottom-2 left-10 z-10 flex max-h-72 w-72 flex-col overflow-y-auto rounded-none border "
+  return ui.div("absolute top-0 left-0 z-10 flex max-h-72 w-72 flex-col overflow-y-auto rounded-none border "
                 "border-border bg-popover p-1 text-popover-foreground shadow-lg",
                 Slice<Node*>(rows, n))
       ->role("listbox")
       ->aria("label", kMenuLabels[(u32)kind])
-      ->ref(list)
+      ->ref(app->menu_el)
       ->test_id("editor-menu");
 }
 
@@ -809,6 +857,19 @@ inline Node* LinkBar(Ui& ui, const LinkBarProps& p) {
       ->test_id("editor-link");
 }
 
+inline Str block_placeholder(const model::Node* block) {
+  if (is_heading(block)) {
+    switch (heading_level(block)) {
+      case 1: return "Heading 1";
+      case 2: return "Heading 2";
+      case 3: return "Heading 3";
+      default: return "Heading";
+    }
+  }
+  if (block->type->name == Str("code_block")) return "Write code...";
+  return {};
+}
+
 inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
   App* app = p.app;
   app->tick = ui.use_state<u32>(0);
@@ -870,7 +931,17 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
   const Str box = outline ? Str("min-h-0 w-full flex-1 pl-10 pr-10 py-6 outline-none min-[900px]:pr-[264px]")
                           : Str("min-h-0 w-full flex-1 pl-10 pr-10 py-6 outline-none");
   const editor::EditorViewProps view{
-      .classes = box, .label = "Document", .on_scroll = [app] { outline_spy(app); }, .editable = editable(app)};
+      .classes = box,
+      .label = "Document",
+      .on_scroll =
+          [app] {
+            outline_spy(app);
+            place_suggest_menu(app);
+          },
+      .editable = editable(app),
+      .placeholder = {.text = "Start writing, or type '/' for commands...",
+                      .block_text = block_placeholder,
+                      .only_current = false}};
   return ui
       .div("flex h-screen flex-col overflow-hidden bg-background text-sm text-foreground",
            ui.c(TitleBar, TitleBarProps{.classes = "h-10 gap-1 ps-2"}, bar, ui.div("flex-1"), title, ui.div("flex-1")),

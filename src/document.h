@@ -137,6 +137,7 @@ struct App {
   // The suggestion menu (editor_app.h): the open suggestion it shows (suggest_menu.h), the item
   // Enter chooses, and the markdown files beside the document that the Pages menu lists.
   ui::StateHandle<u32> menu_tick;  // set: the menu renders again
+  ui::Ref<ui::Element*> menu_el;   // the open menu's listbox, positioned beside its trigger
   MenuKind menu_kind = MenuKind::None;
   i32 menu_from = 0;
   String menu_query;
