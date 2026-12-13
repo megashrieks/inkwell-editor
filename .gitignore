@@ -1,0 +1,10 @@
+build/
+deps/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exe
+*.air
+*.metallib
+.DS_Store

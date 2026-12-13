@@ -1,0 +1,5 @@
+# Keep shell scripts and pin file LF even with core.autocrlf=true.
+*.sh text eol=lf
+INKWELL_REV text eol=lf
+# Editor markdown fixtures: their exact bytes (line endings, BOM, invalid UTF-8) are the test.
+tests/data/editor/** -text

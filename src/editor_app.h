@@ -1,0 +1,887 @@
+#pragma once
+// The editor app (apps/editor): one document in a window, edited through the model's plugins
+// (plugins.h). This is the root component: the app (editor.cpp) mounts it in a window, the tests
+// mount it headlessly on a Screen.
+//
+//   +----------------------------------------------------------------------+
+//   | File  Edit  Format  Insert         notes.md (*)              _ [] X  |
+//   |  [ notes.md changed on disk                  Reload   Keep mine ]   |
+//   |                                                   = ON THIS PAGE     |
+//   |  the document: its text across the window, 40     | Notes            |
+//   |  px in from each side, beside the outline when     |   Plans          |
+//   |  the document has a heading                        |   Dates          |
+//   | Saved                     1,204 words  Front matter  CRLF  UTF-8 BOM |
+//   +----------------------------------------------------------------------+
+//
+// The menus list what the installed plugins provide: without tables_plugin there is no Insert >
+// Table, and a menu left without entries is not shown. An entry whose command does not apply at
+// the selection is disabled (the command's dry run, when the menu opens) and shows the keys of the
+// keymap that runs it. Picking an entry runs its command and gives the focus back to the document;
+// so does Escape on the bar (F10 or Alt enters it). A read-only document disables every entry that
+// edits it.
+//
+// The outline ("On this page", top right): the document's headings, nested by level, the one at
+// the view's top in the accent color with a 2 px bar. A click scrolls its heading to the top and
+// puts the caret at its start. Below 900 px a list button there opens it as a popover.
+//
+// The suggestion menus (suggest_menu.h), docked above the status line: "@Da" lists people, "[[Qu"
+// the markdown files beside the document, "/ta" at a textblock's start the blocks a plugin can put
+// there. Up and Down move the marked item, Enter, Tab or a click chooses it, Escape hides the menu;
+// the focus stays in the document.
+//
+// Find (Ctrl+F; find.h): a bar at the top right over the text. Typing "the" selects the first match
+// at or after the caret and shows "1 of 12"; Enter and Shift-Enter step through the matches, going
+// round at the ends, and Escape closes the bar. Ctrl+F again selects the field's text.
+//
+// The link editor (Ctrl+K, Insert > Link...; document.h): a field docked above the status line, as
+// the menus are. Ctrl+K on a selected "docs", then "example.com" and Enter link "docs" to
+// https://example.com. With the caret in a link the field holds its href, and Enter links the whole
+// link to what it holds then; at a caret elsewhere the text typed goes in linked. Escape closes it.
+//
+// The file (document.h): a dot after the name marks unsaved changes; a banner shows the file
+// changed or deleted on disk, or why the document is read-only; the status line shows the save
+// ("Saving", "Saved", "Unsaved", "Save failed: access denied"), the word count ("1,204 words";
+// counts.h), then whether the file has front matter, its line ends and its byte order mark.
+// Closing, a new document or another file with unsaved changes asks first: Save, Don't Save,
+// Cancel. A save that would drop HTML comments or tags from the file asks first too ("Saving
+// removes 1 HTML comment": Save, Cancel; drops.h).
+//
+// Colors come from the theme's tokens only (bg-background, text-foreground), so the theme and the
+// dark mode restyle the whole window.
+#include "ui/components/alert.h"
+#include "ui/components/button.h"
+#include "ui/components/dialog.h"
+#include "ui/components/input.h"
+#include "ui/components/menubar.h"
+#include "ui/components/popover.h"
+#include "ui/components/titlebar.h"
+#include "ui/text_input.h"
+#include "document.h"
+
+namespace editor_app {
+
+using namespace iw::ui;
+using namespace iw::ui::components;
+
+// ---------------------------------------------------------------------------------------------
+// The menus
+
+// What a menu entry runs.
+enum class Act : u8 {
+  Named,      // a command a plugin registers under the name (EditorState::config->command)
+  Mark,       // toggle_mark of the mark type named, when the schema has it
+  Paragraph,  // set_paragraph
+  Heading,    // toggle_heading(level), when the schema has headings
+  SelectAll,
+};
+
+struct MenuEntry {
+  const char* label;
+  const char* keys;  // the binding that runs it (model/keymap.h names), or null
+  const char* name;  // the command, mark or node type
+  Act act;
+  u8 group;  // a separator goes between entries of different groups
+  u8 level;  // a heading's
+};
+
+inline constexpr MenuEntry kFileMenu[] = {
+    {"New", "Mod-n", "fileNew", Act::Named, 0, 0},
+    {"Open...", "Mod-o", "fileOpen", Act::Named, 0, 0},
+    {"Save", "Mod-s", "fileSave", Act::Named, 1, 0},
+    {"Save As...", "Mod-Shift-s", "fileSaveAs", Act::Named, 1, 0},
+};
+inline constexpr MenuEntry kEditMenu[] = {
+    {"Undo", "Mod-z", "undo", Act::Named, 0, 0},
+    {"Redo", model::kMacKeys ? "Mod-Shift-z" : "Mod-y", "redo", Act::Named, 0, 0},
+    {"Select all", "Mod-a", "", Act::SelectAll, 1, 0},
+    {"Move block up", "Alt-Up", "moveBlockUp", Act::Named, 2, 0},
+    {"Move block down", "Alt-Down", "moveBlockDown", Act::Named, 2, 0},
+};
+inline constexpr MenuEntry kFormatMenu[] = {
+    {"Bold", "Mod-b", "strong", Act::Mark, 0, 0},
+    {"Italic", "Mod-i", "em", Act::Mark, 0, 0},
+    {"Underline", "Mod-u", "underline", Act::Mark, 0, 0},
+    {"Strikethrough", "Mod-Shift-x", "strike", Act::Mark, 0, 0},
+    {"Code", "Mod-e", "code", Act::Mark, 0, 0},
+    {"Highlight", "Mod-Shift-h", "highlight", Act::Mark, 0, 0},
+    {"Subscript", "Mod-,", "subscript", Act::Mark, 0, 0},
+    {"Superscript", "Mod-.", "superscript", Act::Mark, 0, 0},
+    {"Paragraph", "Mod-Alt-0", "paragraph", Act::Paragraph, 1, 0},
+    {"Heading 1", "Mod-Alt-1", "heading", Act::Heading, 1, 1},
+    {"Heading 2", "Mod-Alt-2", "heading", Act::Heading, 1, 2},
+    {"Heading 3", "Mod-Alt-3", "heading", Act::Heading, 1, 3},
+    {"Bulleted list", "Mod-Shift-8", "toggleBulletList", Act::Named, 2, 0},
+    {"Numbered list", "Mod-Shift-7", "toggleOrderedList", Act::Named, 2, 0},
+    {"Task list", "Mod-Shift-9", "toggleTaskList", Act::Named, 2, 0},
+    {"Quote", "Mod-Shift-b", "toggleBlockquote", Act::Named, 2, 0},
+    {"Code block", "Mod-Alt-c", "toggleCodeBlock", Act::Named, 2, 0},
+};
+inline constexpr MenuEntry kInsertMenu[] = {
+    {"Table", nullptr, "insertTable", Act::Named, 0, 0},
+    {"Divider", nullptr, "insertHorizontalRule", Act::Named, 0, 0},
+    {"Toggle", nullptr, "insertToggle", Act::Named, 0, 0},
+    {"Callout", nullptr, "setCallout", Act::Named, 0, 0},
+    {"Link...", "Mod-k", "openLinkEditor", Act::Named, 1, 0},
+};
+
+inline constexpr const char* kMenuNames[] = {"File", "Edit", "Format", "Insert"};
+constexpr u32 kMenuCount = IW_COUNT(kMenuNames);
+constexpr u32 kFileMenuIndex = 0;
+
+inline Slice<const MenuEntry> menu_entries(u32 menu) {
+  switch (menu) {
+    case 0: return {kFileMenu, IW_COUNT(kFileMenu)};
+    case 1: return {kEditMenu, IW_COUNT(kEditMenu)};
+    case 2: return {kFormatMenu, IW_COUNT(kFormatMenu)};
+    case 3: return {kInsertMenu, IW_COUNT(kInsertMenu)};
+    default: return {};
+  }
+}
+
+// The command of an entry with the plugins of state; false when they do not provide it (Format >
+// Bold without marks_plugin).
+inline bool entry_command(const MenuEntry& e, const model::EditorState& state, model::Command* out) {
+  switch (e.act) {
+    case Act::Named:
+      if (const model::Command* c = state.config->command(cstr(e.name))) {
+        *out = *c;
+        return true;
+      }
+      return false;
+    case Act::Mark:
+      if (!state.schema()->mark_type(cstr(e.name))) return false;
+      *out = model::toggle_mark(e.name);
+      return true;
+    case Act::Paragraph:
+      *out = model::set_paragraph();
+      return true;
+    case Act::Heading:
+      if (!state.schema()->node_type(cstr(e.name))) return false;
+      *out = model::toggle_heading(e.level);
+      return true;
+    case Act::SelectAll:
+      *out = model::select_all();
+      return true;
+  }
+  return false;
+}
+
+// Whether the plugins of state provide any entry of a menu.
+inline bool menu_available(u32 menu, const model::EditorState& state) {
+  model::Command c;
+  for (const MenuEntry& e : menu_entries(menu))
+    if (entry_command(e, state, &c)) return true;
+  return false;
+}
+
+// The text a menu shows for a binding: "Mod-Shift-x" is "Ctrl+Shift+X" ("Cmd+Shift+X" on macOS),
+// "Mod-," is "Ctrl+,".
+inline void shortcut_text(Str binding, String& out, bool mac = model::kMacKeys) {
+  const usize n = binding.len();
+  for (usize i = 0; i < n;) {
+    usize j = i + 1;  // a part has at least one byte, so "Mod--" ends with the "-" key
+    while (j < n && binding[j] != '-') ++j;
+    const Str part = sub(binding, i, j - i);
+    if (out.len()) out.append('+');
+    if (part == Str("Mod")) out.append(mac ? Str("Cmd") : Str("Ctrl"));
+    else if (part == Str("Alt")) out.append(mac ? Str("Option") : Str("Alt"));
+    else if (part.len() == 1 && part[0] >= 'a' && part[0] <= 'z') out.append((char)(part[0] - 'a' + 'A'));
+    else out.append(part);
+    i = j + 1;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The app (its state, App, is in document.h)
+
+// Whether the document takes edits now: not read-only, not being read.
+inline bool editable(const App* app) { return !app->read_only.len() && !app->loading; }
+
+// The document's textbox (the editor view's root, the column's first child), or null.
+inline Element* document_box(const App* app) {
+  Element* const* column = app->column.ptr();
+  Element* el = column && *column ? (*column)->first : nullptr;
+  const Attr* role = el ? find_attr(el, "role") : nullptr;
+  return role && role->value == Str("textbox") ? el : nullptr;
+}
+
+inline void focus_document(App* app, Document* doc, bool visible) {
+  if (Element* box = document_box(app)) focus(doc, box, visible);
+}
+
+// Runs a menu entry's command against the current state.
+inline bool run_entry(App* app, const MenuEntry& e) {
+  const model::StateRef state = app->ed.state();
+  model::Command c;
+  return state && entry_command(e, *state, &c) && app->ed.run(c);
+}
+
+struct MenuListProps {
+  App* app = nullptr;
+  u32 menu = 0;  // index in kMenuNames
+  u32 reserved = 0;  // no implicit padding (ui/tree.h, Memo)
+  bool operator==(const MenuListProps&) const = default;
+};
+
+// A menu's entries. Rendered while the menu is open only, so each opening checks the commands
+// against the state of that moment.
+inline Node* MenuList(Ui& ui, const MenuListProps& p) {
+  App* app = p.app;
+  const model::StateRef state = app->ed.state();
+  const Slice<const MenuEntry> entries = menu_entries(p.menu);
+  if (!state || !entries.len) return nullptr;
+  // A read-only document (or one being read) runs the file commands and Select all only.
+  const bool edits = editable(app);
+  Node** kids = ui.alloc<Node*>(entries.len * 2);
+  usize count = 0;
+  u8 group = entries[0].group;
+  for (const MenuEntry& e : entries) {
+    model::Command c;
+    if (!entry_command(e, *state, &c)) continue;
+    if (count && e.group != group) kids[count++] = MenubarSeparator(ui, {});
+    group = e.group;
+    const bool can = (edits || p.menu == kFileMenuIndex || e.act == Act::SelectAll) &&
+                     model::run_command(c, *state, nullptr, app->ed.view());
+    Node* keys = nullptr;
+    if (e.keys) {
+      String text;
+      shortcut_text(cstr(e.keys), text);
+      keys = MenubarShortcut(ui, {}, ui.str(text.str()));
+    }
+    const MenuEntry* entry = &e;
+    kids[count++] = ui.c(MenubarItem,
+                         MenuItemProps{.disabled = !can,
+                                       .on_select =
+                                           [app, entry](Event&) {
+                                             app->picked = true;
+                                             run_entry(app, *entry);
+                                           }},
+                         cstr(e.label), keys);
+  }
+  return ui.fragment(Slice<Node*>{kids, count});
+}
+
+struct EditorAppProps {
+  App* app = nullptr;
+  bool operator==(const EditorAppProps&) const = default;
+};
+
+// The banner over the document: the file changed or was deleted on disk, or why it is read-only.
+inline Node* file_banner(Ui& ui, App* app) {
+  const Str name = name_of(app);
+  Node* alert = nullptr;
+  if (app->banner == Banner::Changed) {
+    alert = Alert(ui, {}, AlertTitle(ui, {}, ui.fmt("%.*s changed on disk", (int)name.len(), name.ptr)),
+                  AlertDescription(ui, {}, ui.div("flex gap-2",
+                                                  Button(ui, {.variant = ButtonVariant::Outline, .size = ButtonSize::Xs,
+                                                              .on_click = [app] { reload_file(app); }},
+                                                         "Reload")
+                                                      ->test_id("editor-reload"),
+                                                  Button(ui, {.variant = ButtonVariant::Outline, .size = ButtonSize::Xs,
+                                                              .on_click = [app] { keep_mine(app); }},
+                                                         "Keep mine")
+                                                      ->test_id("editor-keep-mine"))));
+  } else if (app->banner == Banner::Deleted) {
+    alert = Alert(ui, {}, AlertTitle(ui, {}, ui.fmt("%.*s was deleted", (int)name.len(), name.ptr)),
+                  AlertDescription(ui, {}, Button(ui, {.variant = ButtonVariant::Outline, .size = ButtonSize::Xs,
+                                                       .on_click = [app] { save(app); }},
+                                                  "Save")
+                                               ->test_id("editor-save-again")));
+  } else if (app->read_only.len()) {
+    alert = Alert(ui, {.variant = AlertVariant::Destructive}, AlertTitle(ui, {}, "Read only"),
+                  AlertDescription(ui, {}, ui.str(app->read_only.str())))
+                ->test_id("editor-readonly");
+  }
+  return alert ? ui.div("shrink-0 px-4 pt-2", alert)->test_id("editor-banner") : nullptr;
+}
+
+struct WordCountProps {
+  App* app = nullptr;
+  bool operator==(const WordCountProps&) const = default;
+};
+
+// The document's word count ("1,204 words"), which renders when the count changes (count_bump),
+// not with the window: a key inside a word renders nothing.
+inline Node* WordCount(Ui& ui, const WordCountProps& p) {
+  App* app = p.app;
+  app->count_tick = ui.use_state<u32>(0);
+  const model::StateRef state = app->ed.state();
+  const Counts* counts = state ? counts_in(*state) : nullptr;
+  if (!counts) return nullptr;
+  app->count_label.clear();
+  append_words(app->count_label, counts->words);
+  return ui.text("shrink-0", ui.str(app->count_label.str()))->test_id("editor-words");
+}
+
+// The status line: the save ("Saving", "Saved", a failure), the word count, then the file's front
+// matter (kept as read, not shown in the document), line ends and byte order mark.
+inline Node* status_line(Ui& ui, App* app, bool dirty) {
+  Str text;
+  if (app->loading) text = "Opening";
+  else if (app->saving) text = "Saving";
+  else if (app->status.len()) text = ui.str(app->status.str());
+  else if (dirty) text = "Unsaved";
+  else if (app->on_disk) text = "Saved";
+  return ui
+      .div("flex h-6 shrink-0 items-center gap-3 border-t px-3 text-xs text-muted-foreground",
+           ui.text("min-w-0 flex-1 truncate", text)->role("status")->test_id("editor-status"),
+           ui.c(WordCount, WordCountProps{.app = app}), app->front.len() ? ui.text("shrink-0", "Front matter") : nullptr,
+           app->crlf ? ui.text("shrink-0", "CRLF") : nullptr, app->bom ? ui.text("shrink-0", "UTF-8 BOM") : nullptr)
+      ->test_id("editor-status-line");
+}
+
+// Unsaved changes: Save, Don't Save or Cancel, before the window closes, a new document or another file.
+inline Node* ask_dialog(Ui& ui, App* app, Document* doc) {
+  const Str name = name_of(app);
+  return ui.c(AlertDialog,
+              AlertDialogProps{.open = app->ask != Then::None,
+                               .on_open_change =
+                                   [app](bool open) {
+                                     if (!open) ask_cancel(app);
+                                   }},
+              ui.c(AlertDialogContent,
+                   AlertDialogContentProps{.on_close_auto_focus =
+                                               [app, doc](Event& e) {
+                                                 e.prevent_default();
+                                                 // Save may have opened the drop prompt, which has it.
+                                                 if (!app->drop_open) focus_document(app, doc, last_input_keyboard(doc));
+                                               }},
+                   AlertDialogHeader(ui, {}, ui.c(AlertDialogTitle, DialogTextProps{}, ui.fmt("Save changes to %.*s?", (int)name.len(), name.ptr)),
+                                     ui.c(AlertDialogDescription, DialogTextProps{}, "Your changes are lost if you don't save them.")),
+                   AlertDialogFooter(ui, {}, ui.c(AlertDialogCancel, AlertDialogCancelProps{}, "Cancel"),
+                                     ui.c(AlertDialogAction,
+                                          AlertDialogActionProps{.variant = ButtonVariant::Outline,
+                                                                 .on_click = [app](Event&) { ask_discard(app); }},
+                                          "Don't Save"),
+                                     ui.c(AlertDialogAction, AlertDialogActionProps{.on_click = [app](Event&) { ask_save(app); }},
+                                          "Save"))));
+}
+
+// A save that drops HTML comments or tags from the file, or writes all of it again: Save or Cancel.
+inline Node* drop_dialog(Ui& ui, App* app, Document* doc) {
+  return ui.c(AlertDialog,
+              AlertDialogProps{.open = app->drop_open,
+                               .on_open_change =
+                                   [app](bool open) {
+                                     if (!open) drop_cancel(app);
+                                   }},
+              ui.c(AlertDialogContent,
+                   AlertDialogContentProps{.on_close_auto_focus =
+                                               [app, doc](Event& e) {
+                                                 e.prevent_default();
+                                                 focus_document(app, doc, last_input_keyboard(doc));
+                                               }},
+                   AlertDialogHeader(ui, {}, ui.c(AlertDialogTitle, DialogTextProps{}, ui.str(app->drop_title.str())),
+                                     ui.c(AlertDialogDescription, DialogTextProps{}, ui.str(app->drop_text.str()))),
+                   AlertDialogFooter(ui, {}, ui.c(AlertDialogCancel, AlertDialogCancelProps{}, "Cancel"),
+                                     ui.c(AlertDialogAction, AlertDialogActionProps{.on_click = [app](Event&) { drop_save(app); }},
+                                          "Save"))));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The outline: the outline plugin's headings (outline.h) beside the text. A key in a paragraph
+// leaves the plugin's list as it was, so the outline does not render again; the view's scrolls mark
+// another heading through EditorViewProps::on_scroll.
+
+// The heading the outline marks (an index in the list, kNoHeading: none): the clicked one while the
+// view stays where the click scrolled it, else the last heading whose top is at or above the view's
+// top edge (active_heading). The clicked one covers the end of the document: block 9,990 of 10,000
+// cannot reach the top (the view stops at scroll_max()), and the last heading at or above the top is
+// then an earlier one. Block 0 needs no such help: the textbox's 24 px top padding is around the
+// scrolled list, not in it, so block_top(0) is 0, the offset at the top.
+inline u32 outline_marked(App* app) {
+  const editor::EditorHandle& ed = app->ed;
+  const model::StateRef state = ed.alive() ? ed.state() : model::StateRef();
+  const Outline* o = state ? outline_in(*state) : nullptr;
+  if (!o || !o->headings.len) {
+    app->outline_pin = kNoHeading;
+    return kNoHeading;
+  }
+  const f64 offset = ed.scroll_offset();
+  const auto top = [app, &ed](u32 b) -> f64 {
+    ++app->outline_work.tops;
+    return ed.block_top(b);
+  };
+  if (app->outline_pin != kNoHeading) {
+    const u32 b = app->outline_pin;
+    const u32 i = first_heading_at(o->headings, b);
+    if (i < o->headings.len && o->headings[i].block == b && abs(offset - min(top(b), ed.scroll_max())) <= 0.5) return i;
+    app->outline_pin = kNoHeading;
+  }
+  return active_heading(o->headings, offset, top);
+}
+
+// The view scrolled or the list changed: the outline marks the heading at the top.
+inline void outline_spy(App* app) {
+  const u32 marked = outline_marked(app);
+  if (marked == app->outline_active) return;
+  app->outline_active = marked;
+  outline_bump(app);
+}
+
+// An entry's click: its heading at the view's top, the caret at its start, the focus in the document.
+inline void outline_go(App* app, Document* doc, u32 index) {
+  const model::StateRef state = app->ed.state();
+  const Outline* o = state ? outline_in(*state) : nullptr;
+  if (!o || index >= o->headings.len) return;
+  const u32 b = o->headings[index].block;
+  model::Transaction tr = state->tr();
+  tr.set_selection(model::text_selection(tr.doc.get(), state->doc->content().offset_at((i32)b) + 1));
+  app->ed.dispatch(tr);
+  app->ed.scroll_to_block(b);
+  app->outline_pin = b;
+  app->outline_active = index;
+  outline_bump(app);
+  focus_document(app, doc, last_input_keyboard(doc));
+}
+
+struct OutlineItemProps {
+  App* app = nullptr;
+  Str text;
+  u32 index = 0;
+  u32 depth = 0;  // under the headings before it (HeadingNest)
+  u8 active = 0;
+  u8 popover = 0;       // in the popover: the click closes it
+  u8 reserved[6] = {};  // no implicit padding (ui/tree.h, Memo)
+  bool operator==(const OutlineItemProps& o) const {
+    return app == o.app && text == o.text && index == o.index && depth == o.depth && active == o.active && popover == o.popover;
+  }
+};
+
+// 12 px a level, past the 2 px bar and 8 px of space.
+inline constexpr Str kOutlineIndent[] = {"pl-[10px]", "pl-[22px]", "pl-[34px]", "pl-[46px]", "pl-[58px]", "pl-[70px]"};
+
+inline Node* OutlineItem(Ui& ui, const OutlineItemProps& p) {
+  App* app = p.app;
+  Document* doc = ui.document();
+  const Str state = p.active ? Str("border-primary font-medium text-primary")
+                             : Str("border-border text-muted-foreground hover:text-foreground");
+  const Str indent = kOutlineIndent[min(p.depth, (u32)IW_COUNT(kOutlineIndent) - 1)];
+  Node* entry = ui.el(Tag::Button,
+                      ui.fmt("flex w-full shrink-0 border-l-2 py-1 pr-2 outline-none focus-visible:bg-accent %.*s %.*s",
+                             (int)state.len(), state.ptr, (int)indent.len(), indent.ptr),
+                      ui.text("min-w-0 truncate", p.text))
+                    ->on_click([app, doc, index = p.index, popover = (u32)p.popover] {
+                      if (popover) app->outline_picked = true;
+                      outline_go(app, doc, index);
+                    });
+  if (p.active) entry->aria("current", "location");
+  return p.popover ? ui.c(PopoverClose, PopoverPartProps{}, entry) : entry;
+}
+
+// The entries, in the column or in the popover.
+inline Node* outline_entries(Ui& ui, App* app, const Outline* o, u32 active, bool popover) {
+  Node** kids = ui.alloc<Node*>(o->headings.len);
+  HeadingNest nest;
+  String& text = app->outline_label;
+  for (u32 i = 0; i < o->headings.len; ++i) {
+    const model::Node* n = o->headings[i].node.get();
+    text.clear();
+    n->append_text_content(text);
+    kids[i] = ui.c(OutlineItem, OutlineItemProps{.app = app,
+                                                 .text = text.len() ? ui.str(text.str()) : Str("Untitled"),
+                                                 .index = i,
+                                                 .depth = nest.next(heading_level(n)),
+                                                 .active = (u8)(i == active),
+                                                 .popover = (u8)popover})
+                  ->key(i);
+  }
+  return ui.div("pointer-events-auto flex min-h-0 flex-col overflow-y-auto", Slice<Node*>(kids, o->headings.len));
+}
+
+inline Node* outline_title(Ui& ui) {
+  return ui.div("flex shrink-0 items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase",
+                ui.icon("size-4", icons::List), "On this page");
+}
+
+// The marked entry of a list stays in view: with 50 headings in a 400 px column, marking Part 40
+// scrolls the outline's list to it, and Down past the menu's last row in view scrolls to the next.
+// Nothing while the list is hidden (the outline's column below 900 px).
+inline void reveal_entry(Element* list, u32 active) {
+  if (!list || active == kNoHeading) return;
+  Element* el = list->first;
+  for (u32 i = 0; el && i < active; ++i) el = el->next;
+  if (!el) return;
+  const Rect port = element_box(list).padding, b = element_box(el).border;
+  if (port.h() <= 0) return;
+  f32 d = 0;
+  if (b.y0 < port.y0) d = b.y0 - port.y0;
+  else if (b.y1 > port.y1) d = b.y1 - port.y1;
+  if (d != 0) scroll_to(list, list->scroll() + V2{0, d});
+}
+
+struct OutlineAreaProps {
+  App* app = nullptr;
+  bool operator==(const OutlineAreaProps&) const = default;
+};
+
+// The outline over the textbox's right padding (the column is 200 px, 40 px in from the window's
+// right edge), or below 900 px its button there. Nothing without a heading. Its empty space lets
+// presses through to the document.
+inline Node* OutlineArea(Ui& ui, const OutlineAreaProps& p) {
+  App* app = p.app;
+  app->outline_tick = ui.use_state<u32>(0);
+  ui.use_layout_effect([app] { outline_spy(app); }, app->outline_tick.get());
+  const Ref<Element*> list = ui.use_ref<Element*>(nullptr);
+  const model::StateRef state = app->ed.state();
+  const Outline* o = state ? outline_in(*state) : nullptr;
+  const u32 active = o && app->outline_active < o->headings.len ? app->outline_active : kNoHeading;
+  ui.use_layout_effect(
+      [list, active] {
+        Element* const* l = list.ptr();
+        reveal_entry(l ? *l : nullptr, active);
+      },
+      active);
+  if (!o || !o->headings.len) return nullptr;
+  Document* doc = ui.document();
+  Node* column =
+      ui.el(Tag::Nav, "pointer-events-none absolute top-6 right-10 bottom-6 hidden w-[200px] flex-col gap-2 min-[900px]:flex",
+            outline_title(ui), outline_entries(ui, app, o, active, false)->ref(list))
+          ->aria("label", "On this page")
+          ->test_id("editor-outline");
+  const ButtonProps open{
+      .variant = ButtonVariant::Ghost, .size = ButtonSize::IconXs, .classes = "absolute top-6 right-2 min-[900px]:hidden"};
+  Node* button = Button(ui, open, ui.icon("", icons::List))->aria("label", "On this page")->test_id("editor-outline-button");
+  Node* popover =
+      ui.c(Popover, PopoverProps{}, ui.c(PopoverTrigger, PopoverPartProps{}, button),
+           ui.c(PopoverContent,
+                PopoverContentProps{.classes = "flex max-h-(--ui-popover-content-available-height) w-60 flex-col p-3",
+                                    .align = overlay::AnchoredAlign::End,
+                                    .on_close_auto_focus =
+                                        [app, doc](Event& e) {
+                                          if (!app->outline_picked) return;
+                                          app->outline_picked = false;
+                                          e.prevent_default();
+                                          focus_document(app, doc, last_input_keyboard(doc));
+                                        }},
+                ui.el(Tag::Nav, "flex min-h-0 flex-col gap-2", outline_title(ui), outline_entries(ui, app, o, active, true))
+                    ->aria("label", "On this page")));
+  return ui.fragment(column, popover);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The suggestion menu: the items of the open suggestion (suggest_menu.h), docked above the status
+// line at the text's left edge until the view tells where the caret is (T4). "@Da" lists Dana
+// Whitfield and Dario Costa with the first marked; Down marks the next, Enter or a click chooses
+// (the menu keys, document.h). The menu renders when the suggestion, its query or the marked item
+// changes, not for a key in a paragraph.
+
+struct SuggestMenuProps {
+  App* app = nullptr;
+  bool operator==(const SuggestMenuProps&) const = default;
+};
+
+inline constexpr Str kMenuLabels[] = {"", "People", "Pages", "Insert"};
+
+// A click on item i of the shown menu.
+inline void menu_click(App* app, u32 i) {
+  const model::StateRef state = app->ed.state();
+  if (!state) return;
+  const MenuMatch match = menu_list(app, *state);
+  if (i >= app->menu_list.len) return;
+  const MenuItem item = app->menu_list[i];
+  const model::DispatchFn dispatch = [app](model::Transaction& tr) { app->ed.dispatch(tr); };
+  menu_choose_item(*state, &dispatch, match, item, app->pages.slice());
+}
+
+inline Node* SuggestMenu(Ui& ui, const SuggestMenuProps& p) {
+  App* app = p.app;
+  app->menu_tick = ui.use_state<u32>(0);
+  ++app->menu_work.renders;
+  const model::StateRef state = app->ed.state();
+  const MenuMatch match = state ? menu_list(app, *state) : MenuMatch();
+  menu_show(app, match);
+  const MenuKind kind = match.kind;
+  // The Pages menu lists the folder as it opens ("[["), not again for its query.
+  ui.use_effect(
+      [app, pages = (usize)(kind == MenuKind::Pages)] {
+        if (pages) pages_start(app);
+      },
+      (u32)kind);
+  const u32 n = (u32)app->menu_list.len;
+  const u32 marked = n ? min(app->menu_index, n - 1) : 0;
+  const Ref<Element*> list = ui.use_ref<Element*>(nullptr);
+  ui.use_layout_effect(
+      [list, at = (usize)marked] {
+        Element* const* l = list.ptr();
+        reveal_entry(l ? *l : nullptr, (u32)at);
+      },
+      marked, app->menu_tick.get());
+  if (kind == MenuKind::None || !n) return nullptr;
+  Node** rows = ui.alloc<Node*>(n);
+  for (u32 i = 0; i < n; ++i) {
+    const MenuItem& item = app->menu_list[i];
+    rows[i] = ui.div("flex shrink-0 items-center gap-2 rounded-sm px-2 py-1.5 aria-selected:bg-accent "
+                     "aria-selected:text-accent-foreground",
+                     ui.icon("size-4 shrink-0 text-muted-foreground", item.icon), ui.text("min-w-0 truncate", ui.str(item.label)))
+                  ->role("option")
+                  ->attr("aria-selected", i == marked ? Str("true") : Str("false"))
+                  // The focus stays in the document.
+                  ->on_pointer_down([](Event& e) { e.prevent_default(); })
+                  ->on_click([app, index = (usize)i] { menu_click(app, (u32)index); })
+                  ->key(i);
+  }
+  return ui.div("absolute bottom-2 left-10 z-10 flex max-h-72 w-72 flex-col overflow-y-auto rounded-md border "
+                "bg-popover p-1 text-popover-foreground shadow-md",
+                Slice<Node*>(rows, n))
+      ->role("listbox")
+      ->aria("label", kMenuLabels[(u32)kind])
+      ->ref(list)
+      ->test_id("editor-menu");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The find bar (Mod-f; find.h, document.h): a field at the top right over the text, the count,
+// and buttons for the previous and next match and to close it. Typing in the field selects the
+// first match at or after the selection; Enter selects the next one, Shift-Enter the previous one,
+// Escape closes the bar and gives the focus back to the document. The bar renders when its count
+// or match changes (find_bump), not for a key in the document away from the matches.
+
+struct FindBarProps {
+  App* app = nullptr;
+  u32 outline = 0;   // the window makes room for the outline: the bar moves left of it
+  u32 reserved = 0;  // no implicit padding (ui/tree.h, Memo)
+  bool operator==(const FindBarProps&) const = default;
+};
+
+inline Node* FindBar(Ui& ui, const FindBarProps& p) {
+  App* app = p.app;
+  app->find_tick = ui.use_state<u32>(0);
+  const Ref<Element*> input = ui.use_ref<Element*>(nullptr);
+  Document* doc = ui.document();
+  // Each Mod-f focuses the field and selects its text.
+  ui.use_layout_effect(
+      [input, doc] {
+        Element* el = input.get();
+        if (!el) return;
+        focus(doc, el, true);
+        if (doc->text_input) text_field_select(doc->text_input, el, 0, (u32)el->text.len());
+      },
+      app->find_focus);
+  if (!app->find_open) return nullptr;
+  const model::StateRef state = app->ed.state();
+  const Finds* f = state ? finds_in(*state) : nullptr;
+  const bool on = state && find_on_hit(app, *state);
+  app->find_shown_on = on;
+  app->find_label.clear();
+  if (f && f->query.len()) append_find_label(app->find_label, on ? app->find_hit.number : 0, f->matches);
+  const auto button = [&ui](Str label, Str id, IconId icon, Fn<void()> run) {
+    return Button(ui, ButtonProps{.variant = ButtonVariant::Ghost, .size = ButtonSize::IconXs, .on_click = move(run)},
+                  ui.icon("", icon))
+        ->aria("label", label)
+        ->test_id(id)
+        // The focus stays in the field.
+        ->on_pointer_down([](Event& e) { e.prevent_default(); });
+  };
+  Node* field = Input(ui, InputProps{.classes = "h-7 w-48",
+                                     .placeholder = "Find",
+                                     .default_value = ui.str(app->find_query.str()),
+                                     .on_input = [app](Event& e) { find_set_query(app, e.text); }})
+                    ->ref(input)
+                    ->aria("label", "Find")
+                    ->test_id("editor-find-input")
+                    ->on_key_down([app, doc](Event& e) {
+                      if (e.prevented) return;
+                      if (e.key == platform::Key::Enter && !(e.mods & ~platform::ModShift)) {
+                        e.prevent_default();
+                        find_go(app, e.mods ? FindStep::Previous : FindStep::Next);
+                      } else if (e.key == platform::Key::Escape && !e.mods) {
+                        e.prevent_default();
+                        find_close(app);
+                        focus_document(app, doc, true);
+                      }
+                    });
+  return ui
+      .div(p.outline ? Str("absolute top-2 right-10 z-20 flex items-center gap-1 rounded-md border bg-popover p-1 "
+                           "text-popover-foreground shadow-md min-[900px]:right-[264px]")
+                     : Str("absolute top-2 right-10 z-20 flex items-center gap-1 rounded-md border bg-popover p-1 "
+                           "text-popover-foreground shadow-md"),
+           field,
+           ui.text("min-w-20 px-1 text-xs text-muted-foreground tabular-nums", ui.str(app->find_label.str()))
+               ->role("status")
+               ->test_id("editor-find-count"),
+           button("Previous match", "editor-find-previous", icons::ChevronUp, [app] { find_go(app, FindStep::Previous); }),
+           button("Next match", "editor-find-next", icons::ChevronDown, [app] { find_go(app, FindStep::Next); }),
+           button("Close find", "editor-find-close", icons::X,
+                  [app, doc] {
+                    find_close(app);
+                    focus_document(app, doc, last_input_keyboard(doc));
+                  }))
+      ->role("search")
+      ->test_id("editor-find");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The link editor's bar (Ctrl+K; document.h): a field docked above the status line, as the menus
+// are until the editor places them at the caret, and when the range has a link a button that
+// removes it. Each opening focuses the field with its text selected. Enter links and Escape closes
+// the bar, and both give the focus back to the document; an href the links plugin refuses
+// ("javascript:alert(1)") keeps the bar open with the field marked invalid until its text changes.
+
+struct LinkBarProps {
+  App* app = nullptr;
+  bool operator==(const LinkBarProps&) const = default;
+};
+
+// Whether the link editor is open over a document that takes edits.
+inline bool link_editing(const App* app) {
+  const model::StateRef state = app->ed.alive() ? app->ed.state() : model::StateRef();
+  const model::LinkState* ls = state ? model::link_state(*state) : nullptr;
+  return ls && ls->editing && editable(app);
+}
+
+// Enter in the field (text: its text) or the remove button (empty text).
+inline void link_enter(App* app, Document* doc, Str text, bool visible) {
+  if (link_apply(app, text)) {
+    focus_document(app, doc, visible);
+  } else if (!app->link_refused) {
+    app->link_refused = true;
+    link_bump(app);
+  }
+}
+
+inline Node* LinkBar(Ui& ui, const LinkBarProps& p) {
+  App* app = p.app;
+  app->link_tick = ui.use_state<u32>(0);
+  const Ref<Element*> input = ui.use_ref<Element*>(nullptr);
+  Document* doc = ui.document();
+  ui.use_layout_effect(
+      [input, doc] {
+        Element* el = input.get();
+        if (!el) return;
+        focus(doc, el, true);
+        if (doc->text_input) text_field_select(doc->text_input, el, 0, (u32)el->text.len());
+      },
+      app->link_opens);
+  if (!link_editing(app)) return nullptr;
+  const model::StateRef state = app->ed.state();
+  const model::LinkState* ls = model::link_state(*state);
+  const model::MarkType* type = state->schema()->mark_type("link");
+  const bool linked = type && ls->from < ls->to && state->doc->range_has_mark(ls->from, ls->to, type);
+  Node* field = Input(ui, InputProps{.classes = "h-7 w-72",
+                                     .placeholder = "Paste or type a link",
+                                     .default_value = ui.str(app->link_text.str()),
+                                     .invalid = app->link_refused,
+                                     .on_input =
+                                         [app](Event& e) {
+                                           app->link_text.clear();
+                                           app->link_text.append(e.text);
+                                           if (!app->link_refused) return;
+                                           app->link_refused = false;
+                                           link_bump(app);
+                                         }})
+                    // A new field for each opening, which starts from the link's href.
+                    ->key(app->link_opens)
+                    ->ref(input)
+                    ->aria("label", "Link")
+                    ->test_id("editor-link-input")
+                    ->on_key_down([app, doc](Event& e) {
+                      if (e.prevented || e.mods) return;
+                      if (e.key == platform::Key::Enter) {
+                        e.prevent_default();
+                        link_enter(app, doc, app->link_text.str(), true);
+                      } else if (e.key == platform::Key::Escape) {
+                        e.prevent_default();
+                        link_close(app);
+                        focus_document(app, doc, true);
+                      }
+                    });
+  Node* remove = linked ? Button(ui,
+                                 ButtonProps{.variant = ButtonVariant::Ghost,
+                                             .size = ButtonSize::IconXs,
+                                             .on_click = [app, doc] { link_enter(app, doc, Str(), last_input_keyboard(doc)); }},
+                                 ui.icon("", icons::Unlink))
+                              ->aria("label", "Remove link")
+                              ->test_id("editor-link-remove")
+                        : nullptr;
+  return ui
+      .div("absolute bottom-2 left-10 z-20 flex items-center gap-1 rounded-md border bg-popover p-1 "
+           "text-popover-foreground shadow-md",
+           ui.icon("mx-1 size-4 shrink-0 text-muted-foreground", icons::Link), field, remove)
+      ->role("group")
+      ->aria("label", "Edit link")
+      ->test_id("editor-link");
+}
+
+inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
+  App* app = p.app;
+  app->tick = ui.use_state<u32>(0);
+  app->ed = editor::use_editor(ui, [app] { return first_state(app); });
+  app->column = ui.use_ref<Element*>(nullptr);
+  Document* doc = ui.document();
+  ui.use_layout_effect([app, doc] { focus_document(app, doc, false); });
+  const bool dirty = is_dirty(app);
+  app->shown_dirty = dirty;
+  ui.use_effect([app] { update_title(app); }, dirty, app->name_rev);
+
+  // A menu closing after its entry ran gives the focus back to the document, not to its trigger
+  // (the unsaved changes dialog, when the entry opened it, takes it instead).
+  MenuContentCallbacks on;
+  on.on_close_auto_focus = [app, doc](Event& e) {
+    if (!app->picked) return;
+    app->picked = false;
+    e.prevent_default();
+    if (app->ask == Then::None && !app->drop_open) focus_document(app, doc, last_input_keyboard(doc));
+  };
+  const model::StateRef state = app->ed.state();
+  Node** menus = ui.alloc<Node*>(kMenuCount);
+  usize count = 0;
+  for (u32 m = 0; m < kMenuCount; ++m) {
+    if (!state || !menu_available(m, *state)) continue;
+    const Str name = cstr(kMenuNames[m]);
+    menus[count++] = ui.c(MenubarMenu, MenubarMenuProps{.value = name}, ui.c(MenubarTrigger, MenuTriggerProps{}, name),
+                          ui.c(MenubarContent, MenubarContentProps{.on = on}, ui.c(MenuList, MenuListProps{.app = app, .menu = m})))
+                         ->key(name);
+  }
+  Node* bar = ui.div("flex shrink-0 items-center",
+                     ui.c(Menubar, MenubarProps{.classes = "h-8 border-0 bg-transparent p-0 shadow-none"},
+                          Slice<Node*>{menus, count}))
+                  // Escape on a closed menu's trigger: back to the document.
+                  ->on(EventType::KeyDown, [app, doc](Event& e) {
+                    if (e.prevented || e.mods || e.key != platform::Key::Escape || !e.target) return;
+                    const Attr* slot = find_attr(e.target, "data-slot");
+                    if (!slot || slot->value != Str("menubar-trigger") || !document_box(app)) return;
+                    e.prevent_default();
+                    focus_document(app, doc, true);
+                  });
+  Node* dot = dirty ? ui.div("size-2 shrink-0 rounded-full bg-muted-foreground")
+                          ->role("img")
+                          ->aria("label", "Unsaved changes")
+                          ->test_id("editor-dirty")
+                    : nullptr;
+  Node* title = ui.div("flex min-w-0 items-center gap-1.5 px-3",
+                       ui.text("min-w-0 shrink truncate text-sm group-data-[active=false]/titlebar:text-muted-foreground",
+                               ui.str(name_of(app)))
+                           ->test_id("editor-title"),
+                       dot);
+  // The textbox spans the window, so a press beside the text lands in the document. Its padding
+  // leaves 40 px on each side, and on the right the outline's column too (200 px and a 24 px gap)
+  // when the window is at least 900 px wide and the document has a heading: in a 1366 px window
+  // the text runs from x 40 to 1326, or to 1102 beside the outline; at 800 px from 40 to 760. The
+  // first heading typed moves the right edge once (the outline plugin re-renders the window).
+  const bool outline = state && has_outline(*state);
+  app->shown_outline = outline;
+  const Str box = outline ? Str("min-h-0 w-full flex-1 pl-10 pr-10 py-6 outline-none min-[900px]:pr-[264px]")
+                          : Str("min-h-0 w-full flex-1 pl-10 pr-10 py-6 outline-none");
+  const editor::EditorViewProps view{
+      .classes = box, .label = "Document", .on_scroll = [app] { outline_spy(app); }, .editable = editable(app)};
+  return ui
+      .div("flex h-screen flex-col overflow-hidden bg-background text-sm text-foreground",
+           ui.c(TitleBar, TitleBarProps{.classes = "h-10 gap-1 ps-2"}, bar, ui.div("flex-1"), title, ui.div("flex-1")),
+           file_banner(ui, app),
+           ui.div("relative flex min-h-0 flex-1 flex-col", editor::editor_view(ui, app->ed, view),
+                  ui.c(OutlineArea, OutlineAreaProps{.app = app}), ui.c(SuggestMenu, SuggestMenuProps{.app = app}),
+                  ui.c(FindBar, FindBarProps{.app = app, .outline = outline}), ui.c(LinkBar, LinkBarProps{.app = app}))
+               ->ref(app->column),
+           status_line(ui, app, dirty), ask_dialog(ui, app, doc), drop_dialog(ui, app, doc))
+      // The file keys where the document does not have the focus (the menu bar, a banner's button).
+      ->on(EventType::KeyDown,
+           [app](Event& e) {
+             if (e.prevented) return;
+             const model::Command* c = app->file_keys.find(e.key, e.mods);
+             if (c && app->ed.run(*c)) e.prevent_default();
+           })
+      ->test_id("editor-app");
+}
+
+}  // namespace editor_app

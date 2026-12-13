@@ -1,0 +1,18 @@
+BasedOnStyle: LLVM
+IndentWidth: 2
+ColumnLimit: 130
+BreakBeforeBraces: Attach
+BreakStringLiterals: false
+PointerAlignment: Left
+SortIncludes: Never
+ReflowComments: Never
+SpaceAfterTemplateKeyword: false
+SpacesBeforeTrailingComments: 2
+FixNamespaceComments: false
+AlignTrailingComments:
+  Kind: Leave
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+AllowShortLoopsOnASingleLine: true
+BreakTemplateDeclarations: Leave
+AllowShortCaseLabelsOnASingleLine: true
+IndentCaseLabels: true

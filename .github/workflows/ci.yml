@@ -1,0 +1,220 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v5
+      - name: Read INKWELL_REV
+        id: rev
+        shell: bash
+        run: echo "sha=$(tr -d ' \r\n' < INKWELL_REV)" >> "$GITHUB_OUTPUT"
+      - name: Checkout Inkwell library
+        uses: actions/checkout@v5
+        with:
+          repository: megashrieks/inkwell
+          ref: ${{ steps.rev.outputs.sha }}
+          path: deps/inkwell
+          ssh-key: ${{ secrets.INKWELL_DEPLOY_KEY }}
+      - name: Cache LLVM 23.1.7
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LOCALAPPDATA }}\llvm-23.1.7
+          key: llvm-23.1.7-windows-x64
+      - name: Install LLVM 23.1.7
+        shell: pwsh
+        run: |
+          $name = 'clang+llvm-23.1.7-x86_64-pc-windows-msvc'
+          $dir = Join-Path $env:LOCALAPPDATA 'llvm-23.1.7'
+          $bin = Join-Path $dir "$name\bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $bin 'clang-cl.exe'))) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP 'llvm.tar.xz'
+            curl.exe -fsSL -o $archive "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/$name.tar.xz"
+            & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $dir
+          }
+          & (Join-Path $bin 'clang-cl.exe') --version
+          "IW_LLVM=$bin" >> $env:GITHUB_ENV
+      - name: Release build
+        shell: cmd
+        run: build.bat release
+      - name: Release hygiene check
+        shell: pwsh
+        run: tests\check_release_hygiene.ps1
+      - name: Release tests
+        shell: cmd
+        run: build.bat release tests
+      - name: Debug build (ASan + UBSan)
+        shell: cmd
+        run: build.bat debug
+      - name: Debug CLI checks
+        shell: pwsh
+        run: tests\test_editor_cli.ps1
+      - name: Debug tests (ASan + UBSan)
+        shell: cmd
+        run: build.bat debug tests
+      - name: Capture README screenshots
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        shell: pwsh
+        run: tools\capture_screenshots.ps1 -OutDir build\screenshots
+      - name: Upload README screenshots
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@v4
+        with:
+          name: readme-screenshots
+          path: build/screenshots/*.png
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Read INKWELL_REV
+        id: rev
+        run: echo "sha=$(tr -d ' \r\n' < INKWELL_REV)" >> "$GITHUB_OUTPUT"
+      - name: Checkout Inkwell library
+        uses: actions/checkout@v5
+        with:
+          repository: megashrieks/inkwell
+          ref: ${{ steps.rev.outputs.sha }}
+          path: deps/inkwell
+          ssh-key: ${{ secrets.INKWELL_DEPLOY_KEY }}
+      - name: Install clang 23 and X11/GL/Xvfb dependencies
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo 'deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang-23 lld-23 libclang-rt-23-dev libx11-dev libxkbcommon-dev libegl-dev \
+            libgl-dev fonts-dejavu-core xvfb libgl1-mesa-dri
+      - name: Release build
+        run: ./build.sh release
+      - name: Release hygiene check
+        run: ./tests/check_release_hygiene.sh
+      - name: Release tests
+        run: xvfb-run -a ./build.sh release tests
+      - name: Debug build (ASan + UBSan)
+        run: ./build.sh debug
+      - name: Debug tests (ASan + UBSan)
+        run: xvfb-run -a ./build.sh debug tests
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Read INKWELL_REV
+        id: rev
+        run: echo "sha=$(tr -d ' \r\n' < INKWELL_REV)" >> "$GITHUB_OUTPUT"
+      - name: Checkout Inkwell library
+        uses: actions/checkout@v5
+        with:
+          repository: megashrieks/inkwell
+          ref: ${{ steps.rev.outputs.sha }}
+          path: deps/inkwell
+          ssh-key: ${{ secrets.INKWELL_DEPLOY_KEY }}
+      - name: Cache LLVM 23.1.5
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/llvm-23.1.5-macos-arm64
+          key: llvm-23.1.5-macos-arm64
+      - name: Install upstream clang 23 (ARM64)
+        run: |
+          dir="$HOME/.cache/llvm-23.1.5-macos-arm64"
+          llvm="$dir/LLVM-23.1.5-macOS-ARM64"
+          if [ ! -x "$llvm/bin/clang++" ]; then
+            mkdir -p "$dir"
+            curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/LLVM-23.1.5-macOS-ARM64.tar.xz | tar -xJ -C "$dir"
+          fi
+          "$llvm/bin/clang++" --version
+          echo "CXX=$llvm/bin/clang++" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+      - name: Release build
+        run: ./build.sh release
+      - name: Release hygiene check
+        run: ./tests/check_release_hygiene.sh
+      - name: Release tests
+        run: ./build.sh release tests
+      - name: Debug build (ASan + UBSan)
+        run: ./build.sh debug
+      - name: Debug tests (ASan + UBSan)
+        run: ./build.sh debug tests
+
+  screenshots:
+    runs-on: ubuntu-latest
+    needs: windows
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+      - name: Download README screenshots
+        uses: actions/download-artifact@v4
+        with:
+          name: readme-screenshots
+          path: build/new-screenshots
+      - name: Losslessly recompress README screenshots
+        run: |
+          python3 - <<'PY'
+          import pathlib, struct, zlib
+
+          def chunk(typ, body):
+              return struct.pack(">I", len(body)) + typ + body + struct.pack(">I", zlib.crc32(typ + body) & 0xffffffff)
+
+          for p in sorted(pathlib.Path("build/new-screenshots").glob("*.png")):
+              data = p.read_bytes()
+              assert data[:8] == b"\x89PNG\r\n\x1a\n", f"not a PNG: {p}"
+              pos, ihdr, idat = 8, None, bytearray()
+              while pos < len(data):
+                  ln, typ = struct.unpack(">I4s", data[pos:pos + 8])
+                  body = data[pos + 8:pos + 8 + ln]
+                  pos += 12 + ln
+                  if typ == b"IHDR":
+                      ihdr = body
+                  elif typ == b"IDAT":
+                      idat.extend(body)
+              assert ihdr is not None, f"missing IHDR: {p}"
+              raw = zlib.decompress(bytes(idat))
+              out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+              p.write_bytes(out)
+              print(f"{p.name}: {len(data)} -> {len(out)} bytes")
+          PY
+      - name: Update orphan assets branch when screenshots changed
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          new_hashes=$(cd build/new-screenshots && LC_ALL=C sha256sum *.png | LC_ALL=C sort)
+          old_hashes=""
+          if git fetch --depth=1 origin assets 2>/dev/null; then
+            mkdir -p build/old-screenshots
+            git archive origin/assets | tar -x -C build/old-screenshots
+            if ls build/old-screenshots/*.png >/dev/null 2>&1; then
+              old_hashes=$(cd build/old-screenshots && LC_ALL=C sha256sum *.png | LC_ALL=C sort)
+            fi
+          fi
+          if [ "$new_hashes" = "$old_hashes" ]; then
+            echo "Screenshots unchanged; skipping assets branch update."
+            exit 0
+          fi
+          mkdir -p build/assets-repo
+          cp build/new-screenshots/*.png build/assets-repo/
+          cd build/assets-repo
+          git init -b assets
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add *.png
+          git commit -m "Update README screenshots for ${GITHUB_SHA::12}"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force origin assets:assets
