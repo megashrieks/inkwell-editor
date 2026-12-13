@@ -1228,11 +1228,13 @@ TEST(editor_app_menu_anchored_to_cursor) {
     TempDir dir("edmenupos");
     const Str path = dir.at("tall.md");
     String md;
-    for (u32 i = 0; i < 16; ++i) md.appendf("line %u\n\n", i);
+    // Generate enough lines that placing the menu below line 17 clips past the column bottom
+    // regardless of system font line-height differences across platforms.
+    for (u32 i = 0; i < 20; ++i) md.appendf("line %u\n\n", i);
     REQUIRE(write_file(path, md.str()));
     Fixture f(path);
     model::Transaction tr = f.app.ed.state()->tr();
-    tr.set_selection(model::text_selection(tr.doc.get(), f.end_of("line 14")));
+    tr.set_selection(model::text_selection(tr.doc.get(), f.end_of("line 17")));
     f.app.ed.dispatch(tr);
     f.s.act();
     f.s.key(Key::Enter);
@@ -1246,6 +1248,7 @@ TEST(editor_app_menu_anchored_to_cursor) {
     REQUIRE(r.y1 > r.y0);
     const Rect col_box = f.s.box(col);
     const Rect menu_box = f.s.box(menu);
+    REQUIRE(r.y1 + 4.0f + menu_box.h() > col_box.h() - 8.0f);
     EXPECT_NEAR(menu_box.y1, col_box.y0 + r.y0 - 4.0f, 1.0f);
     EXPECT(menu_box.y0 >= col_box.y0 + 8.0f);
     EXPECT(menu_box.y1 <= col_box.y1 - 8.0f);
