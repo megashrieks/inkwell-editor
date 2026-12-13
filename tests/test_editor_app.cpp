@@ -551,8 +551,8 @@ TEST(editor_app_outline_popover_below_900_px) {
 // The outline marks the heading at the view's top: the last one whose top is at or above it, by a
 // binary search over the headings' tops (at most 6 read for 50 headings). With "## Part i" at block
 // 200 x i: block 2,001 at the top marks Part 10; Part 10 at the top marks it, and a wheel notch up
-// from there (100 px) marks Part 9; block 8,001 marks Part 40, and the column's list scrolls to its
-// entry.
+// from there (40 px on macOS, 100 px elsewhere) marks Part 9; block 8,001 marks Part 40, and the
+// column's list scrolls to its entry.
 TEST(editor_app_outline_marks_the_heading_at_the_top) {
   ArenaScope scope(scratch());
   TempDir dir("edspy");
@@ -574,8 +574,9 @@ TEST(editor_app_outline_marks_the_heading_at_the_top) {
   f.s.act();
   EXPECT_EQ(ed.scroll_offset(), ed.block_top(2000));
   EXPECT_EQ(marked(f.s).str(), "Part 10");
+  constexpr f64 kWheelStep = IW_OS_MACOS ? 40.0 : 100.0;
   f.s.wheel(document_box(f.s), {0, 1});
-  EXPECT_EQ(ed.scroll_offset(), ed.block_top(2000) - 100);
+  EXPECT_EQ(ed.scroll_offset(), ed.block_top(2000) - kWheelStep);
   EXPECT_EQ(marked(f.s).str(), "Part 9");
   EXPECT_EQ(top_heading(f.app).str(), "Part 9");
   ed.scroll_to_block(8001);
