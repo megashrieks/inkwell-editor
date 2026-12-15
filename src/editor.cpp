@@ -504,8 +504,8 @@ int main(int argc, char** argv) {
   win->show();
   const int code = pf::run();
 #endif
-  // A save or export still in flight (the system ended the loop) finishes first.
-  while (app->saving || app->exporting) {
+  // A save, export, or page creation still in flight (the system ended the loop) finishes first.
+  while (app->saving || app->exporting || app->creating_page) {
     if (!pf::pump()) break;
     sleep_ms(1);
   }

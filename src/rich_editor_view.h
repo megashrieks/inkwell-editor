@@ -534,6 +534,7 @@ struct EditorCore {
   i32 hover_link_from = -1, hover_link_to = -1;  // content offsets of the hovered link in its textblock
   i32 render_hover_from = -1, render_hover_to = -1;  // active hovered link range during editor_textblock
   EditorHover hover;
+  Fn<void()> on_scroll;
   Fn<void()> on_hover_change;
   Fn<bool(Str)> on_copy_code;
   // Drawn-mark buffers of owners that hold no marks: an owner drawing its first mark takes one, so
@@ -738,6 +739,7 @@ inline void editor_focus(EditorCore* c, bool focused);
 // rect in a block's box moved into the view's box (editor_marks.h).
 inline bool editor_caret_rect(EditorCore* c, u32 slot, i32 start, i32 pos, bool upstream, EditorMark* out);
 inline Rect editor_in_view(EditorCore* c, u32 slot, Rect r, bool outer = false);
+inline Rect editor_clip_in_view(EditorCore* c, u32 slot, bool outer = false);
 inline u32 editor_owner_at(EditorCore* c, i32 pos, i32* start);
 // Moves that read the layout, and input waiting for it (editor_motion.h). The placer reads the
 // visual lines of the textblocks a range covers in part through editor_line_items too.
@@ -760,6 +762,7 @@ inline void editor_drag_placed(EditorCore* c);
 inline bool editor_hit_content(EditorCore* c, f64 y, f32 x, EditorHit* out);
 inline void editor_press_replay(EditorCore* c, const EditorInput& in);
 inline i32 editor_pos_at_point(EditorCore* c, V2 p);
+inline bool editor_slot_composing(EditorCore* c, u32 slot);
 
 // Text and hard breaks render as text ("\n" for a break); other inline nodes are chips.
 inline bool editor_texty(const model::Node* n) { return n->is_text() || n->type->linebreak_replacement; }
@@ -1244,6 +1247,12 @@ inline void editor_show_preedit(EditorCore* c, i32 from, i32 to, u64 key, Str te
   pe.key = key;
   ++pe.serial;
   editor_preedit_text(pe, text, caret);
+  if (c->hover_slot != kEditorNoSlot && c->hover_slot < c->slots.len) {
+    i32 ps = 0;
+    const u32 pslot = editor_owner_at(c, from, &ps);
+    if (c->ime_slot == c->hover_slot || pslot == c->hover_slot || c->slots[c->hover_slot].key == key)
+      editor_hover_clear(c);
+  }
   editor_tick_key(c, pe.key);
   editor_tick(c->placer);
 }
@@ -2361,7 +2370,14 @@ inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                Slice<ui::Node*>(kids, k))
             ->data("slot", "code-block-content")
             ->ref(c->slots[slot].text_element);
-    ui::Node* scroller = ui.div("min-w-0 flex-1 overflow-x-auto scrollbar-thin", content)->data("slot", "code-block-scroll");
+    ui::Node* scroller = ui.div("min-w-0 flex-1 overflow-x-auto scrollbar-thin", content)
+                             ->data("slot", "code-block-scroll")
+                             ->on(ui::EventType::Scroll, [core](ui::Event&) {
+                               if (EditorCore* ec = core.ptr(); ec && ec->on_scroll) {
+                                 Fn<void()> fn = ec->on_scroll;
+                                 fn();
+                               }
+                             });
     editor_code_gutter_text(code_lines, &c->code_gutter);
     ui::Node* gutter =
         ui.div("shrink-0 select-none pointer-events-none border-r border-border py-3 px-2.5 min-w-9 text-right "
@@ -3062,6 +3078,7 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
       c->ui = nullptr;
       c->root = {};
       c->ime = {};
+      c->on_scroll = {};
       c->on_hover_change = {};
       c->on_copy_code = {};
       c->hover = {};
@@ -3124,6 +3141,7 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
   c->ui = &ui;
   c->root = root;
   c->ime = ime;
+  c->on_scroll = p.on_scroll;
   c->on_hover_change = p.on_hover_change;
   c->on_copy_code = p.on_copy_code;
   c->blink_ms = p.caret_blink_ms;
@@ -3481,6 +3499,28 @@ struct EditorHandle {
     detail::EditorMark m;
     if (slot == detail::kEditorNoSlot || !detail::editor_caret_rect(c, slot, start, pos, false, &m)) return {};
     return detail::editor_in_view(c, slot, {m.x0, m.y0, m.x1, m.y1});
+  }
+  // Overflow clip box for the textblock owner at model position pos, in the view's box (logical px,
+  // same coordinate space as coords_at_pos). Empty when pos's block is not mounted.
+  Rect clip_at_pos(i32 pos, ui::Site site = ui::Site()) const {
+    detail::EditorCore* c = live(site, "clip_at_pos");
+    if (!c || !c->view.state) return {};
+    const i32 size = c->view.state->doc->content_size();
+    if (pos < 0 || pos > size) return {};
+    i32 start = 0;
+    const u32 slot = detail::editor_owner_at(c, pos, &start);
+    if (slot == detail::kEditorNoSlot) return {};
+    return detail::editor_clip_in_view(c, slot);
+  }
+  // True when an IME composition is active in the block owning model position pos.
+  bool composing_at(i32 pos, ui::Site site = ui::Site()) const {
+    detail::EditorCore* c = live(site, "composing_at");
+    if (!c || !c->preedit.active || !c->view.state) return false;
+    const i32 size = c->view.state->doc->content_size();
+    if (pos < 0 || pos > size) return false;
+    i32 start = 0;
+    const u32 slot = detail::editor_owner_at(c, pos, &start);
+    return slot != detail::kEditorNoSlot && detail::editor_slot_composing(c, slot);
   }
   // The position a press at p (in the view's box, logical px, as caret_box gives) would put the
   // caret at, or the chip or block atom it would select: the stop nearest p on the visual line

@@ -179,6 +179,8 @@ struct App {
   const model::Node* link_pop_dismissed_doc = nullptr;
   i32 link_pop_dismissed_from = -1;
   i32 link_pop_dismissed_to = -1;
+  bool link_commit_tracking = false;
+  i32 link_commit_pos = -1;
   // The suggestion menu (editor_app.h): the open suggestion it shows (suggest_menu.h), the item
   // Enter chooses, and the markdown files beside the document that the Pages menu lists.
   ui::StateHandle<u32> menu_tick;  // set: the menu renders again
@@ -1102,13 +1104,20 @@ inline bool link_preview_validate(const model::EditorState& state, const LinkPre
   return model::link_range_at(state, cand.from, &lr) && lr.mark && lr.mark->attr("href").str() == cand.href.str();
 }
 
+// True when a SuggestMenu popup is actually visible (open match with at least one matching item).
+inline bool menu_is_visible(App* app, const model::EditorState& state) {
+  const MenuMatch match = open_menu(state);
+  if (match.kind == MenuKind::None) return false;
+  menu_items(state, match, app->pages.slice(), app->menu_list);
+  return app->menu_list.len > 0;
+}
+
 // Active link or [[Title]] page-link preview target (hover takes precedence over caret).
 inline bool link_preview_target(App* app, LinkPreview* out) {
-  if (!app->ed.alive() || app->ask != Then::None || app->drop_open || app->theme_open ||
-      app->menu_kind != MenuKind::None)
-    return false;
+  if (!app->ed.alive() || app->ask != Then::None || app->drop_open || app->theme_open) return false;
   const model::StateRef state = app->ed.state();
   if (!state) return false;
+  if (menu_is_visible(app, *state)) return false;
   const model::LinkState* ls = model::link_state(*state);
   if (ls && ls->editing) return false;
 
@@ -1126,7 +1135,8 @@ inline bool link_preview_target(App* app, LinkPreview* out) {
       return true;
     }
   }
-  if (app->link_pop_held && link_preview_validate(*state, app->link_pop_hold)) {
+  if (app->link_pop_held && !app->ed.composing_at(app->link_pop_hold.from) &&
+      link_preview_validate(*state, app->link_pop_hold)) {
     if (out) {
       out->kind = app->link_pop_hold.kind;
       out->from = app->link_pop_hold.from;
@@ -1162,13 +1172,20 @@ inline void link_hover_changed(App* app) {
     link_pop_clear_copied_timer(app);
     link_pop_bump(app);
   } else if (app->link_pop_held) {
-    link_pop_schedule_close(app);
+    if (app->ed.composing_at(app->link_pop_hold.from)) {
+      link_pop_clear_hold(app);
+      link_pop_bump(app);
+    } else {
+      link_pop_schedule_close(app);
+    }
   } else {
     link_pop_bump(app);
   }
 }
 
 inline void link_preview_dismiss(App* app) {
+  link_pop_clear_hold(app);
+  if (app->ed.alive()) app->ed.clear_hover();
   link_pop_clear_hold(app);
   if (const model::StateRef state = app->ed.alive() ? app->ed.state() : model::StateRef()) {
     app->link_pop_dismissed_doc = state->doc.get();
@@ -1178,17 +1195,18 @@ inline void link_preview_dismiss(App* app) {
   link_pop_bump(app);
 }
 
-// Maps a document offset across an active IME commit (which replaces the selection/preedit range).
+// Commits active IME and maps a document offset through the commit transaction's mapping.
+// Returns -1 if the commit overwrote/deleted the target position.
 inline i32 link_commit_and_map(App* app, i32 pos) {
   const model::StateRef before = app->ed.state();
-  const i32 before_size = before ? before->doc->content_size() : 0;
-  const i32 before_to = before ? before->selection.to() : 0;
+  if (!before) return -1;
+  app->link_commit_tracking = true;
+  app->link_commit_pos = pos;
   app->ed.commit_ime();
-  const model::StateRef after = app->ed.state();
-  if (!before || !after || before->doc.get() == after->doc.get()) return pos;
-  const i32 delta = after->doc->content_size() - before_size;
-  if (delta != 0 && pos >= before_to) return pos + delta;
-  return pos;
+  const i32 mapped = app->link_commit_pos;
+  app->link_commit_tracking = false;
+  app->link_commit_pos = -1;
+  return mapped;
 }
 
 // Opens LinkBar on the target link after committing active IME and re-validating post-commit bounds.
@@ -1278,11 +1296,8 @@ inline bool link_pointer_down(model::ViewLike* view, const editor::EditorPress& 
         return true;
       }
       app->link_pop_dismissed_doc = nullptr;
-      model::Transaction tr = view->state->tr();
-      tr.set_selection(model::node_selection(doc, press.node_pos));
-      view->dispatch(view, tr);
       link_pop_bump(app);
-      return true;
+      return false;
     }
   }
   constexpr u8 kMod = model::kMacKeys ? pf::ModSuper : pf::ModCtrl;
@@ -1335,15 +1350,21 @@ inline model::RcRef link_field_apply(const model::Plugin* plugin, const model::T
   }
   const bool doc_changed = old.doc.get() != next.doc.get();
   const bool sel_changed = !old.selection.eq(next.selection);
+  if (doc_changed && app->link_commit_tracking && app->link_commit_pos >= 0) {
+    const model::MapResult mr = tr.mapping.map_result(app->link_commit_pos, 1);
+    app->link_commit_pos = mr.deleted() ? -1 : mr.pos;
+  }
   if (doc_changed || sel_changed) {
     const bool was_held = app->link_pop_held;
     if (doc_changed && was_held) {
       bool mapped_ok = false;
       if (app->link_pop_inside) {
-        const i32 mf = tr.mapping.map(app->link_pop_hold.from, 1);
-        const i32 mt = tr.mapping.map(app->link_pop_hold.to, -1);
+        const model::MapResult mfr = tr.mapping.map_result(app->link_pop_hold.from, 1);
+        const model::MapResult mtr = tr.mapping.map_result(app->link_pop_hold.to, -1);
+        const i32 mf = mfr.pos;
+        const i32 mt = mtr.pos;
         const i32 dsz = next.doc->content_size();
-        if (mf >= 0 && mf < dsz && mt > mf && mt <= dsz) {
+        if (!mfr.deleted() && !mtr.deleted() && mf >= 0 && mf < dsz && mt > mf && mt <= dsz) {
           if (app->link_pop_hold.kind == editor::EditorHoverKind::Link) {
             model::LinkRange lr;
             if (model::link_range_at(next, mf, &lr) && lr.mark &&
@@ -1486,9 +1507,11 @@ inline model::RcRef menu_field_init(const model::Plugin* plugin, const model::St
 // Every state passes here, as with the file plugin: the menu renders again when the open suggestion
 // differs from what it shows ("@D" then "@Da"), and reads the installed state.
 inline model::RcRef menu_field_apply(const model::Plugin* plugin, const model::Transaction&, const model::RcObject* value,
-                                     const model::EditorState&, const model::EditorState& next) {
+                                     const model::EditorState& old, const model::EditorState& next) {
   App* app = (App*)plugin->spec.data;
-  if (!menu_shows(app, open_menu(next))) menu_bump(app);
+  const MenuMatch now = open_menu(next);
+  if (!menu_shows(app, now)) menu_bump(app);
+  if (menu_is_visible(app, old) != menu_is_visible(app, next)) link_pop_bump(app);
   return model::RcRef(value);
 }
 
@@ -2460,7 +2483,7 @@ inline void export_html_dialog(App* app) {
 // flight finishes first (its temporary is renamed or removed), then the app asks or closes.
 inline bool request_close(App* app) {
   if (app->leaving || app->stopped) return true;
-  if (app->dialog || app->ask != Then::None || app->drop_open || app->exporting) return false;
+  if (app->dialog || app->ask != Then::None || app->drop_open || app->exporting || app->creating_page) return false;
   if (app->theme_open) {
     theme_close(app, false);
     return false;
@@ -2502,7 +2525,7 @@ inline bool file_command(const model::Command& self, const model::EditorState&, 
   App* app = (App*)self.p;
   const FileAct act = (FileAct)self.a;
   if (app->loading || app->leaving || app->stopped || app->dialog || app->ask != Then::None || app->drop_open ||
-      app->theme_open)
+      app->theme_open || app->creating_page)
     return false;
   if (app->saving && act != FileAct::Save) return false;
   if (!dispatch) return true;

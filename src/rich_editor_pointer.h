@@ -175,6 +175,17 @@ inline bool editor_hit_row(EditorCore* c, u32 index, V2 p, EditorHit* out) {
     const Rect tbox = ui::element_box(text_el, doc).border;
     x = p.x - tbox.x0;
     y = p.y - tbox.y0;
+    if (node->type->code && text_el->parent) {
+      const ui::Attr* slot_attr = ui::find_attr(text_el->parent, "data-slot");
+      if (slot_attr && slot_attr->value == Str("code-block-scroll")) {
+        const Rect sbox = ui::element_box(text_el->parent, doc).padding;
+        if (p.x < sbox.x0) {
+          x = 0.0f;
+        } else if (p.x > sbox.x1) {
+          x = max(0.0f, sbox.x1 - tbox.x0);
+        }
+      }
+    }
     out->local = {x, y};
   }
   const EditorLineWant at_y[] = {{.by_y = true, .y = y}};
@@ -714,12 +725,20 @@ inline bool editor_find_link_at(EditorCore* c, const ui::Document* doc, ui::Elem
   return true;
 }
 
+inline bool editor_slot_composing(EditorCore* c, u32 slot) {
+  if (!c->preedit.active || slot >= c->slots.len) return false;
+  if (c->ime_slot == slot) return true;
+  if (c->preedit.key != 0 && c->slots[slot].key == c->preedit.key) return true;
+  i32 ps = 0;
+  return c->ime_slot == kEditorNoSlot && editor_owner_at(c, c->preedit.from, &ps) == slot;
+}
+
 inline bool editor_link_at_local(EditorCore* c, i32 pos, V2 local, i32* out_from, i32* out_to, String* out_href) {
   const ui::Document* doc = c->ui ? c->ui->document() : nullptr;
   if (!doc || !c->view.state || pos < 0 || pos > c->view.state->doc->content_size()) return false;
   i32 start = 0;
   const u32 slot = editor_owner_at(c, pos, &start);
-  if (slot == kEditorNoSlot || !c->slots[slot].live) return false;
+  if (slot == kEditorNoSlot || !c->slots[slot].live || editor_slot_composing(c, slot)) return false;
   ui::Element* owner = editor_text_owner(c->slots[slot]);
   const model::Node* block = c->slots[slot].shown.node.get();
   i32 ofrom = -1, oto = -1;
@@ -809,13 +828,15 @@ inline void editor_hover_move(EditorCore* c, ui::Event& e) {
     if (node && node->type->name == "page_link") {
       i32 start = 0;
       const u32 slot = editor_owner_at(c, hit.under, &start);
+      if (slot == kEditorNoSlot || !c->slots[slot].live || editor_slot_composing(c, slot)) {
+        editor_hover_clear(c);
+        return;
+      }
       Rect view_rect{};
-      if (slot != kEditorNoSlot && c->slots[slot].live) {
-        Rect local_rect{};
-        if (editor_chip_rect(editor_text_owner(c->slots[slot]), c->slots[slot].shown.node.get(), hit.under - start,
-                             &local_rect)) {
-          view_rect = editor_in_view(c, slot, local_rect);
-        }
+      Rect local_rect{};
+      if (editor_chip_rect(editor_text_owner(c->slots[slot]), c->slots[slot].shown.node.get(), hit.under - start,
+                           &local_rect)) {
+        view_rect = editor_in_view(c, slot, local_rect);
       }
       editor_hover_set_target(c, slot, kEditorNoSlot, -1, -1, EditorHoverKind::PageLink, hit.under,
                               hit.under + node->node_size(), view_rect, node->attr("title").str());
@@ -828,7 +849,7 @@ inline void editor_hover_move(EditorCore* c, ui::Event& e) {
   }
   i32 start = 0;
   const u32 slot = editor_owner_at(c, hit.pos, &start);
-  if (slot == kEditorNoSlot || !c->slots[slot].live) {
+  if (slot == kEditorNoSlot || !c->slots[slot].live || editor_slot_composing(c, slot)) {
     editor_hover_clear(c);
     return;
   }
