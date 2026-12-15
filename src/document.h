@@ -37,6 +37,7 @@
 #include "platform/fs.h"
 #include "platform/platform.h"
 #include "plugins.h"
+#include "settings.h"
 #include "suggest_menu.h"
 
 namespace editor_app {
@@ -48,6 +49,7 @@ struct Host {
   Fn<void(Str title)> set_title;  // the OS title
   Fn<void()> close;               // closes the window (its close event comes back: request_close)
   Fn<void(const pf::FileDialogDesc&, Fn<void(const pf::FileDialogResult&)>)> file_dialog;
+  Fn<void(const EditorSettings&)> save_settings;
 };
 
 // What runs once the document is saved or dropped.
@@ -147,6 +149,13 @@ struct App {
   Array<MenuItem> menu_list;                              // scratch for the items
   Array<String> pages;  // "Quick start" for Quick start.md
   fs::Listing* pages_listing = nullptr;
+  // Persisted settings and in-app theme switcher dialog (theme_dialog.h).
+  EditorSettings settings = settings_default();
+  bool theme_open = false;
+  bool theme_cancel_keyboard = false;
+  ui::StateHandle<u32> theme_tick;
+  ui::Ref<ui::Element*> theme_button;
+
   // The file read before EditorApp's first render, which takes it: main() reads the file before
   // the window shows its first frame.
   model::StateRef first;
@@ -247,6 +256,32 @@ inline void find_bump(App* app) {
 // The link editor's bar shows what changed: opened, closed, the text refused.
 inline void link_bump(App* app) {
   if (app->link_tick.alive()) app->link_tick.set(app->link_tick.get() + 1);
+}
+
+// The theme picker dialog shows what changed: opened or closed.
+inline void theme_bump(App* app) {
+  if (app->theme_tick.alive()) app->theme_tick.set(app->theme_tick.get() + 1);
+}
+
+inline void theme_open(App* app) {
+  if (app->theme_open) return;
+  app->theme_cancel_keyboard = false;
+  app->theme_open = true;
+  theme_bump(app);
+}
+
+inline void theme_close(App* app, bool keyboard_cancel = false) {
+  if (!app->theme_open) return;
+  app->theme_cancel_keyboard = keyboard_cancel;
+  app->theme_open = false;
+  theme_bump(app);
+}
+
+inline void theme_commit(App* app, const ui::ThemeRow& row, ui::ThemeMode mode) {
+  app->settings.theme = &row;
+  app->settings.mode = mode;
+  if (app->host.save_settings) app->host.save_settings(app->settings);
+  theme_close(app, false);
 }
 
 // ---------------------------------------------------------------------------------------------

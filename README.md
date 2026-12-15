@@ -16,7 +16,7 @@ Inkwell Editor: a fast native rich-text and Markdown editor built with Inkwell U
 - **Document outline**: live heading outline sidebar with click-to-jump navigation.
 - **Find and replace**: incremental match highlighting, next/previous stepping, and in-place replacement.
 - **Crash-safe file persistence**: atomic temporary-file-and-rename saving with external disk-change detection and conflict prompts.
-- **Light and Dark themes**: full native light and dark palettes selectable from the interface or CLI.
+- **In-app theme switcher**: pick any Inkwell theme and Light, Dark, or System mode directly from the title bar with live preview and persisted settings.
 - **Tiny standalone binary**: compiled with Clang 23 with no CMake, no standard C++ library runtime bloat, and no third-party dependencies.
 
 ## Screenshots
@@ -36,13 +36,12 @@ Inkwell Editor: a fast native rich-text and Markdown editor built with Inkwell U
 ## CLI Usage
 
 ```text
-editor [path] [--theme light|dark] [--help] [--version]
+editor [path] [--help] [--version]
 ```
 
 Options:
 
 - `[path]`: optional Markdown file to open on startup.
-- `--theme light|dark`: choose the initial color theme.
 - `--help`, `-h`: print usage and exit.
 - `--version`, `-v`: print version information and exit.
 

@@ -3363,4 +3363,159 @@ TEST(editor_app_bench_rejects) {
   EXPECT_EQ(v.find("rejected").find("reason").string_or({}), "backend-changed");
   EXPECT(!v.find("rejected").has("count"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Issue #1: Persisted settings and in-app theme switcher in the title bar
+
+TEST(editor_app_settings_round_trip) {
+  ArenaScope scope(scratch());
+  TempDir dir("edset");
+  const Str path = join(dir.at("nested"), "settings.txt");
+  editor_app::EditorSettings loaded;
+  EXPECT(!editor_app::settings_load(path, &loaded));
+  EXPECT(loaded.theme == &ui::themes()[0]);
+  EXPECT(loaded.mode == ui::ThemeMode::System);
+
+  const ui::ThemeRow* blue = ui::theme_find("blue");
+  REQUIRE(blue);
+  editor_app::EditorSettings saved;
+  saved.theme = blue;
+  saved.mode = ui::ThemeMode::Dark;
+  REQUIRE(editor_app::settings_save(path, saved));
+
+  editor_app::EditorSettings restored;
+  REQUIRE(editor_app::settings_load(path, &restored));
+  EXPECT(restored.theme == blue);
+  EXPECT(restored.mode == ui::ThemeMode::Dark);
+
+  // Unknown keys and invalid theme/mode values do not break loading defaults.
+  editor_app::EditorSettings fallback;
+  editor_app::settings_parse("# comment\nunknown=1\ntheme=does-not-exist\nmode=bogus\n", &fallback);
+  EXPECT(fallback.theme == &ui::themes()[0]);
+  EXPECT(fallback.mode == ui::ThemeMode::System);
+}
+
+TEST(editor_app_theme_button_in_titlebar) {
+  Fixture f;
+  Element* title_el = f.s.get_by_test_id("editor-title");
+  Element* btn = f.s.get_by_test_id("editor-theme-button");
+  REQUIRE(title_el);
+  REQUIRE(btn);
+  const Rect title_box = ui::element_box(title_el, &f.s.doc).border;
+  const Rect btn_box = ui::element_box(btn, &f.s.doc).border;
+  EXPECT(btn_box.w() > 0 && btn_box.h() > 0);
+  EXPECT(btn_box.x0 > title_box.x1);
+  EXPECT(btn_box.y1 <= 40.5f);
+  const V2 mid{(btn_box.x0 + btn_box.x1) * 0.5f, (btn_box.y0 + btn_box.y1) * 0.5f};
+  EXPECT(f.s.hit_area(mid) == platform::HitArea::Client);
+}
+
+TEST(editor_app_theme_picker_live_preview_and_confirm) {
+  Fixture f;
+  f.s.rt.theme.set_mode(ui::ThemeMode::Light);
+  editor_app::EditorSettings persisted;
+  u32 saves = 0;
+  f.app.host.save_settings = [&](const editor_app::EditorSettings& s) {
+    persisted = s;
+    ++saves;
+  };
+  const ui::ThemeRow* initial = &f.s.rt.theme.row();
+  REQUIRE(initial == &ui::themes()[0]);
+
+  Element* btn = f.s.get_by_test_id("editor-theme-button");
+  REQUIRE(btn);
+  f.s.click(btn);
+  REQUIRE(f.s.query_by_test_id("editor-theme-dialog") != nullptr);
+  Element* search = f.s.get_by_test_id("editor-theme-search");
+  REQUIRE(search);
+  EXPECT(f.s.doc.focus == search);
+
+  // Arrow Down live-previews the next theme immediately on the runtime theme.
+  f.s.key(Key::Down);
+  const ui::ThemeRow* after_down = &f.s.rt.theme.row();
+  EXPECT(after_down != initial);
+  EXPECT_EQ(saves, 0u);
+
+  // Pointer hover over another option row live-previews that theme too.
+  Element* dialog = f.s.get_by_test_id("editor-theme-dialog");
+  Array<Element*> options = f.s.within(dialog).get_all_by_role(Role::Option);
+  REQUIRE(options.len >= 3u);
+  Element* hover_target = options[2];
+  f.s.hover(hover_target);
+  const ui::ThemeRow* after_hover = &f.s.rt.theme.row();
+  EXPECT(after_hover != after_down);
+  EXPECT_EQ(saves, 0u);
+
+  // Switching mode to Dark previews Dark mode live without persisting yet.
+  Element* dark_btn = f.s.within(dialog).get_by_role(Role::Radio, "Dark");
+  REQUIRE(dark_btn);
+  f.s.click(dark_btn);
+  EXPECT(f.s.rt.theme.mode() == ui::ThemeMode::Dark);
+  EXPECT_EQ(saves, 0u);
+
+  // Clicking a theme row commits both the chosen theme and Dark mode, persists settings, and
+  // returns focus to the document.
+  f.s.click(hover_target);
+  EXPECT(f.s.query_by_test_id("editor-theme-dialog") == nullptr);
+  EXPECT(&f.s.rt.theme.row() == after_hover);
+  EXPECT(f.s.rt.theme.mode() == ui::ThemeMode::Dark);
+  EXPECT_EQ(saves, 1u);
+  EXPECT(persisted.theme == after_hover);
+  EXPECT(persisted.mode == ui::ThemeMode::Dark);
+  EXPECT(f.s.doc.focus == document_box(f.s));
+}
+
+TEST(editor_app_theme_picker_escape_restores_theme_and_mode) {
+  Fixture f;
+  f.s.rt.theme.set_mode(ui::ThemeMode::Light);
+  u32 saves = 0;
+  f.app.host.save_settings = [&](const editor_app::EditorSettings&) { ++saves; };
+  const ui::ThemeRow* initial = &f.s.rt.theme.row();
+
+  Element* btn = f.s.get_by_test_id("editor-theme-button");
+  REQUIRE(btn);
+  f.s.click(btn);
+  Element* dialog = f.s.get_by_test_id("editor-theme-dialog");
+  REQUIRE(dialog);
+
+  // Preview both another theme (via arrow) and Dark mode (via toggle), then cancel with Escape.
+  f.s.key(Key::Down);
+  EXPECT(&f.s.rt.theme.row() != initial);
+  f.s.click(f.s.within(dialog).get_by_role(Role::Radio, "Dark"));
+  EXPECT(f.s.rt.theme.mode() == ui::ThemeMode::Dark);
+
+  f.s.key(Key::Escape);
+  EXPECT(f.s.query_by_test_id("editor-theme-dialog") == nullptr);
+  EXPECT(&f.s.rt.theme.row() == initial);
+  EXPECT(f.s.rt.theme.mode() == ui::ThemeMode::Light);
+  EXPECT_EQ(saves, 0u);
+  EXPECT(f.s.doc.focus == f.s.get_by_test_id("editor-theme-button"));
+}
+
+TEST(editor_app_theme_picker_apply_mode_only) {
+  Fixture f;
+  f.s.rt.theme.set_mode(ui::ThemeMode::Light);
+  editor_app::EditorSettings persisted;
+  u32 saves = 0;
+  f.app.host.save_settings = [&](const editor_app::EditorSettings& s) {
+    persisted = s;
+    ++saves;
+  };
+  const ui::ThemeRow* initial = &f.s.rt.theme.row();
+
+  f.s.click(f.s.get_by_test_id("editor-theme-button"));
+  Element* dialog = f.s.get_by_test_id("editor-theme-dialog");
+  REQUIRE(dialog);
+  f.s.click(f.s.within(dialog).get_by_role(Role::Radio, "Dark"));
+  EXPECT(f.s.rt.theme.mode() == ui::ThemeMode::Dark);
+  f.s.click(f.s.get_by_test_id("editor-theme-apply"));
+
+  EXPECT(f.s.query_by_test_id("editor-theme-dialog") == nullptr);
+  EXPECT(&f.s.rt.theme.row() == initial);
+  EXPECT(f.s.rt.theme.mode() == ui::ThemeMode::Dark);
+  EXPECT_EQ(saves, 1u);
+  EXPECT(persisted.theme == initial);
+  EXPECT(persisted.mode == ui::ThemeMode::Dark);
+  EXPECT(f.s.doc.focus == document_box(f.s));
+}
 }  // namespace iw::test_editor_app
