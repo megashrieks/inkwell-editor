@@ -126,7 +126,9 @@ inline constexpr MenuEntry kInsertMenu[] = {
     {"Divider", nullptr, "insertHorizontalRule", Act::Named, 0, 0},
     {"Toggle", nullptr, "insertToggle", Act::Named, 0, 0},
     {"Callout", nullptr, "setCallout", Act::Named, 0, 0},
-    {"Link...", "Mod-k", "openLinkEditor", Act::Named, 1, 0},
+    {"Cycle Callout Variant", "Mod-Alt-v", "cycleCallout", Act::Named, 1, 0},
+    {"Unwrap Callout", "Mod-Alt-u", "unsetCallout", Act::Named, 1, 0},
+    {"Link...", "Mod-k", "openLinkEditor", Act::Named, 2, 0},
 };
 
 inline constexpr const char* kMenuNames[] = {"File", "Edit", "Format", "Insert"};

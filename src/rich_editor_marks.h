@@ -1249,7 +1249,7 @@ inline void editor_place_code_pills(EditorCore* c) {
         const f32 rx0 = clamp(el->rect.x0 + r.x0 - 2.0f, pad.x0, pad.x1);
         const f32 rx1 = clamp(el->rect.x0 + r.x1 + 2.0f, rx0, pad.x1);
         const f32 h = r.y1 - r.y0;
-        const f32 trim = max(0.0f, (h - 19.0f) * 0.5f);
+        const f32 trim = min(2.0f, h * 0.08f);
         const f32 ry0 = clamp(el->rect.y0 + r.y0 + trim, pad.y0, pad.y1);
         const f32 ry1 = clamp(el->rect.y0 + r.y1 - trim, ry0, pad.y1);
         if (rx1 > rx0 && ry1 > ry0) next.push({rx0 - pad.x0, ry0 - pad.y0, rx1 - pad.x0, ry1 - pad.y0});

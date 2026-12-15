@@ -1350,13 +1350,35 @@ inline void editor_keep_focus(EditorCore* c) {
   if (doc && root) ui::focus(doc, root, false);
 }
 
-// Runs a model command from an in-block UI control as its own undoable event while keeping editor
-// focus so Mod+Z works right after clicking the control.
-inline bool editor_run_control(EditorCore* c, const model::Command& cmd, bool allow_readonly = false) {
-  if (!c || !c->view.state) return false;
-  if (!allow_readonly && !c->view.editable) return false;
+// Commits active IME composition FIRST, then resolves slot's post-commit position and verifies
+// the target node still matches expected. Prevents stale offsets if IME commit shifts the doc.
+inline bool editor_control_target(EditorCore* c, u32 slot, Str expected, model::StateRef* out_state, i32* out_pos,
+                                  const model::Node** out_node) {
+  if (!c || !c->view.state || !c->view.editable) return false;
   c->ime.commit();
   const model::StateRef keep = c->view.state;
+  if (!keep) return false;
+  const i32 pos = editor_slot_pos(c, slot);
+  if (pos < 0 || pos >= keep->doc->content_size()) return false;
+  const model::Node* node = keep->doc->node_at(pos);
+  if (!node || node->type->name != expected) return false;
+  *out_state = keep;
+  *out_pos = pos;
+  *out_node = node;
+  return true;
+}
+
+// Dispatches an in-block UI control transaction as its own undoable event while keeping editor
+// focus so Mod+Z works right after clicking the control.
+inline bool editor_dispatch_control(EditorCore* c, model::Transaction& tr) {
+  model::close_history(tr);
+  const bool ran = editor_dispatch(c, tr, c->site);
+  if (ran) editor_keep_focus(c);
+  return ran;
+}
+
+// Runs a model command against an already-committed state from an in-block UI control.
+inline bool editor_run_control_on(EditorCore* c, const model::EditorState& state, const model::Command& cmd) {
   const model::DispatchFn dispatch = [c](model::Transaction& tr) {
     model::close_history(tr);
     editor_dispatch(c, tr, c->site);
@@ -1364,73 +1386,54 @@ inline bool editor_run_control(EditorCore* c, const model::Command& cmd, bool al
   bool ran = false;
   {
     EditorModelScope scope(c);
-    ran = model::run_command(cmd, *keep, &dispatch, &c->view);
+    ran = model::run_command(cmd, state, &dispatch, &c->view);
   }
   if (ran) editor_keep_focus(c);
   return ran;
 }
 
 inline bool editor_toggle_open(EditorCore* c, u32 slot) {
-  if (!c || !c->view.state) return false;
-  const i32 pos = editor_slot_pos(c, slot);
-  if (pos < 0) return false;
-  return editor_run_control(c, model::toggle_open(pos));
+  model::StateRef keep;
+  i32 pos = -1;
+  const model::Node* node = nullptr;
+  if (!editor_control_target(c, slot, "toggle", &keep, &pos, &node)) return false;
+  return editor_run_control_on(c, *keep, model::toggle_open(pos));
 }
 
 inline bool editor_toggle_task(EditorCore* c, u32 slot) {
-  if (!c || !c->view.state || !c->view.editable) return false;
-  const i32 pos = editor_slot_pos(c, slot);
-  if (pos < 0) return false;
-  c->ime.commit();
-  const model::StateRef keep = c->view.state;
-  if (!keep || pos >= keep->doc->content_size()) return false;
-  const model::Selection at = model::selection_near(model::resolve(keep->doc.get(), pos + 1), 1);
-  const model::StateRef scoped = keep->scoped(keep->doc.get(), at, nullptr, false);
-  const model::DispatchFn dispatch = [c](model::Transaction& tr) {
-    model::close_history(tr);
-    editor_dispatch(c, tr, c->site);
-  };
-  bool ran = false;
-  {
-    EditorModelScope scope(c);
-    ran = model::run_command(model::toggle_task_checked(), *scoped, &dispatch, &c->view);
-  }
-  if (ran) editor_keep_focus(c);
-  return ran;
+  model::StateRef keep;
+  i32 pos = -1;
+  const model::Node* node = nullptr;
+  if (!editor_control_target(c, slot, "task_item", &keep, &pos, &node)) return false;
+  model::Transaction tr = keep->tr();
+  if (!tr.set_node_attribute(pos, "checked", model::Value(!node->attr("checked").truthy()))) return false;
+  return editor_dispatch_control(c, tr);
 }
 
 inline bool editor_cycle_callout(EditorCore* c, u32 slot) {
-  if (!c || !c->view.state) return false;
-  const i32 pos = editor_slot_pos(c, slot);
-  if (pos < 0) return false;
-  return editor_run_control(c, model::cycle_callout(pos, 1));
+  model::StateRef keep;
+  i32 pos = -1;
+  const model::Node* node = nullptr;
+  if (!editor_control_target(c, slot, "callout", &keep, &pos, &node)) return false;
+  return editor_run_control_on(c, *keep, model::cycle_callout(pos, 1));
 }
 
-// Unwraps the callout at `slot` into its inner blocks, even when the selection is outside it, in
-// one undoable transaction.
+// Unwraps the exact callout at `slot` into its inner blocks, preserving and mapping the user's
+// existing selection (including when nested inside or wrapping another callout).
 inline bool editor_unwrap_callout(EditorCore* c, u32 slot) {
-  if (!c || !c->view.state || !c->view.editable) return false;
-  const i32 pos = editor_slot_pos(c, slot);
-  if (pos < 0) return false;
-  const model::Node* doc = c->view.state->doc.get();
-  if (pos >= doc->content_size()) return false;
-  const model::Node* node = doc->node_at(pos);
-  if (!node || node->type->name != "callout") return false;
-  c->ime.commit();
-  const model::StateRef keep = c->view.state;
-  const model::Selection sel = model::selection_near(model::resolve(keep->doc.get(), pos + 1), 1);
-  const model::StateRef scoped = keep->scoped(keep->doc.get(), sel, nullptr, false);
-  const model::DispatchFn dispatch = [c](model::Transaction& tr) {
-    model::close_history(tr);
-    editor_dispatch(c, tr, c->site);
-  };
-  bool ran = false;
-  {
-    EditorModelScope scope(c);
-    ran = model::run_command(model::unset_callout(), *scoped, &dispatch, &c->view);
-  }
-  if (ran) editor_keep_focus(c);
-  return ran;
+  model::StateRef keep;
+  i32 pos = -1;
+  const model::Node* node = nullptr;
+  if (!editor_control_target(c, slot, "callout", &keep, &pos, &node)) return false;
+  const model::Node* doc = keep->doc.get();
+  const model::ResolvedPos r_open = model::resolve(doc, pos + 1);
+  const model::ResolvedPos r_close = model::resolve(doc, pos + node->node_size() - 1);
+  const model::NodeRange range{r_open, r_close, r_open.depth};
+  i32 target = 0;
+  if (!model::lift_target(range, &target)) return false;
+  model::Transaction tr = keep->tr();
+  if (!tr.lift(range, target)) return false;
+  return editor_dispatch_control(c, tr);
 }
 
 // A key press: the plugins' handle_key_down hooks in priority order, then the view's own keys
@@ -2259,6 +2262,7 @@ struct EditorCalloutLook {
   Str variant;
   Str accent_cls;
   Str icon_cls;
+  Str icon_ro_cls;
   ui::IconId icon;
 };
 
@@ -2268,25 +2272,30 @@ inline EditorCalloutLook editor_callout_look(const model::Node* block) {
     return {"warning",
             "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#F59E0B]",
             "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#F59E0B] hover:bg-muted",
+            "mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none text-[#F59E0B]/70",
             ui::icons::TriangleAlert};
   if (raw == "success" || raw == "tip")
     return {"success",
             "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#10B981]",
             "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#10B981] hover:bg-muted",
+            "mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none text-[#10B981]/70",
             ui::icons::Lightbulb};
   if (raw == "error" || raw == "danger")
     return {"error",
             "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#EF4444]",
             "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#EF4444] hover:bg-muted",
+            "mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none text-[#EF4444]/70",
             ui::icons::CircleX};
   if (raw == "note")
     return {"note",
             "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#3B82F6]",
             "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#3B82F6] hover:bg-muted",
+            "mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none text-[#3B82F6]/70",
             ui::icons::Info};
   return {"info",
           "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#3B82F6]",
           "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#3B82F6] hover:bg-muted",
+          "mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none text-[#3B82F6]/70",
           ui::icons::Info};
 }
 
@@ -2409,29 +2418,41 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                                  .list_depth = next_depth};
     kids[k++] = ui.c(editor_block_child, props)->key(key);
   });
+  const bool editable = c->view.editable;
   if (is_task_item) {
-    ui::Node* checkbox = ui.el(
-        ui::Tag::Button,
-        task_checked ? Str("mt-[3px] flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-none "
-                           "border border-primary bg-primary text-primary-foreground")
-                     : Str("mt-[3px] flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-none "
-                           "border border-input bg-background hover:border-primary/60"),
-        task_checked ? ui.icon("size-3", ui::icons::Check) : nullptr)
-        ->tab_index(-1)
-        ->role("checkbox")
-        ->aria("checked", task_checked ? Str("true") : Str("false"))
-        ->aria("label", task_checked ? Str("Mark task incomplete") : Str("Mark task complete"))
-        ->data("slot", "task-checkbox")
-        ->data("state", task_checked ? Str("checked") : Str("unchecked"))
-        ->on(ui::EventType::PointerDown,
-             [](ui::Event& e) {
-               e.stop_propagation();
-               e.prevent_default();
-             })
-        ->on_click([core, slot](ui::Event& e) {
-          e.stop_propagation();
-          if (EditorCore* ec = core.ptr()) editor_toggle_task(ec, slot);
-        });
+    Str cb_cls;
+    if (editable) {
+      cb_cls = task_checked
+                   ? Str("mt-[3px] flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-none "
+                         "border border-primary bg-primary text-primary-foreground")
+                   : Str("mt-[3px] flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-none "
+                         "border border-input bg-background hover:border-primary/60");
+    } else {
+      cb_cls = task_checked
+                   ? Str("mt-[3px] flex size-4 shrink-0 cursor-default items-center justify-center rounded-none "
+                         "border border-primary/60 bg-primary/60 text-primary-foreground opacity-70")
+                   : Str("mt-[3px] flex size-4 shrink-0 cursor-default items-center justify-center rounded-none "
+                         "border border-input bg-muted/40 opacity-70");
+    }
+    ui::Node* checkbox = ui.el(ui::Tag::Button, cb_cls,
+                               task_checked ? ui.icon("size-3", ui::icons::Check) : nullptr)
+                             ->tab_index(-1)
+                             ->disabled(!editable)
+                             ->role("checkbox")
+                             ->aria("checked", task_checked ? Str("true") : Str("false"))
+                             ->aria("disabled", editable ? Str("false") : Str("true"))
+                             ->aria("label", task_checked ? Str("Mark task incomplete") : Str("Mark task complete"))
+                             ->data("slot", "task-checkbox")
+                             ->data("state", task_checked ? Str("checked") : Str("unchecked"))
+                             ->on(ui::EventType::PointerDown,
+                                  [](ui::Event& e) {
+                                    e.stop_propagation();
+                                    e.prevent_default();
+                                  })
+                             ->on_click([core, slot](ui::Event& e) {
+                               e.stop_propagation();
+                               if (EditorCore* ec = core.ptr()) editor_toggle_task(ec, slot);
+                             });
     ui::Node* body = ui.div("min-w-0 flex-1 flex flex-col gap-1.5", Slice<ui::Node*>(kids, k))->data("slot", "task-body");
     ui::Node** ti_kids = ui.alloc<ui::Node*>(2 + marks);
     u32 tik = 0;
@@ -2446,23 +2467,28 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
         ->data("checked", task_checked ? Str("true") : Str("false"));
   }
   if (is_toggle) {
-    ui::Node* chevron = ui.el(ui::Tag::Button,
-                              "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
-                              "text-muted-foreground hover:bg-muted hover:text-foreground",
-                              ui.icon("size-4", toggle_open ? ui::icons::ChevronDown : ui::icons::ChevronRight))
-                            ->tab_index(-1)
-                            ->data("slot", "toggle-chevron")
-                            ->aria("label", toggle_open ? Str("Collapse toggle") : Str("Expand toggle"))
-                            ->aria("expanded", toggle_open ? Str("true") : Str("false"))
-                            ->on(ui::EventType::PointerDown,
-                                 [](ui::Event& e) {
-                                   e.stop_propagation();
-                                   e.prevent_default();
-                                 })
-                            ->on_click([core, slot](ui::Event& e) {
-                              e.stop_propagation();
-                              if (EditorCore* ec = core.ptr()) editor_toggle_open(ec, slot);
-                            });
+    ui::Node* chevron =
+        ui.el(ui::Tag::Button,
+              editable ? Str("mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
+                             "text-muted-foreground hover:bg-muted hover:text-foreground")
+                       : Str("mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none "
+                             "text-muted-foreground/50"),
+              ui.icon("size-4", toggle_open ? ui::icons::ChevronDown : ui::icons::ChevronRight))
+            ->tab_index(-1)
+            ->disabled(!editable)
+            ->data("slot", "toggle-chevron")
+            ->aria("label", toggle_open ? Str("Collapse toggle") : Str("Expand toggle"))
+            ->aria("expanded", toggle_open ? Str("true") : Str("false"))
+            ->aria("disabled", editable ? Str("false") : Str("true"))
+            ->on(ui::EventType::PointerDown,
+                 [](ui::Event& e) {
+                   e.stop_propagation();
+                   e.prevent_default();
+                 })
+            ->on_click([core, slot](ui::Event& e) {
+              e.stop_propagation();
+              if (EditorCore* ec = core.ptr()) editor_toggle_open(ec, slot);
+            });
     ui::Node* summary_wrap = ui.div("min-w-0 flex-1", k > 0 ? kids[0] : nullptr);
     ui::Node* header = ui.div("flex items-start gap-1.5", chevron, summary_wrap)->data("slot", "toggle-header");
     ui::Node** t_kids = ui.alloc<ui::Node*>(2 + marks);
@@ -2489,10 +2515,12 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
     const Str custom_icon = block->attr("icon").str();
     ui::Node* glyph = custom_icon.len() ? ui.text("text-sm leading-none", ui.str(custom_icon))
                                         : ui.icon("size-5", look.icon);
-    ui::Node* switcher = ui.el(ui::Tag::Button, look.icon_cls, glyph)
+    ui::Node* switcher = ui.el(ui::Tag::Button, editable ? look.icon_cls : look.icon_ro_cls, glyph)
                              ->tab_index(-1)
+                             ->disabled(!editable)
                              ->data("slot", "callout-variant")
                              ->aria("label", "Switch callout variant")
+                             ->aria("disabled", editable ? Str("false") : Str("true"))
                              ->on(ui::EventType::PointerDown,
                                   [](ui::Event& e) {
                                     e.stop_propagation();
@@ -2502,22 +2530,27 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                                e.stop_propagation();
                                if (EditorCore* ec = core.ptr()) editor_cycle_callout(ec, slot);
                              });
-    ui::Node* unwrap = ui.el(ui::Tag::Button,
-                             "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
-                             "text-muted-foreground/60 hover:bg-muted hover:text-foreground",
-                             ui.icon("size-3.5", ui::icons::X))
-                           ->tab_index(-1)
-                           ->data("slot", "callout-unwrap")
-                           ->aria("label", "Unwrap callout")
-                           ->on(ui::EventType::PointerDown,
-                                [](ui::Event& e) {
-                                  e.stop_propagation();
-                                  e.prevent_default();
-                                })
-                           ->on_click([core, slot](ui::Event& e) {
-                             e.stop_propagation();
-                             if (EditorCore* ec = core.ptr()) editor_unwrap_callout(ec, slot);
-                           });
+    ui::Node* unwrap =
+        ui.el(ui::Tag::Button,
+              editable ? Str("mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
+                             "text-muted-foreground/60 hover:bg-muted hover:text-foreground")
+                       : Str("mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none "
+                             "text-muted-foreground/30"),
+              ui.icon("size-3.5", ui::icons::X))
+            ->tab_index(-1)
+            ->disabled(!editable)
+            ->data("slot", "callout-unwrap")
+            ->aria("label", "Unwrap callout")
+            ->aria("disabled", editable ? Str("false") : Str("true"))
+            ->on(ui::EventType::PointerDown,
+                 [](ui::Event& e) {
+                   e.stop_propagation();
+                   e.prevent_default();
+                 })
+            ->on_click([core, slot](ui::Event& e) {
+              e.stop_propagation();
+              if (EditorCore* ec = core.ptr()) editor_unwrap_callout(ec, slot);
+            });
     ui::Node* accent = ui.div(look.accent_cls)->data("slot", "callout-accent")->aria("hidden", "true");
     ui::Node* body = ui.div("min-w-0 flex-1 flex flex-col gap-1", Slice<ui::Node*>(kids, k))->data("slot", "callout-body");
     ui::Node** card_kids = ui.alloc<ui::Node*>(4 + marks);
@@ -2874,7 +2907,12 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
     c->structure = structure;
     editor_clear_slots(c);
   }
+  const bool was_editable = c->view.editable;
   c->view.editable = p.editable != 0;
+  if (was_editable != c->view.editable) {
+    for (u32 i = 0; i < c->slots.len; ++i)
+      if (c->slots[i].live) editor_tick(c->slots[i].tick);
+  }
   editor_set_placeholder(c, p.placeholder);
   // A view turning read-only leaves out the edit-only plugins' hooks: the marks they colored change.
   if (editor_collect_hooks(c, site)) editor_tick(c->placer);

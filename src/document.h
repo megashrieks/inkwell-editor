@@ -685,6 +685,29 @@ inline void find_deco_changed(const model::EditorState& before, const model::Edi
 
 enum class FindStep : u8 { Query, Next, Previous };
 
+inline bool find_in_closed_toggle(const model::Node* doc, i32 pos) {
+  if (!doc || pos < 0 || pos > doc->content_size()) return false;
+  const model::ResolvedPos r = model::resolve(doc, pos);
+  for (i32 d = 1; d <= r.depth; ++d) {
+    const model::Node* anc = r.node(d);
+    if (anc->type->name == Str("toggle") && !anc->attr("open").truthy() && r.index(d) >= 1) return true;
+  }
+  return false;
+}
+
+// Expands any closed ancestor toggle whose body contains pos so jumping to or replacing a hidden
+// match reveals it atomically in the same transaction instead of snapping selection back out.
+inline void find_reveal_toggles(model::Transaction& tr, i32 pos) {
+  const model::Node* doc = tr.doc.get();
+  if (!doc || pos < 0 || pos > doc->content_size()) return;
+  const model::ResolvedPos r = model::resolve(doc, pos);
+  for (i32 d = 1; d <= r.depth; ++d) {
+    const model::Node* anc = r.node(d);
+    if (anc->type->name == Str("toggle") && !anc->attr("open").truthy() && r.index(d) >= 1)
+      tr.set_node_attribute(r.before(d), "open", true);
+  }
+}
+
 // Selects the match step goes to (find_walk: the first one at or after the selection for a new
 // query, the next one, the previous one) and scrolls its block into view. The transaction carries
 // the number of matches for the field.
@@ -692,13 +715,21 @@ inline void find_go(App* app, FindStep step) {
   if (!app->ed.alive()) return;
   const model::StateRef state = app->ed.state();
   if (!state) return;
+  const bool can_edit = find_can_replace(app);
   FindHit hit;
   u64 n = 0;
   if (app->find_needle.len()) {
     const model::Selection& sel = state->selection;
+    i32 from = step == FindStep::Next ? sel.to() : sel.from();
+    // In read-only mode we must not mutate doc to open a collapsed toggle; step past the snapped
+    // hidden hit so Find Next/Prev still advances through the rest of the document without looping.
+    if (!can_edit && step != FindStep::Query && app->find_hit.number && app->find_doc.get() == state->doc.get() &&
+        find_in_closed_toggle(state->doc.get(), app->find_hit.from)) {
+      from = step == FindStep::Next ? app->find_hit.to : app->find_hit.from;
+    }
     ++app->find_walks;
-    n = find_walk(state->doc.get(), app->find_needle.str(), step == FindStep::Next ? sel.to() : sel.from(),
-                  step != FindStep::Previous, app->find_text, &hit, &app->find_work, app->find_opts);
+    n = find_walk(state->doc.get(), app->find_needle.str(), from, step != FindStep::Previous, app->find_text, &hit,
+                  &app->find_work, app->find_opts);
   }
   const Finds* had = finds_in(*state);
   model::Transaction tr = state->tr();
@@ -706,10 +737,14 @@ inline void find_go(App* app, FindStep step) {
     tr.set_meta_obj(&kFindKey, model::RcRef(had));
   else
     tr.set_meta_obj(&kFindKey, finds_make(app->find_needle.str(), n, app->find_opts));
-  if (hit.number) tr.set_selection(model::text_selection(tr.doc.get(), hit.from, hit.to));
+  if (hit.number) {
+    if (can_edit) find_reveal_toggles(tr, hit.from);
+    tr.set_selection(model::text_selection(tr.doc.get(), hit.from, hit.to));
+  }
   app->find_hit = hit;
-  app->find_doc = state->doc;
+  app->find_doc = tr.doc;
   app->ed.dispatch(tr);
+  if (const model::StateRef after = app->ed.state()) app->find_doc = after->doc;
   if (hit.number) app->ed.scroll_to_block(hit.block, ui::ScrollAlign::Nearest);
   find_bump(app);
   find_hl_bump(app);
@@ -765,10 +800,21 @@ inline void find_replace_one(App* app) {
   const u64 n = find_walk(tr.doc.get(), app->find_needle.str(), after_pos, true, app->find_text, &next_hit,
                           &app->find_work, app->find_opts);
   tr.set_meta_obj(&kFindKey, finds_make(app->find_needle.str(), n, app->find_opts));
-  if (next_hit.number) tr.set_selection(model::text_selection(tr.doc.get(), next_hit.from, next_hit.to));
-  else tr.set_selection(model::text_selection(tr.doc.get(), after_pos));
-  if (!app->ed.dispatch(tr)) return;
+  if (next_hit.number) {
+    find_reveal_toggles(tr, next_hit.from);
+    tr.set_selection(model::text_selection(tr.doc.get(), next_hit.from, next_hit.to));
+  } else {
+    tr.set_selection(model::text_selection(tr.doc.get(), after_pos));
+  }
+  const FindHit prev_hit = app->find_hit;
+  const model::NodeRef prev_doc = app->find_doc;
   app->find_hit = next_hit;
+  app->find_doc = tr.doc;
+  if (!app->ed.dispatch(tr)) {
+    app->find_hit = prev_hit;
+    app->find_doc = prev_doc;
+    return;
+  }
   if (const model::StateRef after = app->ed.state()) app->find_doc = after->doc;
   else app->find_doc = {};
   if (next_hit.number) app->ed.scroll_to_block(next_hit.block, ui::ScrollAlign::Nearest);
