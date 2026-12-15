@@ -7551,4 +7551,571 @@ TEST(editor_app_review_wave3a_yaml_block_scalar_large_indent) {
     EXPECT_EQ(s3, 0ULL);
   }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Wave 3B #9: Tables (2D grid, spans, colwidth, CellSelection, navigation, resize, controls, menu)
+
+static const model::Node* first_table_node(const model::Node* doc, i32* out_pos = nullptr) {
+  const model::Node* found = nullptr;
+  i32 pos = 0;
+  for (i32 i = 0; i < doc->child_count(); ++i) {
+    const model::Node* ch = doc->child(i);
+    if (ch->type->name == "table") {
+      found = ch;
+      if (out_pos) *out_pos = pos;
+      break;
+    }
+    pos += ch->node_size();
+  }
+  return found;
+}
+
+static void pointer_drag(Screen& s, V2 from, V2 to, u8 mods = 0) {
+  platform::Event down{.kind = platform::EventKind::MouseDown,
+                       .mods = mods,
+                       .button = platform::MouseButton::Left,
+                       .pos = from};
+  down.time = s.clock;
+  s.rt.input(down);
+  s.act();
+  platform::Event mid{.kind = platform::EventKind::MouseMove,
+                      .mods = mods,
+                      .button = platform::MouseButton::Left,
+                      .pos = {(from.x + to.x) * 0.5f, (from.y + to.y) * 0.5f}};
+  mid.time = s.clock;
+  s.rt.input(mid);
+  s.act();
+  platform::Event move{.kind = platform::EventKind::MouseMove,
+                       .mods = mods,
+                       .button = platform::MouseButton::Left,
+                       .pos = to};
+  move.time = s.clock;
+  s.rt.input(move);
+  s.act();
+  platform::Event up{.kind = platform::EventKind::MouseUp,
+                     .mods = mods,
+                     .button = platform::MouseButton::Left,
+                     .pos = to};
+  up.time = s.clock;
+  s.rt.input(up);
+  s.act();
+}
+
+static Element* menu_item_by_label(Screen& s, Str label) {
+  Array<Element*> hits = s.query_all_by_text(label);
+  for (Element* el : hits) {
+    for (Element* cur = el; cur; cur = cur->parent) {
+      const Role r = ui::testing::role_of(cur);
+      if (r == Role::MenuItem || r == Role::MenuItemCheckbox || r == Role::MenuItemRadio) return cur;
+    }
+  }
+  return nullptr;
+}
+
+TEST(editor_app_table_2d_grid_spans_and_colwidth) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3b_tbl_grid");
+  const Str path = dir.at("grid.md");
+  REQUIRE(write_file(path,
+                     "| Col A | Col B | Col C |\n"
+                     "| --- | --- | --- |\n"
+                     "| R1C1 | R1C2 | R1C3 |\n"
+                     "| R2C1 | R2C2 | R2C3 |\n"));
+  Fixture f(path);
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  Element* wrap = find_slot_el(box, "table-wrapper");
+  Element* sc = find_slot_el(box, "table-scroll");
+  Element* tbl = find_slot_el(box, "table");
+  Element* tbody = find_slot_el(box, "table-body");
+  REQUIRE(wrap && sc && tbl && tbody);
+  EXPECT(tbl->tag == ui::Tag::Table);
+  EXPECT(tbody->tag == ui::Tag::TBody);
+
+  Array<Element*> rows, headers, cells;
+  collect_slot_els(tbl, "table-row", &rows);
+  collect_slot_els(tbl, "table-header", &headers);
+  collect_slot_els(tbl, "table-cell", &cells);
+  REQUIRE_EQ(rows.len, 3u);
+  REQUIRE_EQ(headers.len, 3u);
+  REQUIRE_EQ(cells.len, 6u);
+  EXPECT(rows[0]->tag == ui::Tag::Tr);
+  EXPECT(headers[0]->tag == ui::Tag::Th);
+  EXPECT(cells[0]->tag == ui::Tag::Td);
+  EXPECT_EQ(rows[0]->style->layout.border[2], 1.0f);
+
+  // 2D grid alignment: header cells sit on one row horizontally; column 0 stacks vertically.
+  const Rect h0 = ui::element_box(headers[0], &f.s.doc).border;
+  const Rect h1 = ui::element_box(headers[1], &f.s.doc).border;
+  const Rect h2 = ui::element_box(headers[2], &f.s.doc).border;
+  const Rect c10 = ui::element_box(cells[0], &f.s.doc).border;
+  const Rect c11 = ui::element_box(cells[1], &f.s.doc).border;
+  const Rect c20 = ui::element_box(cells[3], &f.s.doc).border;
+  EXPECT(fabsf(h0.y0 - h1.y0) <= 1.0f && fabsf(h1.y0 - h2.y0) <= 1.0f);
+  EXPECT(h1.x0 >= h0.x1 - 1.0f && h2.x0 >= h1.x1 - 1.0f);
+  EXPECT(fabsf(c10.x0 - h0.x0) <= 1.0f && fabsf(c20.x0 - h0.x0) <= 1.0f);
+  EXPECT(fabsf(c11.x0 - h1.x0) <= 1.0f);
+  EXPECT(c10.y0 >= h0.y1 - 1.0f && c20.y0 >= c10.y1 - 1.0f);
+
+  // Explicit colwidth values apply fixed column widths.
+  i32 tpos = 0;
+  REQUIRE(first_table_node(f.app.ed.state()->doc.get(), &tpos) != nullptr);
+  {
+    const i32 widths[] = {110, 190, 140};
+    model::Transaction tr = f.app.ed.state()->tr();
+    model::set_column_widths(tr, tpos + 1, {widths, 3});
+    REQUIRE(f.app.ed.dispatch(tr));
+    f.s.act();
+  }
+  headers.clear();
+  collect_slot_els(tbl, "table-header", &headers);
+  REQUIRE_EQ(headers.len, 3u);
+  const f32 w0 = ui::element_box(headers[0], &f.s.doc).border.w();
+  const f32 w1 = ui::element_box(headers[1], &f.s.doc).border.w();
+  const f32 w2 = ui::element_box(headers[2], &f.s.doc).border.w();
+  EXPECT(fabsf(w0 - 110.0f) <= 2.5f);
+  EXPECT(fabsf(w1 - 190.0f) <= 2.5f);
+  EXPECT(fabsf(w2 - 140.0f) <= 2.5f);
+
+  // Merge header (0,0)-(0,1) for colspan=2 and body (1,2)-(2,2) for rowspan=2.
+  {
+    const model::StateRef st = f.app.ed.state();
+    const model::Node* tnode = first_table_node(st->doc.get(), &tpos);
+    const model::TableMapRef map = model::table_map(tnode);
+    REQUIRE(map && map->width == 3 && map->height == 3);
+    model::Transaction sel_tr = st->tr();
+    sel_tr.set_selection(model::cell_selection(model::resolve(st->doc.get(), tpos + 1 + map->map[0]),
+                                               model::resolve(st->doc.get(), tpos + 1 + map->map[1])));
+    REQUIRE(f.app.ed.dispatch(sel_tr));
+    const model::DispatchFn disp = [&](model::Transaction& tr) { f.app.ed.dispatch(tr); };
+    REQUIRE(model::run_command(model::merge_cells(), *f.app.ed.state(), &disp, nullptr));
+    f.s.act();
+  }
+  {
+    const model::StateRef st = f.app.ed.state();
+    const model::Node* tnode = first_table_node(st->doc.get(), &tpos);
+    const model::TableMapRef map = model::table_map(tnode);
+    REQUIRE(map);
+    model::Transaction sel_tr = st->tr();
+    sel_tr.set_selection(model::cell_selection(model::resolve(st->doc.get(), tpos + 1 + map->map[1 * 3 + 2]),
+                                               model::resolve(st->doc.get(), tpos + 1 + map->map[2 * 3 + 2])));
+    REQUIRE(f.app.ed.dispatch(sel_tr));
+    const model::DispatchFn disp = [&](model::Transaction& tr) { f.app.ed.dispatch(tr); };
+    REQUIRE(model::run_command(model::merge_cells(), *f.app.ed.state(), &disp, nullptr));
+    f.s.act();
+  }
+  headers.clear();
+  cells.clear();
+  collect_slot_els(tbl, "table-header", &headers);
+  collect_slot_els(tbl, "table-cell", &cells);
+  REQUIRE_EQ(headers.len, 2u);
+  REQUIRE_EQ(cells.len, 5u);
+  const Rect merged_h = ui::element_box(headers[0], &f.s.doc).border;
+  const Rect merged_r = ui::element_box(cells[2], &f.s.doc).border;
+  const Rect row1_c0 = ui::element_box(cells[0], &f.s.doc).border;
+  const Rect row2_c0 = ui::element_box(cells[3], &f.s.doc).border;
+  EXPECT(merged_h.w() >= 295.0f && merged_h.w() <= 305.0f);
+  EXPECT(merged_r.h() >= (row1_c0.h() + row2_c0.h()) - 2.0f);
+}
+
+TEST(editor_app_table_cell_selection_tab_pointer_and_ime) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3b_tbl_sel");
+  const Str path = dir.at("sel.md");
+  REQUIRE(write_file(path,
+                     "| H1 | H2 | H3 |\n"
+                     "| --- | --- | --- |\n"
+                     "| R1C1 | R1C2 | R1C3 |\n"
+                     "| R2C1 | R2C2 | R2C3 |\n"));
+  Fixture f(path);
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  auto cell_center = [&](u32 body_idx) -> V2 {
+    Array<Element*> cells;
+    collect_slot_els(box, "table-cell", &cells);
+    EXPECT(body_idx < cells.len);
+    if (body_idx >= cells.len) return {};
+    const Rect r = ui::element_box(cells[body_idx], &f.s.doc).border;
+    return {(r.x0 + r.x1) * 0.5f, (r.y0 + r.y1) * 0.5f};
+  };
+
+  // Pointer click hits exact 2D cell.
+  f.s.click_at(cell_center(2));  // R1C3
+  {
+    const model::ResolvedPos rp = f.app.ed.state()->selection.main().head_pos();
+    EXPECT_EQ(rp.parent()->text_content().str(), "R1C3");
+  }
+  f.s.click_at(cell_center(0));  // R1C1
+  EXPECT_EQ(f.app.ed.state()->selection.main().head_pos().parent()->text_content().str(), "R1C1");
+
+  // Tab and Shift+Tab navigate cells; Tab on last cell appends a new row.
+  f.s.key(Key::Tab);
+  EXPECT_EQ(f.app.ed.state()->selection.main().head_pos().parent()->text_content().str(), "R1C2");
+  f.s.key(Key::Tab);
+  EXPECT_EQ(f.app.ed.state()->selection.main().head_pos().parent()->text_content().str(), "R1C3");
+  f.s.key(Key::Tab, platform::ModShift);
+  EXPECT_EQ(f.app.ed.state()->selection.main().head_pos().parent()->text_content().str(), "R1C2");
+
+  f.s.click_at(cell_center(5));  // R2C3 (last cell)
+  EXPECT_EQ(f.app.ed.state()->selection.main().head_pos().parent()->text_content().str(), "R2C3");
+  f.s.key(Key::Tab);
+  const model::Node* tnode = first_table_node(f.app.ed.state()->doc.get());
+  REQUIRE(tnode);
+  EXPECT_EQ(tnode->child_count(), 4);
+  f.s.key(Key::Z, kMod);
+  EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child_count(), 3);
+
+  // Drag from R1C1 (idx 0) to R2C2 (idx 4) creates a 2x2 CellSelection with data-selected marks.
+  pointer_drag(f.s, cell_center(0), cell_center(4));
+  {
+    const model::Selection& sel = f.app.ed.state()->selection.main();
+    REQUIRE(model::is_cell_selection(sel));
+    Array<model::SelectedCell> sc;
+    model::selected_cells(sel, sc);
+    EXPECT_EQ(sc.len, 4u);
+    Array<Element*> cells;
+    collect_slot_els(box, "table-cell", &cells);
+    REQUIRE_EQ(cells.len, 6u);
+    EXPECT(ui::find_attr(cells[0], "data-selected") != nullptr);
+    EXPECT(ui::find_attr(cells[1], "data-selected") != nullptr);
+    EXPECT(ui::find_attr(cells[2], "data-selected") == nullptr);
+    EXPECT(ui::find_attr(cells[3], "data-selected") != nullptr);
+    EXPECT(ui::find_attr(cells[4], "data-selected") != nullptr);
+    EXPECT(ui::find_attr(cells[5], "data-selected") == nullptr);
+  }
+
+  // Shift+Click on R2C3 (idx 5) extends the CellSelection to 2x3 (6 cells).
+  {
+    const V2 pt = cell_center(5);
+    platform::Event down{.kind = platform::EventKind::MouseDown,
+                         .mods = platform::ModShift,
+                         .button = platform::MouseButton::Left,
+                         .pos = pt};
+    down.time = f.s.clock;
+    f.s.rt.input(down);
+    f.s.act();
+    platform::Event up = down;
+    up.kind = platform::EventKind::MouseUp;
+    f.s.rt.input(up);
+    f.s.act();
+  }
+  {
+    const model::Selection& sel = f.app.ed.state()->selection.main();
+    REQUIRE(model::is_cell_selection(sel));
+    Array<model::SelectedCell> sc;
+    model::selected_cells(sel, sc);
+    EXPECT_EQ(sc.len, 6u);
+  }
+
+  // IME composition inside a table cell commits into that cell and guards table controls while active.
+  f.s.click_at(cell_center(0));
+  f.s.focus(box);
+  {
+    platform::Event start{.kind = platform::EventKind::CompositionStart};
+    start.time = f.s.clock;
+    f.s.rt.input(start);
+    f.s.act();
+    platform::Event upd{.kind = platform::EventKind::CompositionUpdate, .text = "IME", .caret = 3};
+    upd.time = f.s.clock;
+    f.s.rt.input(upd);
+    f.s.act();
+  }
+  Element* add_row = find_slot_el(box, "table-add-row");
+  Element* add_col = find_slot_el(box, "table-add-col");
+  Element* trig = f.s.query_by_test_id("table-menu-trigger");
+  REQUIRE(add_row && add_col && trig);
+  EXPECT(ui::find_attr(add_row, "disabled") != nullptr);
+  EXPECT(ui::find_attr(add_col, "disabled") != nullptr);
+  EXPECT(ui::find_attr(trig, "disabled") != nullptr);
+  f.s.key(Key::T, kMod | platform::ModShift);
+  EXPECT(menu_item_by_label(f.s, "Delete table") == nullptr);
+
+  {
+    platform::Event end{.kind = platform::EventKind::CompositionEnd, .text = "OK"};
+    end.time = f.s.clock;
+    f.s.rt.input(end);
+    f.s.act();
+  }
+  EXPECT(find(f.app.ed.state()->selection.main().head_pos().parent()->text_content().str(), "OK") >= 0);
+  EXPECT(ui::find_attr(find_slot_el(box, "table-add-row"), "disabled") == nullptr);
+}
+
+TEST(editor_app_table_overflow_scroll_and_find_highlights) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3b_tbl_scroll");
+  const Str path = dir.at("wide.md");
+  REQUIRE(write_file(path,
+                     "| C1 | C2 | C3 | C4 | C5 | C6 |\n"
+                     "| --- | --- | --- | --- | --- | --- |\n"
+                     "| HIT left | mid2 | mid3 | mid4 | mid5 | HIT right |\n"));
+  Fixture f(path);
+  f.s.resize({480, 560});
+  f.s.act();
+
+  i32 tpos = 0;
+  REQUIRE(first_table_node(f.app.ed.state()->doc.get(), &tpos) != nullptr);
+  {
+    const i32 widths[] = {160, 160, 160, 160, 160, 160};
+    model::Transaction tr = f.app.ed.state()->tr();
+    model::set_column_widths(tr, tpos + 1, {widths, 6});
+    REQUIRE(f.app.ed.dispatch(tr));
+    f.s.act();
+  }
+
+  Element* box = document_box(f.s);
+  Element* sc = find_slot_el(box, "table-scroll");
+  REQUIRE(sc);
+  EXPECT(sc->scroll_size().x > sc->rect.w() + 100.0f);
+  EXPECT_EQ(sc->scroll().x, 0.0f);
+
+  // Search "HIT": 2 matches total, but at scroll.x == 0 the right-column match is clipped out of view.
+  f.s.key(Key::F, kMod);
+  type_text(f.s, "HIT");
+  EXPECT_EQ(find_count(f.s).str(), "1 of 2");
+  REQUIRE_EQ(f.app.find_hl_rects.len, 1u);
+  const Rect sc_box = ui::element_box(sc, &f.s.doc).border;
+  const Rect root_box = ui::element_box(box, &f.s.doc).border;
+  const f32 sc_rel_x0 = sc_box.x0 - root_box.x0;
+  const f32 sc_rel_x1 = sc_box.x1 - root_box.x0;
+  EXPECT(f.app.find_hl_rects[0].x >= sc_rel_x0 - 1.0f);
+  EXPECT(f.app.find_hl_rects[0].x + f.app.find_hl_rects[0].w <= sc_rel_x1 + 1.0f);
+
+  // Next match (Enter) jumps to column 6, horizontally reveals it in table-scroll, and updates highlights.
+  f.s.key(Key::Enter);
+  EXPECT_EQ(find_count(f.s).str(), "2 of 2");
+  EXPECT(sc->scroll().x > 100.0f);
+  REQUIRE(f.app.find_hl_rects.len >= 1u);
+  bool saw_active = false;
+  for (const auto& hr : f.app.find_hl_rects) {
+    EXPECT(hr.x >= sc_rel_x0 - 1.0f);
+    EXPECT(hr.x + hr.w <= sc_rel_x1 + 1.0f);
+    if (hr.active) saw_active = true;
+  }
+  EXPECT(saw_active);
+
+  // Close Find and verify pointer hit-testing on the horizontally scrolled column 6 cell.
+  f.s.key(Key::Escape);
+  Array<Element*> cells;
+  collect_slot_els(box, "table-cell", &cells);
+  REQUIRE_EQ(cells.len, 6u);
+  const Rect c5 = ui::element_box(cells[5], &f.s.doc).border;
+  f.s.click_at({(c5.x0 + c5.x1) * 0.5f, (c5.y0 + c5.y1) * 0.5f});
+  EXPECT_EQ(f.app.ed.state()->selection.main().head_pos().parent()->text_content().str(), "HIT right");
+}
+
+TEST(editor_app_table_column_resize_and_plus_buttons) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3b_tbl_ctrl");
+  const Str path = dir.at("ctrl.md");
+  REQUIRE(write_file(path,
+                     "| A | B |\n"
+                     "| --- | --- |\n"
+                     "| 1 | 2 |\n"));
+  Fixture f(path);
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  // Measure column 0 width and drag its resize handle by +72px.
+  Array<Element*> headers;
+  collect_slot_els(box, "table-header", &headers);
+  REQUIRE_EQ(headers.len, 2u);
+  const f32 initial_w0 = ui::element_box(headers[0], &f.s.doc).border.w();
+  Element* handle0 = find_slot_el(headers[0], "table-col-resize");
+  REQUIRE(handle0);
+  const Rect hr = ui::element_box(handle0, &f.s.doc).border;
+  const V2 hcenter{(hr.x0 + hr.x1) * 0.5f, (hr.y0 + hr.y1) * 0.5f};
+
+  // Drag +50px then press Escape to cancel: document must remain clean and unchanged.
+  {
+    platform::Event down{.kind = platform::EventKind::MouseDown,
+                         .button = platform::MouseButton::Left,
+                         .pos = hcenter};
+    down.time = f.s.clock;
+    f.s.rt.input(down);
+    f.s.act();
+    platform::Event mv{.kind = platform::EventKind::MouseMove,
+                       .button = platform::MouseButton::Left,
+                       .pos = {hcenter.x + 50.0f, hcenter.y}};
+    mv.time = f.s.clock;
+    f.s.rt.input(mv);
+    f.s.act();
+    f.s.key(Key::Escape);
+    platform::Event up{.kind = platform::EventKind::MouseUp,
+                       .button = platform::MouseButton::Left,
+                       .pos = {hcenter.x + 50.0f, hcenter.y}};
+    up.time = f.s.clock;
+    f.s.rt.input(up);
+    f.s.act();
+  }
+  EXPECT(!f.dirty());
+
+  // Drag +72px and release: colwidth persisted in model and undoable with Mod+Z.
+  pointer_drag(f.s, hcenter, {hcenter.x + 72.0f, hcenter.y});
+  EXPECT(f.dirty());
+  {
+    const model::Node* tnode = first_table_node(f.app.ed.state()->doc.get());
+    REQUIRE(tnode);
+    const model::Value& cw = tnode->child(0)->child(0)->attr("colwidth");
+    REQUIRE(cw.kind == model::ValueKind::Array && cw.items().len == 1u);
+    const i32 stored_w0 = (i32)cw.items()[0].int_or(0);
+    EXPECT(abs(stored_w0 - (i32)lroundf(initial_w0 + 72.0f)) <= 3);
+  }
+  f.s.key(Key::Z, kMod);
+  {
+    const model::Node* tnode = first_table_node(f.app.ed.state()->doc.get());
+    REQUIRE(tnode);
+    EXPECT(tnode->child(0)->child(0)->attr("colwidth").is_null());
+  }
+
+  // Hover '+' buttons append a row and a column (each undoable).
+  Element* add_row = find_slot_el(box, "table-add-row");
+  Element* add_col = find_slot_el(box, "table-add-col");
+  REQUIRE(add_row && add_col);
+  f.s.click(add_row);
+  EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child_count(), 3);
+  f.s.key(Key::Z, kMod);
+  EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child_count(), 2);
+
+  f.s.click(find_slot_el(box, "table-add-col"));
+  EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child(0)->child_count(), 3);
+  f.s.key(Key::Z, kMod);
+  EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child(0)->child_count(), 2);
+}
+
+TEST(editor_app_table_actions_menu_and_guards) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3b_tbl_menu");
+  const Str path = dir.at("menu.md");
+  REQUIRE(write_file(path,
+                     "| H1 | H2 |\n"
+                     "| --- | --- |\n"
+                     "| A1 | A2 |\n"));
+  {
+    Fixture f(path);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+
+    // Place caret in A1 and open contextual table menu via keyboard (Mod+Shift+T).
+    Array<Element*> cells;
+    collect_slot_els(box, "table-cell", &cells);
+    REQUIRE_EQ(cells.len, 2u);
+    const Rect r0 = ui::element_box(cells[0], &f.s.doc).border;
+    f.s.click_at({(r0.x0 + r0.x1) * 0.5f, (r0.y0 + r0.y1) * 0.5f});
+    f.s.focus(box);
+
+    f.s.key(Key::T, kMod | platform::ModShift);
+    Element* add_below = menu_item_by_label(f.s, "Add row below");
+    REQUIRE(add_below);
+    f.s.click(add_below);
+    EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child_count(), 3);
+    EXPECT(f.s.doc.focus == box);
+
+    // Shift+F10 also opens the contextual menu; delete the added row.
+    f.s.key(Key::F10, platform::ModShift);
+    Element* del_row = menu_item_by_label(f.s, "Delete row");
+    REQUIRE(del_row);
+    f.s.click(del_row);
+    EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child_count(), 2);
+
+    // Add column right, then delete column.
+    f.s.key(Key::T, kMod | platform::ModShift);
+    f.s.click(menu_item_by_label(f.s, "Add column right"));
+    EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child(0)->child_count(), 3);
+    f.s.key(Key::T, kMod | platform::ModShift);
+    f.s.click(menu_item_by_label(f.s, "Delete column"));
+    EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child(0)->child_count(), 2);
+
+    // Toggle Header row off and back on; toggle Header column on.
+    f.s.key(Key::T, kMod | platform::ModShift);
+    Element* hdr_row = menu_item_by_label(f.s, "Header row");
+    REQUIRE(hdr_row);
+    EXPECT_EQ(ui::find_attr(hdr_row, "aria-checked")->value, Str("true"));
+    f.s.click(hdr_row);
+    EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child(0)->child(0)->type->name, Str("table_cell"));
+
+    f.s.key(Key::T, kMod | platform::ModShift);
+    hdr_row = menu_item_by_label(f.s, "Header row");
+    REQUIRE(hdr_row);
+    EXPECT_EQ(ui::find_attr(hdr_row, "aria-checked")->value, Str("false"));
+    f.s.click(hdr_row);
+    EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child(0)->child(0)->type->name, Str("table_header"));
+
+    f.s.key(Key::T, kMod | platform::ModShift);
+    Element* hdr_col = menu_item_by_label(f.s, "Header column");
+    REQUIRE(hdr_col);
+    f.s.click(hdr_col);
+    EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child(1)->child(0)->type->name, Str("table_header"));
+
+    // Select both cells in row 1 via CellSelection, click menu trigger (must preserve CellSelection),
+    // merge cells, then split cell.
+    {
+      i32 tpos = 0;
+      const model::Node* tnode = first_table_node(f.app.ed.state()->doc.get(), &tpos);
+      const model::TableMapRef map = model::table_map(tnode);
+      REQUIRE(map && map->width == 2 && map->height == 2);
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::cell_selection(model::resolve(tr.doc.get(), tpos + 1 + map->map[2]),
+                                             model::resolve(tr.doc.get(), tpos + 1 + map->map[3])));
+      REQUIRE(f.app.ed.dispatch(tr));
+      f.s.act();
+    }
+    f.s.click(f.s.get_by_test_id("table-menu-trigger"));
+    EXPECT(model::is_cell_selection(f.app.ed.state()->selection.main()));
+    Element* merge_item = menu_item_by_label(f.s, "Merge cells");
+    REQUIRE(merge_item);
+    EXPECT(!ui::testing::is_disabled(merge_item));
+    f.s.click(merge_item);
+    EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child(1)->child_count(), 1);
+    EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child(1)->child(0)->attr("colspan").int_or(1), 2);
+
+    f.s.click(f.s.get_by_test_id("table-menu-trigger"));
+    Element* split_item = menu_item_by_label(f.s, "Split cell");
+    REQUIRE(split_item);
+    EXPECT(!ui::testing::is_disabled(split_item));
+    f.s.click(split_item);
+    EXPECT_EQ(first_table_node(f.app.ed.state()->doc.get())->child(1)->child_count(), 2);
+
+    // Modal guard: while ThemeDialog is open, table menu trigger is disabled and Mod+Shift+T is blocked.
+    f.s.click(f.s.get_by_test_id("editor-theme-button"));
+    REQUIRE(f.app.theme_open);
+    EXPECT(ui::find_attr(f.s.get_by_test_id("table-menu-trigger"), "disabled") != nullptr);
+    f.s.key(Key::Escape);
+    REQUIRE(!f.app.theme_open);
+
+    // Delete table removes the table cleanly and returns focus to the document.
+    f.s.focus(box);
+    f.s.key(Key::T, kMod | platform::ModShift);
+    Element* del_tbl = menu_item_by_label(f.s, "Delete table");
+    REQUIRE(del_tbl);
+    f.s.click(del_tbl);
+    EXPECT(first_table_node(f.app.ed.state()->doc.get()) == nullptr);
+    EXPECT(f.s.doc.focus == box);
+  }
+
+  // Read-only document: no resize handles or '+' buttons, menu trigger disabled, shortcut blocked.
+  {
+    const Str ro_path = dir.at("ro_tbl.md");
+    const char raw[] = "Bad \xFF byte\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n";
+    REQUIRE(write_file(ro_path, Str{raw, sizeof(raw) - 1}));
+    Fixture f(ro_path);
+    REQUIRE(f.app.read_only.len() > 0);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    EXPECT(find_slot_el(box, "table-add-row") == nullptr);
+    EXPECT(find_slot_el(box, "table-add-col") == nullptr);
+    EXPECT(find_slot_el(box, "table-col-resize") == nullptr);
+    Element* trig = f.s.query_by_test_id("table-menu-trigger");
+    REQUIRE(trig);
+    EXPECT(ui::find_attr(trig, "disabled") != nullptr);
+    Array<Element*> cells;
+    collect_slot_els(box, "table-cell", &cells);
+    REQUIRE(cells.len >= 1u);
+    const Rect r0 = ui::element_box(cells[0], &f.s.doc).border;
+    f.s.click_at({(r0.x0 + r0.x1) * 0.5f, (r0.y0 + r0.y1) * 0.5f});
+    f.s.key(Key::T, kMod | platform::ModShift);
+    EXPECT(menu_item_by_label(f.s, "Delete table") == nullptr);
+  }
+}
 }  // namespace iw::test_editor_app

@@ -112,6 +112,68 @@ inline bool editor_hit_row(EditorCore* c, u32 index, V2 p, EditorHit* out) {
     const EditorBlockSlot& b = c->slots[slot];
     const u32 total = (u32)node->child_count();
     if (!total || b.shown.keys.len != total) return false;
+    if (node->type->name == "table") {
+      // 2D cell hit-test: scan all mounted cells across rows so colspan/rowspan and horizontal
+      // overflow scroll resolve to the exact visible cell under (p.x, p.y).
+      bool found_cell = false;
+      bool best_vis = false;
+      f32 best_dy = 1e30f;
+      f32 best_dx = 1e30f;
+      u32 best_cell_slot = kEditorNoSlot;
+      const model::Node* best_cell = nullptr;
+      ui::Element* best_cell_el = nullptr;
+      Rect best_cell_box{};
+      i32 best_cell_before = 0;
+      for (u32 ri = 0; ri < total; ++ri) {
+        u32 row_slot = 0;
+        ui::Element* row_el = editor_child_element(c, b, ri, &row_slot);
+        if (!row_el) continue;
+        const model::Node* row = node->child((i32)ri);
+        const EditorBlockSlot& rb = c->slots[row_slot];
+        if (rb.shown.node.get() != row) continue;
+        const u32 cn = (u32)row->child_count();
+        if (rb.shown.keys.len != cn) continue;
+        const i32 row_before = before + 1 + node->content().offset_at((i32)ri);
+        for (u32 ci = 0; ci < cn; ++ci) {
+          u32 cell_slot = 0;
+          ui::Element* cell_el = editor_child_element(c, rb, ci, &cell_slot);
+          if (!cell_el) continue;
+          const model::Node* cell = row->child((i32)ci);
+          if (c->slots[cell_slot].shown.node.get() != cell) continue;
+          const ui::ElementBox eb = ui::element_box(cell_el, doc);
+          const Rect cb = eb.border;
+          const f32 vx0 = max(cb.x0, eb.clip.x0);
+          const f32 vx1 = min(cb.x1, eb.clip.x1);
+          const bool vis = vx1 > vx0 + 0.5f;
+          const f32 hx0 = vis ? vx0 : cb.x0;
+          const f32 hx1 = vis ? vx1 : cb.x1;
+          const f32 dy = p.y < cb.y0 ? cb.y0 - p.y : p.y > cb.y1 ? p.y - cb.y1 : 0.0f;
+          const f32 dx = p.x < hx0 ? hx0 - p.x : p.x > hx1 ? p.x - hx1 : 0.0f;
+          const bool better = !found_cell || (vis && !best_vis) ||
+                              (vis == best_vis && (dy < best_dy - 0.5f || (fabsf(dy - best_dy) <= 0.5f && dx < best_dx)));
+          if (better) {
+            found_cell = true;
+            best_vis = vis;
+            best_dy = dy;
+            best_dx = dx;
+            best_cell_slot = cell_slot;
+            best_cell = cell;
+            best_cell_el = cell_el;
+            best_cell_box = cb;
+            best_cell_before = row_before + 1 + row->content().offset_at((i32)ci);
+          }
+        }
+      }
+      if (!found_cell) return false;
+      before = best_cell_before;
+      x = p.x - best_cell_box.x0;
+      y = p.y - best_cell_box.y0;
+      h = best_cell_box.y1 - best_cell_box.y0;
+      node = best_cell;
+      slot = best_cell_slot;
+      el = best_cell_el;
+      continue;
+    }
     const bool closed_toggle = node->type->name == "toggle" && !node->attr("open").truthy();
     const u32 n = closed_toggle ? 1u : total;
     // A binary search over the children's tops: above, the last child whose box starts above the
@@ -379,13 +441,24 @@ inline void editor_press_at(EditorCore* c, const EditorHit& hit, u8 clicks, plat
   model::Selection next;
   if (mods & platform::ModShift) {
     const model::Selection& main = c->view.state->selection.main();
-    if (main.is_node()) {
+    if (model::is_cell_selection(main)) {
+      model::ResolvedPos hit_cell;
+      const model::ResolvedPos anchor_cell = main.anchor_pos();
+      const model::Selection inner = model::selection_near(model::resolve(d, anchor_cell.pos + 1), 1);
+      from = to = inner.from();
+      if (model::cell_around(model::resolve(d, hit.pos), &hit_cell) && model::in_same_table(anchor_cell, hit_cell)) {
+        next = model::cell_selection(anchor_cell, hit_cell);
+      } else {
+        next = editor_extend(d, hit, unit, from, to, node);
+      }
+    } else if (main.is_node()) {
       from = node = main.from();
       to = main.to();
+      next = editor_extend(d, hit, unit, from, to, node);
     } else {
       from = to = main.anchor();
+      next = editor_extend(d, hit, unit, from, to, node);
     }
-    next = editor_extend(d, hit, unit, from, to, node);
   } else {
     next = editor_press_selection(d, hit, unit, &from, &to, &node);
   }

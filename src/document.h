@@ -373,6 +373,7 @@ inline void theme_open(App* app) {
   app->theme_cancel_keyboard = false;
   app->theme_open = true;
   theme_bump(app);
+  bump(app);
 }
 
 inline void theme_close(App* app, bool keyboard_cancel = false) {
@@ -380,6 +381,7 @@ inline void theme_close(App* app, bool keyboard_cancel = false) {
   app->theme_cancel_keyboard = keyboard_cancel;
   app->theme_open = false;
   theme_bump(app);
+  bump(app);
 }
 
 inline void theme_commit(App* app, const ui::ThemeRow& row, ui::ThemeMode mode) {
