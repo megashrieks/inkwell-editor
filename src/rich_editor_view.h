@@ -1919,6 +1919,7 @@ inline bool editor_mark_kids(ui::Ui& ui, const ui::Ref<EditorCore>& core, Editor
 inline Str editor_row_spacing(const model::Node* block) {
   if (block->type->code) return "py-2";
   if (block->type->name == "horizontal_rule") return "py-4";
+  if (block->type->name == "blockquote") return "py-4";
   if (block->type->name == "heading") {
     const i32 level = block->attr("level").int_or(1);
     if (level <= 1) return "pb-4";
@@ -1985,6 +1986,9 @@ inline Str editor_textblock_classes(const model::Node* block, bool marked, bool 
     return marked ? Str("relative isolate min-h-6 text-xs font-semibold uppercase tracking-wide text-muted-foreground")
                   : Str("min-h-6 text-xs font-semibold uppercase tracking-wide text-muted-foreground");
   }
+  if (nested)
+    return marked ? Str("relative isolate min-h-6 text-sm leading-relaxed")
+                  : Str("min-h-6 text-sm leading-relaxed");
   return marked ? Str("relative isolate min-h-6 text-sm leading-relaxed text-foreground/90")
                 : Str("min-h-6 text-sm leading-relaxed text-foreground/90");
 }
@@ -2144,7 +2148,7 @@ inline void editor_child_keys(EditorCore* c, EditorShown* shown, const model::No
 // pos: the position before block when the preedit shows in it, else -1. slot: block's owner; marks:
 // its drawn marks, shown after the children.
 inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
-                                  const model::Node* block, i32 pos, u32 marks) {
+                                  const model::Node* block, i32 pos, u32 marks, bool nested) {
   EditorShown* shown = &c->slots[slot].shown;  // children render later: no slot is added meanwhile
   editor_child_keys(c, shown, block);
   const EditorPreedit& pe = c->preedit;
@@ -2164,7 +2168,20 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
     kids[k++] = ui.c(editor_block_child, props)->key(key);
   });
   const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
-  return ui.div(marked ? Str("relative isolate min-h-6 pl-4") : Str("min-h-6 pl-4"), Slice<ui::Node*>(kids, k));
+  if (block->type->name == "blockquote") {
+    Str cls;
+    if (nested) {
+      cls = marked ? Str("relative isolate my-4 min-h-6 border-l-2 border-border pl-4 text-muted-foreground")
+                   : Str("my-4 min-h-6 border-l-2 border-border pl-4 text-muted-foreground");
+    } else {
+      cls = marked ? Str("relative isolate min-h-6 border-l-2 border-border pl-4 text-muted-foreground")
+                   : Str("min-h-6 border-l-2 border-border pl-4 text-muted-foreground");
+    }
+    return ui.el(ui::Tag::Blockquote, cls, Slice<ui::Node*>(kids, k))->data("slot", "blockquote");
+  }
+  return ui.div(marked ? Str("relative isolate min-h-6 pl-4 text-foreground/90")
+                       : Str("min-h-6 pl-4 text-foreground/90"),
+                Slice<ui::Node*>(kids, k));
 }
 
 // Builds block (a top-level block or a nested one) and records it in its owner's slot.
@@ -2209,7 +2226,7 @@ inline ui::Node* editor_block_body(ui::Ui& ui, ui::Ref<EditorCore> core, EditorC
     c->slots[slot].shown.keys.clear();
   } else {
     editor_set_has_code(c, slot, false);
-    n = editor_container(ui, core, c, slot, block, pos, marks);
+    n = editor_container(ui, core, c, slot, block, pos, marks, nested);
   }
   // A range covering the whole block draws its chips (its own, or its descendants') in the
   // selection's color, as covered chips (editor_chip). Under a plugin's color (editor_hooks.h) they
