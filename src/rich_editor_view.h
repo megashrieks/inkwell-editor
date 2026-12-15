@@ -145,6 +145,7 @@
 #include "model/commands.h"
 #include "model/history.h"
 #include "model/model.h"
+#include "model/plugins/lists.h"
 #include "model/plugins/toggle.h"
 #include "model/state.h"
 #include "text/color_run.h"
@@ -1376,6 +1377,28 @@ inline bool editor_toggle_open(EditorCore* c, u32 slot) {
   return editor_run_control(c, model::toggle_open(pos));
 }
 
+inline bool editor_toggle_task(EditorCore* c, u32 slot) {
+  if (!c || !c->view.state || !c->view.editable) return false;
+  const i32 pos = editor_slot_pos(c, slot);
+  if (pos < 0) return false;
+  c->ime.commit();
+  const model::StateRef keep = c->view.state;
+  if (!keep || pos >= keep->doc->content_size()) return false;
+  const model::Selection at = model::selection_near(model::resolve(keep->doc.get(), pos + 1), 1);
+  const model::StateRef scoped = keep->scoped(keep->doc.get(), at, nullptr, false);
+  const model::DispatchFn dispatch = [c](model::Transaction& tr) {
+    model::close_history(tr);
+    editor_dispatch(c, tr, c->site);
+  };
+  bool ran = false;
+  {
+    EditorModelScope scope(c);
+    ran = model::run_command(model::toggle_task_checked(), *scoped, &dispatch, &c->view);
+  }
+  if (ran) editor_keep_focus(c);
+  return ran;
+}
+
 inline bool editor_cycle_callout(EditorCore* c, u32 slot) {
   if (!c || !c->view.state) return false;
   const i32 pos = editor_slot_pos(c, slot);
@@ -2005,6 +2028,8 @@ inline Str editor_row_spacing(const model::Node* block) {
 }
 
 constexpr u8 kChildInCallout = 1 << 0;
+constexpr u8 kChildTaskChecked = 1 << 1;
+constexpr u8 kChildListFollow = 1 << 2;
 
 // marked: the block shows marks, absolutely positioned in its own stacking context.
 // nested: the block is inside a container (blockquote/callout/toggle/list) where normal margins apply.
@@ -2067,9 +2092,21 @@ inline Str editor_textblock_classes(const model::Node* block, bool marked, bool 
   if (block->type->name == "toggle_summary")
     return marked ? Str("relative isolate min-h-6 text-sm font-medium leading-relaxed text-foreground")
                   : Str("min-h-6 text-sm font-medium leading-relaxed text-foreground");
-  if (nested)
+  if (nested) {
+    const bool follow = (child_flags & kChildListFollow) != 0;
+    if (child_flags & kChildTaskChecked) {
+      if (follow)
+        return marked ? Str("relative isolate mt-1.5 min-h-6 text-sm leading-relaxed text-muted-foreground line-through")
+                      : Str("mt-1.5 min-h-6 text-sm leading-relaxed text-muted-foreground line-through");
+      return marked ? Str("relative isolate min-h-6 text-sm leading-relaxed text-muted-foreground line-through")
+                    : Str("min-h-6 text-sm leading-relaxed text-muted-foreground line-through");
+    }
+    if (follow)
+      return marked ? Str("relative isolate mt-1.5 min-h-6 text-sm leading-relaxed")
+                    : Str("mt-1.5 min-h-6 text-sm leading-relaxed");
     return marked ? Str("relative isolate min-h-6 text-sm leading-relaxed")
                   : Str("min-h-6 text-sm leading-relaxed");
+  }
   return marked ? Str("relative isolate min-h-6 text-sm leading-relaxed text-foreground/90")
                 : Str("min-h-6 text-sm leading-relaxed text-foreground/90");
 }
@@ -2212,7 +2249,8 @@ struct EditorChildProps {
   u64 key = 0;      // the child's key: its registry slot's
   u32 parent = kEditorNoSlot;  // the registry slot of the owner showing the parent block
   u8 flags = 0;
-  u8 pad_[3] = {};
+  u8 list_depth = 0;
+  u8 pad_[2] = {};
 };
 
 inline ui::Node* editor_block_child(ui::Ui& ui, const EditorChildProps& p);
@@ -2266,17 +2304,91 @@ inline void editor_child_keys(EditorCore* c, EditorShown* shown, const model::No
   IW_ASSERT(shown->keys.len == n);
 }
 
+inline Str editor_bullet_list_classes(u8 depth, bool nested, bool follow, bool marked) {
+  static constexpr Str kTop[3][2] = {
+      {"py-2 pl-6 list-disc text-sm leading-relaxed text-foreground/90 marker:text-muted-foreground",
+       "relative isolate py-2 pl-6 list-disc text-sm leading-relaxed text-foreground/90 marker:text-muted-foreground"},
+      {"py-2 pl-6 list-[circle] text-sm leading-relaxed text-foreground/90 marker:text-muted-foreground",
+       "relative isolate py-2 pl-6 list-[circle] text-sm leading-relaxed text-foreground/90 marker:text-muted-foreground"},
+      {"py-2 pl-6 list-[square] text-sm leading-relaxed text-foreground/90 marker:text-muted-foreground",
+       "relative isolate py-2 pl-6 list-[square] text-sm leading-relaxed text-foreground/90 marker:text-muted-foreground"},
+  };
+  static constexpr Str kFollow[3][2] = {
+      {"mt-1.5 pl-6 list-disc text-sm leading-relaxed marker:text-muted-foreground",
+       "relative isolate mt-1.5 pl-6 list-disc text-sm leading-relaxed marker:text-muted-foreground"},
+      {"mt-1.5 pl-6 list-[circle] text-sm leading-relaxed marker:text-muted-foreground",
+       "relative isolate mt-1.5 pl-6 list-[circle] text-sm leading-relaxed marker:text-muted-foreground"},
+      {"mt-1.5 pl-6 list-[square] text-sm leading-relaxed marker:text-muted-foreground",
+       "relative isolate mt-1.5 pl-6 list-[square] text-sm leading-relaxed marker:text-muted-foreground"},
+  };
+  static constexpr Str kNested[3][2] = {
+      {"pl-6 list-disc text-sm leading-relaxed marker:text-muted-foreground",
+       "relative isolate pl-6 list-disc text-sm leading-relaxed marker:text-muted-foreground"},
+      {"pl-6 list-[circle] text-sm leading-relaxed marker:text-muted-foreground",
+       "relative isolate pl-6 list-[circle] text-sm leading-relaxed marker:text-muted-foreground"},
+      {"pl-6 list-[square] text-sm leading-relaxed marker:text-muted-foreground",
+       "relative isolate pl-6 list-[square] text-sm leading-relaxed marker:text-muted-foreground"},
+  };
+  const u8 d = min<u8>(depth, 2);
+  if (!nested) return kTop[d][marked ? 1 : 0];
+  return follow ? kFollow[d][marked ? 1 : 0] : kNested[d][marked ? 1 : 0];
+}
+
+inline Str editor_ordered_list_classes(u8 tier, bool nested, bool follow, bool marked) {
+  static constexpr Str kTop[4][2] = {
+      {"py-2 pl-6 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground",
+       "relative isolate py-2 pl-6 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground"},
+      {"py-2 pl-8 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground",
+       "relative isolate py-2 pl-8 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground"},
+      {"py-2 pl-10 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground",
+       "relative isolate py-2 pl-10 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground"},
+      {"py-2 pl-12 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground",
+       "relative isolate py-2 pl-12 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground"},
+  };
+  static constexpr Str kFollow[4][2] = {
+      {"mt-1.5 pl-6 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
+       "relative isolate mt-1.5 pl-6 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
+      {"mt-1.5 pl-8 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
+       "relative isolate mt-1.5 pl-8 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
+      {"mt-1.5 pl-10 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
+       "relative isolate mt-1.5 pl-10 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
+      {"mt-1.5 pl-12 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
+       "relative isolate mt-1.5 pl-12 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
+  };
+  static constexpr Str kNested[4][2] = {
+      {"pl-6 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
+       "relative isolate pl-6 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
+      {"pl-8 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
+       "relative isolate pl-8 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
+      {"pl-10 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
+       "relative isolate pl-10 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
+      {"pl-12 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
+       "relative isolate pl-12 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
+  };
+  const u8 t = min<u8>(tier, 3);
+  if (!nested) return kTop[t][marked ? 1 : 0];
+  return follow ? kFollow[t][marked ? 1 : 0] : kNested[t][marked ? 1 : 0];
+}
+
 // pos: the position before block when the preedit shows in it, else -1. slot: block's owner; marks:
 // its drawn marks, shown after the children.
 inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
-                                  const model::Node* block, i32 pos, u32 marks, bool nested) {
+                                  const model::Node* block, i32 pos, u32 marks, bool nested, u8 parent_flags,
+                                  u8 list_depth) {
   EditorShown* shown = &c->slots[slot].shown;  // children render later: no slot is added meanwhile
   editor_child_keys(c, shown, block);
   const EditorPreedit& pe = c->preedit;
-  const bool is_callout = block->type->name == "callout";
-  const bool is_toggle = block->type->name == "toggle";
+  const Str type_name = block->type->name;
+  const bool is_callout = type_name == "callout";
+  const bool is_toggle = type_name == "toggle";
+  const bool is_bullet = type_name == "bullet_list";
+  const bool is_ordered = type_name == "ordered_list";
+  const bool is_task_list = type_name == "task_list";
+  const bool is_list_item = type_name == "list_item";
+  const bool is_task_item = type_name == "task_item";
   const bool toggle_open = !is_toggle || block->attr("open").truthy();
-  const u8 child_flags = is_callout ? kChildInCallout : 0;
+  const bool task_checked = is_task_item && block->attr("checked").truthy();
+  const u8 next_depth = is_bullet ? (u8)min<u32>((u32)list_depth + 1u, 2u) : list_depth;
   ui::Node** kids = ui.alloc<ui::Node*>((u32)block->child_count() + marks);
   u32 k = 0;
   block->for_each([&](const model::Node* child, i32 offset, i32 index) {
@@ -2284,15 +2396,55 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
     const i32 at = pos < 0 ? -1 : pos + 1 + offset;
     const bool shows = at >= 0 && pe.active && pe.from > at && pe.from < at + child->node_size();
     const u64 key = shown->keys[(u32)index];
+    u8 cf = is_callout ? kChildInCallout : 0;
+    if (task_checked && child->is_textblock()) cf |= kChildTaskChecked;
+    if (index > 0 && (is_bullet || is_ordered || is_list_item)) cf |= kChildListFollow;
     const EditorChildProps props{.core = core,
                                  .node = child,
                                  .pos = shows ? at : -1,
                                  .serial = shows ? pe.serial : 0,
                                  .key = key,
                                  .parent = slot,
-                                 .flags = child_flags};
+                                 .flags = cf,
+                                 .list_depth = next_depth};
     kids[k++] = ui.c(editor_block_child, props)->key(key);
   });
+  if (is_task_item) {
+    ui::Node* checkbox = ui.el(
+        ui::Tag::Button,
+        task_checked ? Str("mt-[3px] flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-none "
+                           "border border-primary bg-primary text-primary-foreground")
+                     : Str("mt-[3px] flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-none "
+                           "border border-input bg-background hover:border-primary/60"),
+        task_checked ? ui.icon("size-3", ui::icons::Check) : nullptr)
+        ->tab_index(-1)
+        ->role("checkbox")
+        ->aria("checked", task_checked ? Str("true") : Str("false"))
+        ->aria("label", task_checked ? Str("Mark task incomplete") : Str("Mark task complete"))
+        ->data("slot", "task-checkbox")
+        ->data("state", task_checked ? Str("checked") : Str("unchecked"))
+        ->on(ui::EventType::PointerDown,
+             [](ui::Event& e) {
+               e.stop_propagation();
+               e.prevent_default();
+             })
+        ->on_click([core, slot](ui::Event& e) {
+          e.stop_propagation();
+          if (EditorCore* ec = core.ptr()) editor_toggle_task(ec, slot);
+        });
+    ui::Node* body = ui.div("min-w-0 flex-1 flex flex-col gap-1.5", Slice<ui::Node*>(kids, k))->data("slot", "task-body");
+    ui::Node** ti_kids = ui.alloc<ui::Node*>(2 + marks);
+    u32 tik = 0;
+    ti_kids[tik++] = checkbox;
+    ti_kids[tik++] = body;
+    const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, ti_kids, &tik);
+    return ui.el(ui::Tag::Li,
+                 marked ? Str("relative isolate flex min-h-6 list-none items-start gap-2")
+                        : Str("relative flex min-h-6 list-none items-start gap-2"),
+                 Slice<ui::Node*>(ti_kids, tik))
+        ->data("slot", "task-item")
+        ->data("checked", task_checked ? Str("true") : Str("false"));
+  }
   if (is_toggle) {
     ui::Node* chevron = ui.el(ui::Tag::Button,
                               "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
@@ -2386,7 +2538,51 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
         ->data("variant", look.variant);
   }
   const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
-  if (block->type->name == "blockquote") {
+  const bool follow = (parent_flags & kChildListFollow) != 0;
+  if (is_bullet) {
+    static constexpr Str kDepths[] = {"0", "1", "2"};
+    const u8 d = min<u8>(list_depth, 2);
+    return ui.el(ui::Tag::Ul, editor_bullet_list_classes(d, nested, follow, marked), Slice<ui::Node*>(kids, k))
+        ->data("slot", "bullet-list")
+        ->data("depth", kDepths[d]);
+  }
+  if (is_ordered) {
+    const i32 start = block->attr("start").int_or(1);
+    const i64 max_num = max<i64>((i64)start + (i64)block->child_count() - 1, (i64)start);
+    const u8 tier = (max_num >= 1000 || start <= -100) ? 3
+                    : (max_num >= 100 || start <= -10) ? 2
+                    : (max_num >= 10 || start < 0)     ? 1
+                                                       : 0;
+    ui::Node* ol =
+        ui.el(ui::Tag::Ol, editor_ordered_list_classes(tier, nested, follow, marked), Slice<ui::Node*>(kids, k))
+            ->data("slot", "ordered-list");
+    if (start != 1) ol->attr("start", ui.fmt("%d", start));
+    return ol;
+  }
+  if (is_task_list) {
+    Str cls;
+    if (!nested) {
+      cls = marked ? Str("relative isolate py-2 flex flex-col gap-1.5 list-none text-sm leading-relaxed text-foreground/90")
+                   : Str("py-2 flex flex-col gap-1.5 list-none text-sm leading-relaxed text-foreground/90");
+    } else if (follow) {
+      cls = marked ? Str("relative isolate mt-1.5 flex flex-col gap-1.5 list-none text-sm leading-relaxed")
+                   : Str("mt-1.5 flex flex-col gap-1.5 list-none text-sm leading-relaxed");
+    } else {
+      cls = marked ? Str("relative isolate flex flex-col gap-1.5 list-none text-sm leading-relaxed")
+                   : Str("flex flex-col gap-1.5 list-none text-sm leading-relaxed");
+    }
+    return ui.el(ui::Tag::Ul, cls, Slice<ui::Node*>(kids, k))->data("slot", "task-list");
+  }
+  if (is_list_item) {
+    Str cls;
+    if (follow) {
+      cls = marked ? Str("relative isolate mt-1.5 min-h-6") : Str("mt-1.5 min-h-6");
+    } else {
+      cls = marked ? Str("relative isolate min-h-6") : Str("min-h-6");
+    }
+    return ui.el(ui::Tag::Li, cls, Slice<ui::Node*>(kids, k))->data("slot", "list-item");
+  }
+  if (type_name == "blockquote") {
     Str cls;
     if (nested) {
       cls = marked ? Str("relative isolate my-4 min-h-6 border-l-2 border-border pl-4 text-muted-foreground")
@@ -2404,7 +2600,8 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
 
 // Builds block (a top-level block or a nested one) and records it in its owner's slot.
 inline ui::Node* editor_block_body(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
-                                   const model::Node* block, i32 pos, bool nested = false, u8 child_flags = 0) {
+                                   const model::Node* block, i32 pos, bool nested = false, u8 child_flags = 0,
+                                   u8 list_depth = 0) {
   ++c->stats.blocks_rendered;
   if (const ui::Document* d = ui.document()) c->slots[slot].rendered_frame = d->frame;
   c->slots[slot].rendered_change = c->changes;
@@ -2444,7 +2641,7 @@ inline ui::Node* editor_block_body(ui::Ui& ui, ui::Ref<EditorCore> core, EditorC
     c->slots[slot].shown.keys.clear();
   } else {
     editor_set_has_code(c, slot, false);
-    n = editor_container(ui, core, c, slot, block, pos, marks, nested);
+    n = editor_container(ui, core, c, slot, block, pos, marks, nested, child_flags, list_depth);
   }
   // A range covering the whole block draws its chips (its own, or its descendants') in the
   // selection's color, as covered chips (editor_chip). Under a plugin's color (editor_hooks.h) they
@@ -2480,7 +2677,7 @@ inline ui::Node* editor_block_child(ui::Ui& ui, const EditorChildProps& p) {
   if (!c || !p.node) return ui.div("min-h-6");
   EditorViewScope scope(c);
   const u32 slot = editor_register(c, key, p.parent, kEditorNoRow, tick, element);
-  return editor_block_body(ui, core, c, slot, p.node, p.pos, true, p.flags)->ref(element);
+  return editor_block_body(ui, core, c, slot, p.node, p.pos, true, p.flags, p.list_depth)->ref(element);
 }
 
 struct EditorRowProps {
