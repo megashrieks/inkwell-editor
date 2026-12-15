@@ -5191,4 +5191,183 @@ TEST(editor_app_toggle_collapsed_keyboard_navigation) {
   f.s.key(Key::Left);
   EXPECT_EQ(caret_text().str(), "Closed two");
 }
+
+// Bulleted lists show depth-based markers (disc, circle, square), ordered lists honor `start`
+// with clean multi-digit alignment, and multi-paragraph items render without double markers.
+TEST(editor_app_lists_bullet_depths_ordered_start_and_multiparagraph) {
+  ArenaScope scope(scratch());
+  TempDir dir("edlists");
+  const Str path = dir.at("lists.md");
+  REQUIRE(write_file(path,
+                     "- Level zero\n"
+                     "  - Level one\n"
+                     "    - Level two\n"
+                     "- Mixed parent\n"
+                     "  - [ ] Nested task in bullet\n"
+                     "- First para\n\n"
+                     "  Second para\n\n"
+                     "5. Five\n"
+                     "6. Six\n\n"
+                     "Separator\n\n"
+                     "9. Nine\n"
+                     "10. Ten\n"
+                     "11. Eleven\n"));
+  Fixture f(path);
+  Element* box = f.s.get_by_role(Role::Textbox, "Document");
+
+  // Depth-based bullet markers (disc -> circle -> square) with progressive indentation.
+  Array<Element*> bullets;
+  collect_with_slot(box, "bullet-list", bullets);
+  REQUIRE_EQ(bullets.len, 3u);
+  EXPECT_EQ(bullets[0]->style->text.list_type, ui::ListStyleType::Disc);
+  EXPECT_EQ(bullets[1]->style->text.list_type, ui::ListStyleType::Circle);
+  EXPECT_EQ(bullets[2]->style->text.list_type, ui::ListStyleType::Square);
+
+  Element* li0 = first_with_slot(bullets[0], "list-item");
+  Element* li1 = first_with_slot(bullets[1], "list-item");
+  Element* li2 = first_with_slot(bullets[2], "list-item");
+  REQUIRE(li0 && li1 && li2);
+  REQUIRE(li0->list_marker() && li0->list_marker()->shown);
+  REQUIRE(li1->list_marker() && li1->list_marker()->shown);
+  REQUIRE(li2->list_marker() && li2->list_marker()->shown);
+  EXPECT_EQ(li0->list_marker()->shape, ui::MarkerShape::Disc);
+  EXPECT_EQ(li1->list_marker()->shape, ui::MarkerShape::Circle);
+  EXPECT_EQ(li2->list_marker()->shape, ui::MarkerShape::Square);
+
+  const Rect b0 = ui::element_box(li0, &f.s.doc).border;
+  const Rect b1 = ui::element_box(li1, &f.s.doc).border;
+  const Rect b2 = ui::element_box(li2, &f.s.doc).border;
+  EXPECT(b1.x0 >= b0.x0 + 20.0f);
+  EXPECT(b2.x0 >= b1.x0 + 20.0f);
+
+  // Mixed nested list (task_list inside bullet_list) renders checkbox without a bullet marker.
+  Element* nested_ti = first_with_slot(box, "task-item");
+  REQUIRE(nested_ti);
+  EXPECT(!nested_ti->list_marker() || !nested_ti->list_marker()->shown);
+  EXPECT(first_with_slot(nested_ti, "task-checkbox") != nullptr);
+
+  // Multi-paragraph item has one marker on the <li> and aligned paragraphs without double markers.
+  Element* p1 = f.s.get_by_text("First para");
+  Element* p2 = f.s.get_by_text("Second para");
+  REQUIRE(p1 && p2);
+  EXPECT(!p1->list_marker() || !p1->list_marker()->shown);
+  EXPECT(!p2->list_marker() || !p2->list_marker()->shown);
+  const Rect r1 = ui::element_box(p1, &f.s.doc).border;
+  const Rect r2 = ui::element_box(p2, &f.s.doc).border;
+  EXPECT(fabsf(r1.x0 - r2.x0) <= 1.0f);
+  EXPECT(r2.y0 > r1.y1);
+
+  // Ordered lists honor `start` and widen left padding for multi-digit numbers.
+  Array<Element*> ordered;
+  collect_with_slot(box, "ordered-list", ordered);
+  REQUIRE_EQ(ordered.len, 2u);
+
+  Array<Element*> items_a;
+  collect_with_slot(ordered[0], "list-item", items_a);
+  REQUIRE_EQ(items_a.len, 2u);
+  REQUIRE(items_a[0]->list_marker() && items_a[0]->list_marker()->shown);
+  REQUIRE(items_a[1]->list_marker() && items_a[1]->list_marker()->shown);
+  EXPECT_EQ(items_a[0]->list_marker()->box.text, "5. ");
+  EXPECT_EQ(items_a[1]->list_marker()->box.text, "6. ");
+
+  Array<Element*> items_b;
+  collect_with_slot(ordered[1], "list-item", items_b);
+  REQUIRE_EQ(items_b.len, 3u);
+  REQUIRE(items_b[0]->list_marker() && items_b[0]->list_marker()->shown);
+  REQUIRE(items_b[1]->list_marker() && items_b[1]->list_marker()->shown);
+  REQUIRE(items_b[2]->list_marker() && items_b[2]->list_marker()->shown);
+  EXPECT_EQ(items_b[0]->list_marker()->box.text, "9. ");
+  EXPECT_EQ(items_b[1]->list_marker()->box.text, "10. ");
+  EXPECT_EQ(items_b[2]->list_marker()->box.text, "11. ");
+  // Multi-digit ordered list widens its gutter so 10./11. stay inside the list box and right-align.
+  EXPECT(ordered[1]->style->layout.padding[ui::SideLeft].px >= 30.0f);
+  const Rect ol_box = ui::element_box(ordered[1], &f.s.doc).border;
+  const Rect ten_box = ui::element_box(items_b[1], &f.s.doc).border;
+  EXPECT(ten_box.x0 + items_b[1]->list_marker()->box.rect.x0 >= ol_box.x0 - 1.0f);
+  EXPECT(fabsf(items_b[0]->list_marker()->box.rect.x1 - items_b[1]->list_marker()->box.rect.x1) <= 1.0f);
+}
+
+// Task lists render sharp clickable checkboxes wired to toggle_task_checked (undoable via Mod+Z),
+// strike through checked items without bleeding into nested sublists, and round-trip - [x] / - [ ].
+TEST(editor_app_task_list_checkboxes_undo_and_markdown_roundtrip) {
+  ArenaScope scope(scratch());
+  TempDir dir("edtasks");
+  const Str path = dir.at("tasks.md");
+  REQUIRE(write_file(path,
+                     "- [x] Shipped item\n"
+                     "- [ ] Pending item\n"
+                     "  - [ ] Nested pending\n"
+                     "- [ ] Multi para task\n\n"
+                     "  Second task paragraph\n"));
+  {
+    Fixture f(path);
+    Element* box = f.s.get_by_role(Role::Textbox, "Document");
+    Array<Element*> checks;
+    collect_with_slot(box, "task-checkbox", checks);
+    REQUIRE_EQ(checks.len, 4u);
+
+    // Sharp 16x16 checkboxes, no CSS list-marker bullets on task items.
+    const Rect cb0 = ui::element_box(checks[0], &f.s.doc).border;
+    EXPECT(fabsf((cb0.x1 - cb0.x0) - 16.0f) <= 1.0f);
+    EXPECT(fabsf((cb0.y1 - cb0.y0) - 16.0f) <= 1.0f);
+    EXPECT_EQ(checks[0]->style->radius[0], 0.0f);
+    const ui::Attr* a0 = ui::find_attr(checks[0], "aria-checked");
+    const ui::Attr* a1 = ui::find_attr(checks[1], "aria-checked");
+    REQUIRE(a0 && a1);
+    EXPECT_EQ(a0->value, "true");
+    EXPECT_EQ(a1->value, "false");
+
+    Array<Element*> task_items;
+    collect_with_slot(box, "task-item", task_items);
+    REQUIRE_EQ(task_items.len, 4u);
+    for (Element* ti : task_items) EXPECT(!ti->list_marker() || !ti->list_marker()->shown);
+
+    // Checked item has strikethrough; unchecked items do not.
+    Element* shipped = f.s.get_by_text("Shipped item");
+    Element* pending = f.s.get_by_text("Pending item");
+    REQUIRE(shipped && pending);
+    EXPECT((shipped->style->text.decoration_lines & ui::DecorationLineThrough) != 0);
+    EXPECT((pending->style->text.decoration_lines & ui::DecorationLineThrough) == 0);
+
+    // Click "Pending item" checkbox: strikes through "Pending item" but not "Nested pending".
+    f.s.click(checks[1]);
+    EXPECT(f.app.ed.state()->doc->child(0)->child(1)->attr("checked").truthy());
+    EXPECT((f.s.get_by_text("Pending item")->style->text.decoration_lines & ui::DecorationLineThrough) != 0);
+    EXPECT((f.s.get_by_text("Nested pending")->style->text.decoration_lines & ui::DecorationLineThrough) == 0);
+
+    // Mod+Z undoes the checkbox toggle cleanly.
+    f.s.key(Key::Z, kMod);
+    EXPECT(!f.app.ed.state()->doc->child(0)->child(1)->attr("checked").truthy());
+    EXPECT((f.s.get_by_text("Pending item")->style->text.decoration_lines & ui::DecorationLineThrough) == 0);
+
+    // Uncheck "Shipped item" and check "Nested pending", then save.
+    checks.clear();
+    collect_with_slot(box, "task-checkbox", checks);
+    REQUIRE_EQ(checks.len, 4u);
+    f.s.click(checks[0]);
+    checks.clear();
+    collect_with_slot(box, "task-checkbox", checks);
+    f.s.click(checks[2]);
+    EXPECT(!f.app.ed.state()->doc->child(0)->child(0)->attr("checked").truthy());
+    EXPECT(f.app.ed.state()->doc->child(0)->child(1)->child(1)->child(0)->attr("checked").truthy());
+
+    f.s.key(Key::S, kMod);
+    REQUIRE(f.saved());
+  }
+
+  String saved;
+  REQUIRE(read_file(path, &saved));
+  EXPECT(find(saved.str(), "- [ ] Shipped item") >= 0);
+  EXPECT(find(saved.str(), "- [ ] Pending item") >= 0);
+  EXPECT(find(saved.str(), "- [x] Nested pending") >= 0);
+
+  {
+    Fixture reloaded(path);
+    const model::Node* tl = reloaded.app.ed.state()->doc->child(0);
+    REQUIRE_EQ(tl->type->name, "task_list");
+    EXPECT(!tl->child(0)->attr("checked").truthy());
+    EXPECT(!tl->child(1)->attr("checked").truthy());
+    EXPECT(tl->child(1)->child(1)->child(0)->attr("checked").truthy());
+  }
+}
 }  // namespace iw::test_editor_app
