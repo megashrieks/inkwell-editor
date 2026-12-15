@@ -227,6 +227,7 @@ struct EditorStats {
 struct EditorPlaceholder {
   Str text;
   Str (*block_text)(const model::Node* textblock) = nullptr;
+  Str (*current_block_text)(const model::Node* textblock) = nullptr;
   bool only_current = false;  // only in the textblock showing the caret
   bool only_editable = true;  // none while the view is read-only
 };
@@ -252,6 +253,12 @@ struct EditorViewProps {
   Fn<void()> on_scroll{};
   // Called whenever the hovered link or page-link chip changes (or clears).
   Fn<void()> on_hover_change{};
+  // Called when the document changes via editor_adopt (replaced=false) or set_state (replaced=true).
+  Fn<void(bool)> on_doc_change{};
+  // Called when pointer drag, table/image resize, or IME composition starts or ends.
+  Fn<void()> on_interaction_change{};
+  // Called on ContextMenu events on the document surface.
+  Fn<void(ui::Event&)> on_context_menu{};
   // Called by a code block's Copy button to copy plain code text to the clipboard.
   Fn<bool(Str)> on_copy_code{};
   // Directory of the open document for resolving relative image/attachment paths (empty if unsaved).
@@ -549,6 +556,9 @@ struct EditorCore {
   EditorHover hover;
   Fn<void()> on_scroll;
   Fn<void()> on_hover_change;
+  Fn<void(bool)> on_doc_change;
+  Fn<void()> on_interaction_change;
+  Fn<void(ui::Event&)> on_context_menu;
   Fn<bool(Str)> on_copy_code;
   String doc_dir;
   u32 doc_dir_rev = 0;
@@ -642,6 +652,7 @@ struct EditorCore {
   // doc_empty: the document is one empty block of the schema's default type (editor_sync keeps it).
   String placeholder_text;
   Str (*placeholder_block)(const model::Node* textblock) = nullptr;
+  Str (*placeholder_current_block)(const model::Node* textblock) = nullptr;
   bool placeholder_on = false, placeholder_current = false, doc_empty = false;
   bool modal_open = false;
   bool initialized = false;
@@ -786,7 +797,22 @@ inline void editor_focus(EditorCore* c, bool focused);
 inline bool editor_caret_rect(EditorCore* c, u32 slot, i32 start, i32 pos, bool upstream, EditorMark* out);
 inline Rect editor_in_view(EditorCore* c, u32 slot, Rect r, bool outer = false);
 inline Rect editor_clip_in_view(EditorCore* c, u32 slot, bool outer = false);
+inline Rect editor_selection_bounds(EditorCore* c);
 inline u32 editor_owner_at(EditorCore* c, i32 pos, i32* start);
+
+inline void editor_notify_interaction(EditorCore* c) {
+  if (c && c->on_interaction_change) {
+    Fn<void()> fn = c->on_interaction_change;
+    fn();
+  }
+}
+
+inline void editor_notify_doc_change(EditorCore* c, bool replaced) {
+  if (c && c->on_doc_change) {
+    Fn<void(bool)> fn = c->on_doc_change;
+    fn(replaced);
+  }
+}
 // Moves that read the layout, and input waiting for it (editor_motion.h). The placer reads the
 // visual lines of the textblocks a range covers in part through editor_line_items too.
 inline bool editor_line_boundary(model::ViewLike* view, const model::EditorState& state, i32 pos, i32 dir, i32* out);
@@ -1337,6 +1363,7 @@ inline void editor_adopt(EditorCore* c, const model::EditorState& old, const mod
     c->goal_set = false;
   }
   c->pred_set = c->goal_next_set = false;
+  if (!same_doc) editor_notify_doc_change(c, false);
 }
 
 // After a change of the state from before to after, the changed hooks list the blocks whose runs
@@ -1645,6 +1672,7 @@ inline void editor_table_resize_cancel(EditorCore* c) {
   if (ui::Document* doc = c->ui ? c->ui->document() : nullptr) ui::release_pointer_capture(doc, pid);
   if (ts < c->slots.len && c->slots[ts].live) editor_tick(c->slots[ts].tick);
   editor_tick(c->placer);
+  editor_notify_interaction(c);
 }
 
 inline void editor_table_resize_begin(EditorCore* c, u32 cell_slot, ui::Event& e) {
@@ -1680,6 +1708,7 @@ inline void editor_table_resize_begin(EditorCore* c, u32 cell_slot, ui::Event& e
     ui::set_pointer_capture(doc, e.current, e.pointer.id);
   editor_tick(c->slots[table_slot].tick);
   editor_keep_focus(c);
+  editor_notify_interaction(c);
 }
 
 inline void editor_table_resize_move(EditorCore* c, ui::Event& e) {
@@ -1715,12 +1744,14 @@ inline void editor_table_resize_end(EditorCore* c, ui::Event& e, bool commit) {
         model::Transaction tr = keep->tr();
         model::set_column_widths(tr, pos + 1, widths.slice());
         editor_dispatch_control(c, tr);
+        editor_notify_interaction(c);
         return;
       }
     }
   }
   if (ts < c->slots.len && c->slots[ts].live) editor_tick(c->slots[ts].tick);
   editor_tick(c->placer);
+  editor_notify_interaction(c);
 }
 
 constexpr f32 kImageMinWidth = 48.0f;
@@ -1744,6 +1775,7 @@ inline void editor_image_resize_cancel(EditorCore* c) {
   if (ui::Document* doc = c->ui ? c->ui->document() : nullptr) ui::release_pointer_capture(doc, pid);
   if (slot < c->slots.len && c->slots[slot].live) editor_tick(c->slots[slot].tick);
   editor_tick(c->placer);
+  editor_notify_interaction(c);
 }
 
 inline void editor_image_resize_begin(EditorCore* c, u32 slot, i8 side, ui::Element* frame_el, ui::Element* block_el,
@@ -1776,6 +1808,7 @@ inline void editor_image_resize_begin(EditorCore* c, u32 slot, i8 side, ui::Elem
   e.stop_propagation();
   editor_tick(c->slots[slot].tick);
   editor_keep_focus(c);
+  editor_notify_interaction(c);
 }
 
 inline void editor_image_resize_move(EditorCore* c, ui::Event& e) {
@@ -1806,11 +1839,13 @@ inline void editor_image_resize_end(EditorCore* c, ui::Event& e, bool commit) {
       model::Transaction tr = keep->tr();
       tr.set_node_attribute(pos, "width", model::Value((i64)lroundf(current_w)));
       editor_dispatch_control(c, tr);
+      editor_notify_interaction(c);
       return;
     }
   }
   if (slot < c->slots.len && c->slots[slot].live) editor_tick(c->slots[slot].tick);
   editor_tick(c->placer);
+  editor_notify_interaction(c);
 }
 
 inline bool editor_image_set_align(EditorCore* c, u32 slot, Str align) {
@@ -2132,6 +2167,9 @@ inline void editor_compose(EditorCore* c, Str text, u32 caret) {
     if (c->image_resize.active) editor_image_resize_cancel(c);
     editor_tick_tables(c);
     editor_tick_media(c);
+    if (c->head_slot < c->slots.len && c->slots[c->head_slot].live) editor_tick(c->slots[c->head_slot].tick);
+    if (c->doc_empty && c->keys.len > 0) editor_tick_key(c, c->keys[0]);
+    editor_notify_interaction(c);
   }
   i32 from = 0, to = 0;
   u64 key = 0;
@@ -2152,6 +2190,9 @@ inline void editor_compose_end(EditorCore* c, Str committed) {
     editor_hide_preedit(c);
     editor_tick_tables(c);
     editor_tick_media(c);
+    if (c->head_slot < c->slots.len && c->slots[c->head_slot].live) editor_tick(c->slots[c->head_slot].tick);
+    if (c->doc_empty && c->keys.len > 0) editor_tick_key(c, c->keys[0]);
+    editor_notify_interaction(c);
   }
   if (!committed.len() || !c->view.state) return;
   const u64 time = c->ui ? c->ui->now() : 0;
@@ -2835,17 +2876,21 @@ inline bool editor_opaque(const model::Node* block) {
   return block->type->code || block->type->name == "callout";
 }
 
-// The placeholder textblock `block` shows (EditorPlaceholder), or none: only while it is empty,
-// with only_current only while it shows the main caret (drawn: its marks as it renders them).
+// The placeholder textblock `block` shows (EditorPlaceholder), or none: only while it is empty
+// and no IME composition is active. With only_current (or current_block_text), only while it shows
+// the main caret (drawn: its marks as it renders them).
 inline Str editor_placeholder_of(const EditorCore* c, const model::Node* block, const EditorMark* drawn, u32 marks) {
-  if (!c->placeholder_on || block->content_size() != 0) return Str();
-  if (c->placeholder_current) {
-    bool caret = false;
-    for (u32 i = 0; i < marks && !caret; ++i) caret = drawn[i].kind == EditorMarkKind::caret && !drawn[i].extra;
-    if (!caret) return Str();
-  }
+  if (!c->placeholder_on || c->view.composing || block->content_size() != 0) return Str();
+  bool caret = false;
+  for (u32 i = 0; i < marks && !caret; ++i) caret = drawn[i].kind == EditorMarkKind::caret && !drawn[i].extra;
+  if (c->placeholder_current && !caret) return Str();
   if (c->doc_empty && c->placeholder_text.len() && c->view.state->doc->child(0) == block) return c->placeholder_text.str();
-  return c->placeholder_block ? c->placeholder_block(block) : Str();
+  if (c->placeholder_block) {
+    const Str s = c->placeholder_block(block);
+    if (s.len()) return s;
+  }
+  if (caret && c->placeholder_current_block) return c->placeholder_current_block(block);
+  return Str();
 }
 
 // The placeholder's classes: over the block's first line, where its text starts (inside a code
@@ -4568,6 +4613,9 @@ struct EditorViewComponentProps {
   Str label;
   Fn<void()> on_scroll;
   Fn<void()> on_hover_change;
+  Fn<void(bool)> on_doc_change;
+  Fn<void()> on_interaction_change;
+  Fn<void(ui::Event&)> on_context_menu;
   Fn<bool(Str)> on_copy_code;
   Str doc_dir;
   Fn<void(Str)> on_open_attachment;
@@ -4633,13 +4681,15 @@ inline ui::ImeOptions editor_ime_options(const ui::Ref<EditorCore>& core, bool e
 // Takes the view's placeholder props: on a change the mounted owners render again (a block keeps
 // its placeholder's look until it renders). The text is copied only when it changed.
 inline void editor_set_placeholder(EditorCore* c, const EditorPlaceholder& p) {
-  const bool on = (!p.text.empty() || p.block_text) && (c->view.editable || !p.only_editable);
-  if (on == c->placeholder_on && (!on || (p.block_text == c->placeholder_block && p.only_current == c->placeholder_current &&
-                                          p.text == c->placeholder_text.str())))
+  const bool on = (!p.text.empty() || p.block_text || p.current_block_text) && (c->view.editable || !p.only_editable);
+  if (on == c->placeholder_on &&
+      (!on || (p.block_text == c->placeholder_block && p.current_block_text == c->placeholder_current_block &&
+               p.only_current == c->placeholder_current && p.text == c->placeholder_text.str())))
     return;
   const bool was = c->placeholder_on;
   c->placeholder_on = on;
   c->placeholder_block = p.block_text;
+  c->placeholder_current_block = p.current_block_text;
   c->placeholder_current = p.only_current;
   if (p.text != c->placeholder_text.str()) {
     c->placeholder_text.clear();
@@ -4680,6 +4730,9 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
       c->ime = {};
       c->on_scroll = {};
       c->on_hover_change = {};
+      c->on_doc_change = {};
+      c->on_interaction_change = {};
+      c->on_context_menu = {};
       c->on_copy_code = {};
       c->on_open_attachment = {};
       c->on_reveal_attachment = {};
@@ -4758,6 +4811,9 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
   c->ime = ime;
   c->on_scroll = p.on_scroll;
   c->on_hover_change = p.on_hover_change;
+  c->on_doc_change = p.on_doc_change;
+  c->on_interaction_change = p.on_interaction_change;
+  c->on_context_menu = p.on_context_menu;
   c->on_copy_code = p.on_copy_code;
   c->on_open_attachment = p.on_open_attachment;
   c->on_reveal_attachment = p.on_reveal_attachment;
@@ -4832,6 +4888,13 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
       ->on(ui::EventType::PointerCancel, [core](ui::Event& e) {
         EditorCore* c = core.ptr();
         if (c && e.target == c->root.get() && e.pointer.id == c->drag.pointer) editor_drag_end(c);
+      })
+      ->on(ui::EventType::ContextMenu, [core](ui::Event& e) {
+        EditorCore* c = core.ptr();
+        if (!c || !c->on_context_menu) return;
+        if (e.target && e.target->text_field() != nullptr) return;
+        Fn<void(ui::Event&)> fn = c->on_context_menu;
+        fn(e);
       });
 }
 
@@ -4931,6 +4994,7 @@ struct EditorHandle {
     detail::editor_collect_hooks(c, site);
     // The same hooks: the changed hooks list the blocks this state changed the runs of.
     if (c->deco_serial == hooks && c->decorations.len) detail::editor_deco_changed(c, *old, *c->view.state);
+    detail::editor_notify_doc_change(c, true);
   }
   // Where model position pos renders. False between blocks; bias > 0 snaps a position inside a
   // character or an inline node forward, else back. Positions outside the document are a misuse.
@@ -5142,6 +5206,23 @@ struct EditorHandle {
     const u32 slot = detail::editor_owner_at(c, pos, &start);
     return slot != detail::kEditorNoSlot && detail::editor_slot_composing(c, slot);
   }
+  bool is_dragging(ui::Site site = ui::Site()) const {
+    detail::EditorCore* c = live(site, "is_dragging");
+    return c && c->drag.active;
+  }
+  bool is_resizing(ui::Site site = ui::Site()) const {
+    detail::EditorCore* c = live(site, "is_resizing");
+    return c && (c->table_resize.active || c->image_resize.active);
+  }
+  bool is_composing(ui::Site site = ui::Site()) const {
+    detail::EditorCore* c = live(site, "is_composing");
+    return c && c->view.composing;
+  }
+  // Bounding box of the visible selection in the view's box (logical px), or empty if collapsed / scrolled out.
+  Rect selection_bounds(ui::Site site = ui::Site()) const {
+    detail::EditorCore* c = live(site, "selection_bounds");
+    return c ? detail::editor_selection_bounds(c) : Rect{};
+  }
   // The position a press at p (in the view's box, logical px, as caret_box gives) would put the
   // caret at, or the chip or block atom it would select: the stop nearest p on the visual line
   // nearest it, in the row at its height (a point below the last row counts on the last line). -1
@@ -5231,6 +5312,9 @@ inline ui::Node* editor_view(ui::Ui& ui, const EditorHandle& editor, const Edito
                                               .label = props.label,
                                               .on_scroll = props.on_scroll,
                                               .on_hover_change = props.on_hover_change,
+                                              .on_doc_change = props.on_doc_change,
+                                              .on_interaction_change = props.on_interaction_change,
+                                              .on_context_menu = props.on_context_menu,
                                               .on_copy_code = props.on_copy_code,
                                               .doc_dir = props.doc_dir,
                                               .on_open_attachment = props.on_open_attachment,

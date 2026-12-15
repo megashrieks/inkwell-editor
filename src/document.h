@@ -172,10 +172,26 @@ struct App {
   // openings (each one starts the field again from the link's href), and whether Enter refused the
   // text ("javascript:x").
   ui::StateHandle<u32> link_tick;                         // set: the bar renders again
+  ui::Ref<ui::Element*> link_el;                          // the open link editor bar, anchored to caret/selection
   model::RcObject link_field{model::kImmortal, nullptr};  // the link plugin's state value
   u32 link_opens = 0;
   String link_text;  // "example.com"
   bool link_refused = false;
+  // Floating selection formatting toolbar and right-click context menu (editor_app.h).
+  ui::StateHandle<u32> fmt_bar_tick;
+  ui::Ref<ui::Element*> fmt_bar_el;
+  bool fmt_turn_open = false;
+  const model::Node* fmt_dismissed_doc = nullptr;
+  i32 fmt_dismissed_from = -1;
+  i32 fmt_dismissed_to = -1;
+  ui::StateHandle<u32> ctx_tick;
+  ui::Ref<ui::Element*> ctx_el;
+  bool ctx_open = false;
+  bool ctx_turn_open = false;
+  V2 ctx_pos{};
+  f32 col_obs_w = 0.0f;
+  f32 col_obs_h = 0.0f;
+  model::RcObject overlay_field{model::kImmortal, nullptr};
   // Hover/caret link & [[Title]] page-link preview popover (editor_app.h).
   ui::StateHandle<u32> link_pop_tick;
   ui::Ref<ui::Element*> link_pop_el;
@@ -346,6 +362,25 @@ inline void link_pop_bump(App* app) {
   if (app->link_pop_tick.alive()) app->link_pop_tick.set(app->link_pop_tick.get() + 1);
 }
 
+// The floating selection formatting toolbar shows what changed.
+inline void fmt_bar_bump(App* app) {
+  if (app->fmt_bar_tick.alive()) app->fmt_bar_tick.set(app->fmt_bar_tick.get() + 1);
+}
+
+// The document right-click context menu shows what changed.
+inline void ctx_bump(App* app) {
+  if (app->ctx_tick.alive()) app->ctx_tick.set(app->ctx_tick.get() + 1);
+}
+
+inline void ctx_menu_close(App* app) {
+  if (!app->ctx_open && !app->ctx_turn_open) return;
+  app->ctx_open = false;
+  app->ctx_turn_open = false;
+  ctx_bump(app);
+  fmt_bar_bump(app);
+  link_pop_bump(app);
+}
+
 inline void link_pop_clear_close_timer(App* app) {
   if (app->link_pop_ui && app->link_pop_close_timer.index) app->link_pop_ui->clear_timer(app->link_pop_close_timer);
   app->link_pop_close_timer = {};
@@ -396,6 +431,8 @@ inline void theme_open(App* app) {
   if (app->theme_open) return;
   app->theme_cancel_keyboard = false;
   app->theme_open = true;
+  ctx_menu_close(app);
+  fmt_bar_bump(app);
   theme_bump(app);
   bump(app);
 }
@@ -404,6 +441,7 @@ inline void theme_close(App* app, bool keyboard_cancel = false) {
   if (!app->theme_open) return;
   app->theme_cancel_keyboard = keyboard_cancel;
   app->theme_open = false;
+  fmt_bar_bump(app);
   theme_bump(app);
   bump(app);
 }
@@ -1012,6 +1050,7 @@ inline void find_close(App* app) {
   }
   find_bump(app);
   find_hl_bump(app);
+  fmt_bar_bump(app);
 }
 
 // Mod-f: opens the bar and focuses its field with its text selected. Opening it with a query from
@@ -1027,8 +1066,10 @@ inline bool find_command(const model::Command& self, const model::EditorState&, 
   app->find_focus_replace = false;
   ++app->find_focus;
   if (!was_open && app->find_needle.len()) find_go(app, FindStep::Query);
+  ctx_menu_close(app);
   find_bump(app);
   find_hl_bump(app);
+  fmt_bar_bump(app);
   return true;
 }
 
@@ -1045,8 +1086,10 @@ inline bool find_replace_command(const model::Command& self, const model::Editor
   app->find_focus_replace = app->find_query.len() > 0;
   ++app->find_focus;
   if (!was_open && app->find_needle.len()) find_go(app, FindStep::Query);
+  ctx_menu_close(app);
   find_bump(app);
   find_hl_bump(app);
+  fmt_bar_bump(app);
   return true;
 }
 
@@ -1172,7 +1215,7 @@ inline bool menu_is_visible(App* app, const model::EditorState& state) {
 
 // Active link or [[Title]] page-link preview target (hover takes precedence over caret).
 inline bool link_preview_target(App* app, LinkPreview* out) {
-  if (!app->ed.alive() || app->ask != Then::None || app->drop_open || app->theme_open) return false;
+  if (!app->ed.alive() || app->ask != Then::None || app->drop_open || app->theme_open || app->ctx_open) return false;
   const model::StateRef state = app->ed.state();
   if (!state) return false;
   if (menu_is_visible(app, *state)) return false;
@@ -1370,14 +1413,349 @@ inline bool link_pointer_down(model::ViewLike* view, const editor::EditorPress& 
   return false;
 }
 
+inline bool selection_in_code_only(const model::EditorState& state) {
+  const model::Selection& sel = state.selection;
+  if (sel.empty()) return true;
+  const model::Node* fp = sel.from_pos().parent();
+  const model::Node* tp = sel.to_pos().parent();
+  if (fp == tp) return fp && fp->type->code;
+  bool any_non_code = false;
+  state.doc->nodes_between(sel.from(), sel.to(), [&](const model::Node* n, i32, const model::Node*, i32) {
+    if (n->is_textblock() && !n->type->code) {
+      any_non_code = true;
+      return false;
+    }
+    return !any_non_code;
+  });
+  return !any_non_code;
+}
+
+inline bool fmt_bar_should_show(App* app) {
+  if (!app || app->stopped || !app->ed.alive()) return false;
+  if (app->read_only.len() || app->loading) return false;
+  if (app->ask != Then::None || app->drop_open || app->theme_open || app->media_open != MediaKind::None) return false;
+  if (app->find_open || app->ctx_open) return false;
+  if (app->ed.is_dragging() || app->ed.is_resizing() || app->ed.is_composing()) return false;
+  const model::StateRef state = app->ed.state();
+  if (!state) return false;
+  const model::Selection& sel = state->selection;
+  if (sel.empty() || sel.is_node() || sel.is_gap() || model::is_cell_selection(sel)) return false;
+  if (selection_in_code_only(*state)) return false;
+  const model::LinkState* ls = model::link_state(*state);
+  if (ls && ls->editing) return false;
+  if (menu_is_visible(app, *state)) return false;
+  if (app->fmt_dismissed_doc == state->doc.get() && app->fmt_dismissed_from == sel.from() &&
+      app->fmt_dismissed_to == sel.to())
+    return false;
+  return true;
+}
+
+inline Str active_block_kind(const model::EditorState& state) {
+  const model::ResolvedPos from = state.selection.from_pos();
+  const model::Node* parent = from.parent();
+  if (parent) {
+    if (parent->type->name == "heading") {
+      const i32 lvl = parent->attr("level").int_or(1);
+      if (lvl == 1) return "h1";
+      if (lvl == 2) return "h2";
+      if (lvl == 3) return "h3";
+      return "heading";
+    }
+    if (parent->type->name == "code_block") return "code_block";
+  }
+  for (i32 d = from.depth; d >= 1; --d) {
+    const Str nm = from.node(d)->type->name;
+    if (nm == "task_list" || nm == "bullet_list" || nm == "ordered_list" || nm == "callout" || nm == "blockquote")
+      return nm;
+  }
+  return "paragraph";
+}
+
+inline Str active_block_label(const model::EditorState& state) {
+  const Str k = active_block_kind(state);
+  if (k == "h1") return "H1";
+  if (k == "h2") return "H2";
+  if (k == "h3") return "H3";
+  if (k == "heading") return "Heading";
+  if (k == "bullet_list") return "Bulleted";
+  if (k == "ordered_list") return "Numbered";
+  if (k == "task_list") return "Task list";
+  if (k == "blockquote") return "Quote";
+  if (k == "callout") return "Callout";
+  if (k == "code_block") return "Code";
+  return "Text";
+}
+
+inline bool run_turn_into(App* app, Str kind) {
+  if (!app || !app->ed.alive() || app->read_only.len() || app->loading) return false;
+  app->ed.commit_ime();
+  const model::StateRef initial = app->ed.state();
+  if (!initial) return false;
+  const Str cur0 = active_block_kind(*initial);
+  if (cur0 == kind) return true;
+
+  auto is_list_kind = [](Str k) { return k == "bullet_list" || k == "ordered_list" || k == "task_list"; };
+  auto is_container_kind = [&](Str k) { return is_list_kind(k) || k == "blockquote" || k == "callout"; };
+
+  // Unwrap enclosing containers when leaving them (unless switching directly between list kinds,
+  // where toggle_*_list converts the list in place).
+  bool changed = false;
+  if (!(is_list_kind(cur0) && is_list_kind(kind))) {
+    for (int guard = 0; guard < 4; ++guard) {
+      const model::StateRef st = app->ed.state();
+      if (!st) break;
+      const Str cur = active_block_kind(*st);
+      if (!is_container_kind(cur)) break;
+      if (cur == kind) return true;
+      bool lifted = false;
+      if (cur == "bullet_list") {
+        if (const model::Command* c = st->config->command("toggleBulletList")) lifted = app->ed.run(*c);
+      } else if (cur == "ordered_list") {
+        if (const model::Command* c = st->config->command("toggleOrderedList")) lifted = app->ed.run(*c);
+      } else if (cur == "task_list") {
+        if (const model::Command* c = st->config->command("toggleTaskList")) lifted = app->ed.run(*c);
+      } else if (cur == "blockquote") {
+        if (const model::Command* c = st->config->command("toggleBlockquote")) lifted = app->ed.run(*c);
+      } else if (cur == "callout") {
+        if (const model::Command* c = st->config->command("unsetCallout")) lifted = app->ed.run(*c);
+      }
+      if (!lifted) break;
+      changed = true;
+    }
+  }
+
+  const model::StateRef state = app->ed.state();
+  if (!state) return changed;
+  if (kind == "paragraph") {
+    const model::Node* parent = state->selection.from_pos().parent();
+    if (parent && parent->type->name == "paragraph") return changed;
+    return app->ed.run(model::set_paragraph()) || changed;
+  }
+  if (kind == "h1") return app->ed.run(model::set_heading(1)) || changed;
+  if (kind == "h2") return app->ed.run(model::set_heading(2)) || changed;
+  if (kind == "h3") return app->ed.run(model::set_heading(3)) || changed;
+  if (is_list_kind(kind)) {
+    const model::Node* parent = state->selection.from_pos().parent();
+    if (parent && parent->type->name != "paragraph") {
+      if (app->ed.run(model::set_paragraph())) changed = true;
+    }
+    const model::StateRef st2 = app->ed.state();
+    if (!st2) return changed;
+    const Str cmd_name = kind == "bullet_list"   ? Str("toggleBulletList")
+                         : kind == "ordered_list" ? Str("toggleOrderedList")
+                                                  : Str("toggleTaskList");
+    if (const model::Command* c = st2->config->command(cmd_name)) return app->ed.run(*c) || changed;
+    return changed;
+  }
+  if (kind == "blockquote") {
+    if (const model::Command* c = state->config->command("toggleBlockquote")) return app->ed.run(*c) || changed;
+    return changed;
+  }
+  if (kind == "callout") {
+    if (const model::Command* c = state->config->command("setCallout")) return app->ed.run(*c) || changed;
+    return changed;
+  }
+  if (kind == "code_block") {
+    if (const model::Command* c = state->config->command("setCodeBlock")) return app->ed.run(*c) || changed;
+    return changed;
+  }
+  return changed;
+}
+
+inline bool duplicate_current_block(App* app) {
+  if (!app || !app->ed.alive() || app->read_only.len() || app->loading) return false;
+  app->ed.commit_ime();
+  const model::StateRef state = app->ed.state();
+  if (!state || !state->doc || state->doc->child_count() == 0) return false;
+  const model::Selection& sel = state->selection;
+  i32 end = -1;
+  const model::Node* block = nullptr;
+  if (sel.is_node() && sel.from() >= 0 && sel.from() < state->doc->content_size()) {
+    const model::ResolvedPos rp = sel.from_pos();
+    if (rp.depth == 0) {
+      block = state->doc->node_at(sel.from());
+      end = sel.to();
+    } else {
+      block = rp.node(1);
+      end = rp.after(1);
+    }
+  } else {
+    const model::ResolvedPos rp = sel.from_pos();
+    if (rp.depth >= 1) {
+      block = rp.node(1);
+      end = rp.after(1);
+    }
+  }
+  if (!block || end < 0 || end > state->doc->content_size()) return false;
+  model::Transaction tr = state->tr();
+  if (!tr.insert(end, block)) return false;
+  const i32 target = min(end + 1, tr.doc->content_size());
+  tr.set_selection(model::selection_near(model::resolve(tr.doc.get(), target), 1));
+  model::close_history(tr);
+  return app->ed.dispatch(tr);
+}
+
+inline bool delete_current_block(App* app) {
+  if (!app || !app->ed.alive() || app->read_only.len() || app->loading) return false;
+  app->ed.commit_ime();
+  const model::StateRef state = app->ed.state();
+  if (!state || !state->doc || state->doc->child_count() == 0) return false;
+  const model::Selection& sel = state->selection;
+  i32 pos = -1, end = -1;
+  if (sel.is_node() && sel.from() >= 0 && sel.from() < state->doc->content_size()) {
+    const model::ResolvedPos rp = sel.from_pos();
+    if (rp.depth == 0) {
+      pos = sel.from();
+      end = sel.to();
+    } else {
+      pos = rp.before(1);
+      end = rp.after(1);
+    }
+  } else {
+    const model::ResolvedPos rp = sel.from_pos();
+    if (rp.depth >= 1) {
+      pos = rp.before(1);
+      end = rp.after(1);
+    }
+  }
+  if (pos < 0 || end <= pos || end > state->doc->content_size()) return false;
+  model::Transaction tr = state->tr();
+  if (state->doc->child_count() == 1) {
+    const model::NodeType* para = state->schema()->node_type("paragraph");
+    if (!para) return false;
+    model::NodeRef empty = para->create();
+    if (!empty || !tr.replace_with(0, state->doc->content_size(), empty.get())) return false;
+    tr.set_selection(model::selection_near(model::resolve(tr.doc.get(), 1), 1));
+  } else {
+    if (!tr.delete_(pos, end)) return false;
+    const i32 target = min(pos, tr.doc->content_size());
+    tr.set_selection(model::selection_near(model::resolve(tr.doc.get(), target), 1));
+  }
+  model::close_history(tr);
+  return app->ed.dispatch(tr);
+}
+
+inline void overlays_on_doc_change(App* app, bool replaced) {
+  if (!app || app->stopped) return;
+  const bool had_ctx = app->ctx_open || app->ctx_turn_open;
+  const bool had_fmt_turn = app->fmt_turn_open;
+  app->ctx_open = false;
+  app->ctx_turn_open = false;
+  app->fmt_turn_open = false;
+  if (replaced) {
+    app->fmt_dismissed_doc = nullptr;
+    app->fmt_dismissed_from = -1;
+    app->fmt_dismissed_to = -1;
+    link_pop_clear_hold(app);
+    link_pop_clear_copied_timer(app);
+    app->link_pop_copied = false;
+    app->link_pop_dismissed_doc = nullptr;
+    app->link_pop_dismissed_from = -1;
+    app->link_pop_dismissed_to = -1;
+    const bool had_link_ui = app->link_el.get() != nullptr;
+    app->link_refused = false;
+    app->link_text.clear();
+    const bool had_menu_ui = app->menu_el.get() != nullptr || app->menu_kind != MenuKind::None;
+    app->menu_kind = MenuKind::None;
+    app->menu_from = 0;
+    app->menu_query.clear();
+    app->menu_index = 0;
+    app->menu_list.clear();
+    if (had_ctx || app->ctx_el.get() != nullptr) ctx_bump(app);
+    if (had_fmt_turn || app->fmt_bar_el.get() != nullptr) fmt_bar_bump(app);
+    if (had_link_ui) link_bump(app);
+    if (had_menu_ui) menu_bump(app);
+    link_pop_bump(app);
+  } else {
+    if (had_ctx) ctx_bump(app);
+    if (had_fmt_turn || app->fmt_bar_el.get() != nullptr) fmt_bar_bump(app);
+    if (had_ctx) link_pop_bump(app);
+  }
+}
+
+inline void overlays_on_interaction_change(App* app) {
+  if (!app || app->stopped || !app->ed.alive()) return;
+  if (app->ed.is_dragging() || app->ed.is_resizing() || app->ed.is_composing()) {
+    ctx_menu_close(app);
+    app->fmt_turn_open = false;
+  }
+  const model::StateRef state = app->ed.state();
+  if (app->fmt_bar_el.get() != nullptr || (state && !state->selection.empty())) fmt_bar_bump(app);
+}
+
 inline bool link_key_down(const model::Plugin* plugin, model::ViewLike& view, const model::KeyEvent& event) {
   if (event.mods || event.composing || event.key != pf::Key::Escape || !view.state) return false;
   App* app = (App*)plugin->spec.data;
-  if (!app || app->stopped) return false;
+  if (!app || app->stopped || app->ed.is_composing()) return false;
   LinkPreview pv;
-  if (!link_preview_target(app, &pv)) return false;
-  link_preview_dismiss(app);
-  return true;
+  if (link_preview_target(app, &pv)) {
+    link_preview_dismiss(app);
+    return true;
+  }
+  if (fmt_bar_should_show(app)) {
+    app->fmt_turn_open = false;
+    app->fmt_dismissed_doc = view.state->doc.get();
+    app->fmt_dismissed_from = view.state->selection.from();
+    app->fmt_dismissed_to = view.state->selection.to();
+    fmt_bar_bump(app);
+    return true;
+  }
+  return false;
+}
+
+inline model::RcRef overlay_field_init(const model::Plugin* plugin, const model::StateInit&, const model::EditorState&) {
+  return model::RcRef(&((App*)plugin->spec.data)->overlay_field);
+}
+
+inline model::RcRef overlay_field_apply(const model::Plugin* plugin, const model::Transaction&, const model::RcObject* value,
+                                        const model::EditorState& old, const model::EditorState& next) {
+  App* app = (App*)plugin->spec.data;
+  const bool doc_changed = old.doc.get() != next.doc.get();
+  const bool sel_changed = !old.selection.eq(next.selection);
+  if (doc_changed || sel_changed) {
+    if (app->fmt_dismissed_doc &&
+        (app->fmt_dismissed_doc != next.doc.get() || app->fmt_dismissed_from != next.selection.from() ||
+         app->fmt_dismissed_to != next.selection.to())) {
+      app->fmt_dismissed_doc = nullptr;
+      app->fmt_dismissed_from = -1;
+      app->fmt_dismissed_to = -1;
+    }
+    const bool had_turn = app->fmt_turn_open;
+    app->fmt_turn_open = false;
+    if (app->ctx_open) ctx_menu_close(app);
+    if (had_turn || app->fmt_bar_el.get() != nullptr || !old.selection.empty() || !next.selection.empty())
+      fmt_bar_bump(app);
+    const model::LinkState* ls = model::link_state(next);
+    if (doc_changed && ls && ls->editing) link_bump(app);
+  }
+  return model::RcRef(value);
+}
+
+inline bool overlay_key_down(const model::Plugin* plugin, model::ViewLike& view, const model::KeyEvent& event) {
+  if (event.mods || event.composing || event.key != pf::Key::Escape || !view.state) return false;
+  App* app = (App*)plugin->spec.data;
+  if (!app || app->stopped || app->ed.is_composing()) return false;
+  if (app->ctx_open) {
+    ctx_menu_close(app);
+    return true;
+  }
+  if (app->fmt_turn_open) {
+    app->fmt_turn_open = false;
+    fmt_bar_bump(app);
+    return true;
+  }
+  return false;
+}
+
+inline model::PluginRef overlay_plugin(App* app) {
+  model::PluginSpec spec;
+  spec.name = "editor-app-overlays";
+  spec.priority = 50;
+  spec.state.init = overlay_field_init;
+  spec.state.apply = overlay_field_apply;
+  spec.props.handle_key_down = overlay_key_down;
+  spec.data = app;
+  return model::plugin_create(spec);
 }
 
 inline model::RcRef link_field_init(const model::Plugin* plugin, const model::StateInit&, const model::EditorState&) {
@@ -1399,11 +1777,14 @@ inline model::RcRef link_field_apply(const model::Plugin* plugin, const model::T
       app->link_refused = false;
       if (const model::Mark* link = model::active_link(next)) app->link_text.append(link->attr("href").str());
       link_pop_clear_hold(app);
+      ctx_menu_close(app);
       link_bump(app);
       link_pop_bump(app);
+      fmt_bar_bump(app);
     } else if (!open && was && was->editing) {
       link_bump(app);
       link_pop_bump(app);
+      fmt_bar_bump(app);
     }
   }
   const bool doc_changed = old.doc.get() != next.doc.get();
@@ -1688,6 +2069,7 @@ inline model::StateRef empty_state(App* app) {
   app->plugin_list.push(outline_plugin(app));
   app->plugin_list.push(count_plugin(app));
   app->plugin_list.push(find_plugin(app));
+  app->plugin_list.push(overlay_plugin(app));
   app->plugin_list.push(link_plugin(app));
   app->plugin_list.push(menu_plugin(app));
   app->plugin_list.push(menu_keys_plugin(app));
@@ -2598,6 +2980,8 @@ inline void media_open_dialog(App* app, MediaKind kind) {
   app->media_mime.clear();
   app->media_size = -1;
   app->media_error.clear();
+  ctx_menu_close(app);
+  fmt_bar_bump(app);
   media_bump(app);
   bump(app);
 }
@@ -2606,6 +2990,7 @@ inline void media_close(App* app) {
   if (!app || app->media_open == MediaKind::None || app->dialog) return;
   app->media_open = MediaKind::None;
   app->media_error.clear();
+  fmt_bar_bump(app);
   media_bump(app);
   bump(app);
 }

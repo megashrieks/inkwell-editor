@@ -430,6 +430,45 @@ inline void editor_press_at(EditorCore* c, const EditorHit& hit, u8 clicks, plat
                             u32 serial) {
   const u64 doc_changes = c->doc_changes;
   const bool taken = c->pointers.len && editor_press_hooks(c, hit, clicks, button, mods, time_ns);
+  if (button == platform::MouseButton::Right) {
+    if (taken || c->doc_changes != doc_changes) return;
+    const model::EditorState* st = c->view.state.get();
+    const model::Node* d = st->doc.get();
+    const model::Selection& main = st->selection.main();
+    bool inside = false;
+    if (!main.empty()) {
+      if (model::is_cell_selection(main)) {
+        model::ResolvedPos hc;
+        if (hit.pos >= 0 && hit.pos <= d->content_size() && model::cell_around(model::resolve(d, hit.pos), &hc) &&
+            model::in_same_table(main.anchor_pos(), hc)) {
+          const model::Node* tbl = main.anchor_pos().node(main.anchor_pos().depth - 1);
+          const i32 tbl_start = main.anchor_pos().start(main.anchor_pos().depth - 1);
+          const model::TableMapRef map = model::table_map(tbl);
+          model::TableRect ra{}, rh{}, rc{};
+          if (map && map->find_cell(main.anchor_pos().pos - tbl_start, &ra) &&
+              map->find_cell(main.head_pos().pos - tbl_start, &rh) &&
+              map->find_cell(hc.pos - tbl_start, &rc)) {
+            const i32 left = min(ra.left, rh.left);
+            const i32 right = max(ra.right, rh.right);
+            const i32 top = min(ra.top, rh.top);
+            const i32 bottom = max(ra.bottom, rh.bottom);
+            inside = rc.left >= left && rc.right <= right && rc.top >= top && rc.bottom <= bottom;
+          }
+        }
+      } else if (main.is_node()) {
+        inside = hit.under >= 0 && hit.under == main.from();
+      } else {
+        inside = hit.pos >= main.from() && hit.pos <= main.to();
+      }
+    }
+    if (!inside) {
+      i32 from = -1, to = -1, node = -1;
+      const model::Selection next = editor_press_selection(d, hit, 0, &from, &to, &node);
+      c->goal_set = false;
+      editor_select(c, next, hit, time_ns);
+    }
+    return;
+  }
   if (button != platform::MouseButton::Left) return;
   if (taken || c->doc_changes != doc_changes) {
     if (serial == c->drag.serial) editor_drag_end(c);
@@ -495,8 +534,10 @@ inline void editor_autoscroll_stop(EditorCore* c) {
 
 // The drag stops following the pointer. A move waiting for the layout still lands (the release's).
 inline void editor_drag_end(EditorCore* c) {
+  const bool was = c->drag.active;
   c->drag.active = false;
   editor_autoscroll_stop(c);
+  if (was) editor_notify_interaction(c);
 }
 
 // The drag's range is set and the layout shows the state: a move can extend the selection.
@@ -576,7 +617,9 @@ inline void editor_press(EditorCore* c, ui::Event& e) {
   ui::Document* doc = c->ui ? c->ui->document() : nullptr;
   ui::Element* root = c->root.get();
   const bool primary = e.button == platform::MouseButton::Left;
-  if (!doc || !root || !c->view.state || e.prevented || (!primary && !c->pointers.len)) return;
+  const bool secondary = e.button == platform::MouseButton::Right;
+  if (!doc || !root || !c->view.state || e.prevented || (!primary && !secondary && !c->pointers.len)) return;
+  if (e.target && e.target->text_field() != nullptr) return;
   EditorDrag& g = c->drag;
   u32 serial = 0;
   if (primary) {
@@ -591,6 +634,9 @@ inline void editor_press(EditorCore* c, ui::Event& e) {
     g.from = g.to = g.node = -1;
     g.time = e.time;
     g.pos = e.pos;
+    if (g.active) editor_notify_interaction(c);
+  } else if (secondary) {
+    c->ime.commit();
   }
   V2 p = e.pos;
   f32 over = 0;
