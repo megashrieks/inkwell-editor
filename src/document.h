@@ -30,7 +30,7 @@
 #include "base/hash.h"
 #include "counts.h"
 #include "drops.h"
-#include "editor/editor_view.h"
+#include "rich_editor_view.h"
 #include "find.h"
 #include "format/markdown_format.h"
 #include "html_export.h"

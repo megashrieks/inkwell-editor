@@ -297,26 +297,25 @@ inline Node* ThemeDialogBody(Ui& ui, const ThemeDialogProps& p) {
       "data-[state=on]:hover:text-primary-text "
       "disabled:data-[state=on]:bg-muted disabled:data-[state=on]:text-muted-foreground "
       "disabled:data-[state=on]:border-input";
-  Node* modes = ui.c(ToggleGroup,
-                     ToggleGroupProps{.value = shown_mode,
-                                      .controlled = true,
-                                      .disabled = one_mode,
-                                      .variant = ToggleVariant::Outline,
-                                      .size = ToggleSize::Sm,
-                                      .label = "Mode",
-                                      .on_value_change =
-                                          [model, tick](Str value) {
-                                            ThemeMode mode = ThemeMode::System;
-                                            if (!theme_mode_parse(value, &mode)) return;
-                                            model.get().preview_mode(mode);
-                                            tick.set(tick.get() + 1);
-                                          }},
-                     ui.c(ToggleGroupItem, ToggleGroupItemProps{.value = "light", .classes = kModeItem},
-                          ui.icon("size-3.5", icons::Sun), "Light"),
-                     ui.c(ToggleGroupItem, ToggleGroupItemProps{.value = "dark", .classes = kModeItem},
-                          ui.icon("size-3.5", icons::Moon), "Dark"),
-                     ui.c(ToggleGroupItem, ToggleGroupItemProps{.value = "system", .classes = kModeItem},
-                          ui.icon("size-3.5", icons::Monitor), "System"));
+  Node* modes = ToggleGroup(ui,
+                            ToggleGroupProps{.value = shown_mode,
+                                             .disabled = one_mode,
+                                             .variant = ToggleVariant::Outline,
+                                             .size = ToggleSize::Sm,
+                                             .label = "Mode",
+                                             .on_value_change =
+                                                 [model, tick](Str value) {
+                                                   ThemeMode mode = ThemeMode::System;
+                                                   if (!theme_mode_parse(value, &mode)) return;
+                                                   model.get().preview_mode(mode);
+                                                   tick.set(tick.get() + 1);
+                                                 }},
+                            ToggleGroupItem(ui, ToggleGroupItemProps{.value = "light", .classes = kModeItem},
+                                            ui.icon("size-3.5", icons::Sun), "Light"),
+                            ToggleGroupItem(ui, ToggleGroupItemProps{.value = "dark", .classes = kModeItem},
+                                            ui.icon("size-3.5", icons::Moon), "Dark"),
+                            ToggleGroupItem(ui, ToggleGroupItemProps{.value = "system", .classes = kModeItem},
+                                            ui.icon("size-3.5", icons::Monitor), "System"));
   Node* hint = one_mode ? ui.div("min-w-0 flex-1 truncate text-xs text-muted-foreground",
                                  ui.fmt("%s has only a %s mode", row.name,
                                         row.modes() == ThemeGroup::DarkOnly ? "dark" : "light"))
@@ -427,19 +426,19 @@ inline Node* ThemeDialogBody(Ui& ui, const ThemeDialogProps& p) {
                     detail::theme_dialog_cancel(app, model, tick, true);
                   });
 
-  return ui.c(ov::Modal,
-              ov::ModalProps{.backdrop = kDialogOverlay,
-                             .backdrop_slot = "dialog-overlay",
-                             .portal = {.slot = "dialog-portal"},
-                             .layer = {.on_escape_key_down =
-                                           [app, model, tick](Event& e) {
-                                             e.prevent_default();
-                                             detail::theme_dialog_cancel(app, model, tick, true);
-                                           },
-                                       .on_dismiss = [app, model, tick] { detail::theme_dialog_cancel(app, model, tick, false); }},
-                             .focus = {.initial_focus = search_ref,
-                                       .on_unmount_auto_focus = [](Event& e) { e.prevent_default(); }}},
-              box);
+  return ov::Modal(ui,
+                   ov::ModalProps{.backdrop = kDialogOverlay,
+                                  .backdrop_slot = "dialog-overlay",
+                                  .portal = {.slot = "dialog-portal"},
+                                  .layer = {.on_escape_key_down =
+                                                [app, model, tick](Event& e) {
+                                                  e.prevent_default();
+                                                  detail::theme_dialog_cancel(app, model, tick, true);
+                                                },
+                                            .on_dismiss = [app, model, tick] { detail::theme_dialog_cancel(app, model, tick, false); }},
+                                  .focus = {.initial_focus = search_ref,
+                                            .on_unmount_auto_focus = [](Event& e) { e.prevent_default(); }}},
+                   box);
 }
 
 inline Node* ThemeDialog(Ui& ui, const ThemeDialogProps& p) {
