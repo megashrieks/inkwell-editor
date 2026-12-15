@@ -442,6 +442,7 @@ int main(int argc, char** argv) {
   so.auto_attach = !bench;
 #endif
   if (!win->open(desc, so)) IW_PANIC("cannot create the window");
+  pf::window_set_drop_target(win->window, true);
 #if IW_DEV
   if (bench) win->follow_visibility = false;
 #endif
@@ -459,8 +460,18 @@ int main(int argc, char** argv) {
   if (settings_file.len()) {
     app->host.save_settings = [path = settings_file.str()](const EditorSettings& s) { settings_save(path, s); };
   }
-  // The close button (or the system) asks the app first: unsaved changes, a save in flight.
-  win->on_event_first = [app](const pf::Event& e) { return e.kind == pf::EventKind::Close && !request_close(app); };
+  // Close button asks the app first (unsaved changes, save in flight); OS file drops open .md/.txt files.
+  win->on_event_first = [app, win](const pf::Event& e) {
+    if (e.kind == pf::EventKind::Close) return !request_close(app);
+    pf::DropEffect effect = pf::DropNone;
+    if (handle_drop_event(app, e, &effect)) {
+      if (win->window && (e.kind == pf::EventKind::DragEnter || e.kind == pf::EventKind::DragOver ||
+                          e.kind == pf::EventKind::Drop))
+        pf::window_set_drop_effect(win->window, effect);
+      return true;
+    }
+    return false;
+  };
   win->rt.mount(EditorApp, EditorAppProps{app});
   start(app);
   // The first frame shows the document: wait for the read a little (a slow volume does not hold the
@@ -486,9 +497,8 @@ int main(int argc, char** argv) {
   win->show();
   const int code = pf::run();
 #endif
-  // A save still in flight (the system ended the loop) finishes first: its temporary is renamed or
-  // removed before its on_done.
-  while (app->saving) {
+  // A save or export still in flight (the system ended the loop) finishes first.
+  while (app->saving || app->exporting) {
     if (!pf::pump()) break;
     sleep_ms(1);
   }

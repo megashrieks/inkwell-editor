@@ -1,5 +1,5 @@
 #pragma once
-// Persisted user settings for Inkwell Editor: theme ID and Light/Dark/System mode.
+// Persisted user settings for Inkwell Editor: theme ID, Light/Dark/System mode, and Recent Files.
 // Stored as UTF-8 key=value lines in the platform config directory
 // (<Config>/inkwell-editor/settings.txt, matching inkwell-files conventions).
 #include "base/base.h"
@@ -9,9 +9,30 @@
 
 namespace editor_app {
 
+inline constexpr u32 kMaxRecentFiles = 10;
+
 struct EditorSettings {
   const ui::ThemeRow* theme = nullptr;  // default: ui::themes()[0] (Inkwell)
   ui::ThemeMode mode = ui::ThemeMode::System;
+  Array<String> recent;  // MRU-ordered normalized file paths, capped at kMaxRecentFiles
+
+  EditorSettings() = default;
+  EditorSettings(EditorSettings&&) = default;
+  EditorSettings& operator=(EditorSettings&&) = default;
+  EditorSettings(const EditorSettings& o) : theme(o.theme), mode(o.mode) {
+    recent.reserve(o.recent.len);
+    for (const String& p : o.recent) recent.push(String(p.str()));
+  }
+  EditorSettings& operator=(const EditorSettings& o) {
+    if (this != &o) {
+      theme = o.theme;
+      mode = o.mode;
+      recent.clear();
+      recent.reserve(o.recent.len);
+      for (const String& p : o.recent) recent.push(String(p.str()));
+    }
+    return *this;
+  }
 };
 
 inline EditorSettings settings_default() {
@@ -20,6 +41,122 @@ inline EditorSettings settings_default() {
   s.theme = all.len ? &all[0] : nullptr;
   s.mode = ui::ThemeMode::System;
   return s;
+}
+
+// Normalizes separators and strips redundant trailing slashes while preserving roots and UNC prefixes.
+inline void settings_normalize_path(Str raw, String& out) {
+  out.clear();
+  if (!raw.len()) return;
+#if IW_OS_WINDOWS
+  constexpr char kSep = '\\';
+  auto is_sep = [](char c) { return c == '/' || c == '\\'; };
+  const bool unc = raw.len() >= 2 && is_sep(raw[0]) && is_sep(raw[1]);
+  usize i = 0;
+  if (unc) {
+    out.append("\\\\");
+    i = 2;
+    while (i < raw.len() && is_sep(raw[i])) ++i;
+  }
+  bool prev_sep = false;
+  for (; i < raw.len(); ++i) {
+    if (is_sep(raw[i])) {
+      if (!prev_sep) out.append(kSep);
+      prev_sep = true;
+    } else {
+      out.append(raw[i]);
+      prev_sep = false;
+    }
+  }
+  usize trimmed = out.len();
+  while (trimmed > 1 && out.str()[trimmed - 1] == kSep) {
+    if (trimmed == 2 && unc) break;
+    if (trimmed == 3 && out.str()[1] == ':') break;
+    --trimmed;
+  }
+  if (trimmed < out.len()) {
+    out.buf.len = trimmed + 1;
+    out.buf[trimmed] = '\0';
+  }
+#else
+  constexpr char kSep = '/';
+  bool prev_sep = false;
+  for (usize i = 0; i < raw.len(); ++i) {
+    if (raw[i] == kSep) {
+      if (!prev_sep) out.append(kSep);
+      prev_sep = true;
+    } else {
+      out.append(raw[i]);
+      prev_sep = false;
+    }
+  }
+  usize trimmed = out.len();
+  while (trimmed > 1 && out.str()[trimmed - 1] == kSep) --trimmed;
+  if (trimmed < out.len()) {
+    out.buf.len = trimmed + 1;
+    out.buf[trimmed] = '\0';
+  }
+#endif
+}
+
+inline bool settings_same_path(Str a, Str b) {
+  if (a.len() != b.len()) return false;
+#if IW_OS_WINDOWS
+  for (usize i = 0; i < a.len(); ++i) {
+    char ca = a[i];
+    char cb = b[i];
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+#else
+  return a == b;
+#endif
+}
+
+// Moves path to the front of recent (deduplicated and capped at kMaxRecentFiles).
+// Returns true when recent changed.
+inline bool settings_add_recent(EditorSettings* s, Str path) {
+  if (!s || !path.len()) return false;
+  String norm;
+  settings_normalize_path(path, norm);
+  if (!norm.len()) return false;
+  if (s->recent.len && s->recent[0].str() == norm.str()) return false;
+  Array<String> next;
+  next.reserve(min(s->recent.len + 1, kMaxRecentFiles));
+  next.push(move(norm));
+  for (String& existing : s->recent) {
+    if (next.len >= kMaxRecentFiles) break;
+    if (settings_same_path(existing.str(), next[0].str())) continue;
+    next.push(move(existing));
+  }
+  s->recent = move(next);
+  return true;
+}
+
+inline bool settings_remove_recent(EditorSettings* s, Str path) {
+  if (!s || !path.len() || !s->recent.len) return false;
+  String norm;
+  settings_normalize_path(path, norm);
+  if (!norm.len()) return false;
+  Array<String> next;
+  next.reserve(s->recent.len);
+  bool removed = false;
+  for (String& existing : s->recent) {
+    if (settings_same_path(existing.str(), norm.str())) {
+      removed = true;
+      continue;
+    }
+    next.push(move(existing));
+  }
+  if (removed) s->recent = move(next);
+  return removed;
+}
+
+inline bool settings_clear_recent(EditorSettings* s) {
+  if (!s || !s->recent.len) return false;
+  s->recent.clear();
+  return true;
 }
 
 // The config file path (<Config>/inkwell-editor/settings.txt), allocated in a.
@@ -93,6 +230,19 @@ inline void settings_parse(Str text, EditorSettings* out) {
     } else if (key == Str("mode")) {
       ui::ThemeMode mode = ui::ThemeMode::System;
       if (ui::theme_mode_parse(decoded.str(), &mode)) out->mode = mode;
+    } else if (key == Str("recent")) {
+      if (out->recent.len >= kMaxRecentFiles) continue;
+      String norm;
+      settings_normalize_path(decoded.str(), norm);
+      if (!norm.len()) continue;
+      bool dup = false;
+      for (const String& existing : out->recent) {
+        if (settings_same_path(existing.str(), norm.str())) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) out->recent.push(move(norm));
     }
   }
 }
@@ -107,6 +257,13 @@ inline void settings_format(const EditorSettings& s, String& out) {
   out.append("mode=");
   out.append(ui::theme_mode_name(s.mode));
   out.append('\n');
+  const usize count = min(s.recent.len, kMaxRecentFiles);
+  for (usize i = 0; i < count; ++i) {
+    if (!s.recent[i].len()) continue;
+    out.append("recent=");
+    settings_encode_value(s.recent[i].str(), out);
+    out.append('\n');
+  }
 }
 
 inline bool settings_load(Str path, EditorSettings* out) {

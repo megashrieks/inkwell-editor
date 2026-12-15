@@ -12,6 +12,7 @@
 //
 // The "/" trigger (slash_plugin) is a suggestion with no syntax of its own, which the Insert menu
 // lists the block commands for: "/ta" at the start of a paragraph offers Table and Task list.
+#include "format/dom.h"
 #include "format/markdown_format.h"
 #include "model/plugins/basics.h"
 #include "model/plugins/suggest.h"
@@ -39,6 +40,32 @@ inline void page_link_text(const model::Node* n, String& out) {
   if (title.is_string()) out.append(title.str());
   out.append("]]");
 }
+
+inline void page_link_dom(const model::Node* n, format::DomWriter& w) {
+  const model::Value& title = n->attr("title");
+  const Str t = title.is_string() ? title.str() : Str();
+  w.open("span");
+  w.attr("class", "ink-page-link");
+  w.attr("data-page-link", t);
+  w.text(t);
+  w.close();
+}
+
+inline bool page_link_attrs_from_dom(const format::DomNode* el, Str, Array<model::AttrInit>& out) {
+  const Str* attr = el->attr("data-page-link");
+  if (!attr) return false;
+  String text;
+  Str title = *attr;
+  if (!title.len()) {
+    el->text_content(text);
+    title = text.str();
+  }
+  if (!page_title_ok(title)) return false;
+  out.push({"title", model::Value::string(title)});
+  return true;
+}
+
+inline const model::ParseRule kPageLinkParse[] = {{.tag = "span", .get_attrs = page_link_attrs_from_dom}};
 
 // The title as is: the parser takes everything between [[ and ]], so nothing is escaped.
 inline bool page_link_md_write(const model::Node* node, format::MdWriter&, const model::Node*, i32, String& out) {
@@ -105,7 +132,9 @@ inline model::PluginRef page_link_plugin() {
                                            .attrs = {attrs, IW_COUNT(attrs)},
                                            .atomic = true,
                                            .selectable = true,
-                                           .to_text = page_link_text}};
+                                           .to_text = page_link_text,
+                                           .to_dom = page_link_dom,
+                                           .parse_dom = {kPageLinkParse, IW_COUNT(kPageLinkParse)}}};
   model::PluginRef suggest = model::suggest_plugin(
       {.trigger = "[[", .name = "editor-app-page-suggest", .allow_spaces = true, .max_query = 80, .allow = page_link_can_start});
   model::PluginSpec spec{.name = "editor-app-page-link", .key = &kPageLinkKey, .plugins = {&suggest, 1}};

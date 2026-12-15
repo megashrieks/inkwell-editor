@@ -227,6 +227,31 @@ struct MenuListProps {
   bool operator==(const MenuListProps&) const = default;
 };
 
+// Formats a recent file label: bare file name when unique, "name (parent)" when duplicated.
+inline void recent_menu_label(const Array<String>& recent, usize index, String& out) {
+  out.clear();
+  const Str path = recent[index].str();
+  const Str name = fs::path_name(path);
+  out.append(name.len() ? name : path);
+  bool dup = false;
+  for (usize j = 0; j < recent.len; ++j) {
+    if (j != index && settings_same_path(fs::path_name(recent[j].str()), name)) {
+      dup = true;
+      break;
+    }
+  }
+  if (dup) {
+    const Str parent = fs::path_parent(path);
+    const Str folder = fs::path_name(parent);
+    const Str hint = folder.len() ? folder : parent;
+    if (hint.len()) {
+      out.append(" (");
+      out.append(hint);
+      out.append(')');
+    }
+  }
+}
+
 // A menu's entries. Rendered while the menu is open only, so each opening checks the commands
 // against the state of that moment.
 inline Node* MenuList(Ui& ui, const MenuListProps& p) {
@@ -236,13 +261,44 @@ inline Node* MenuList(Ui& ui, const MenuListProps& p) {
   if (!state || !entries.len) return nullptr;
   // A read-only document (or one being read) runs the file commands and Select all only.
   const bool edits = editable(app);
-  Node** kids = ui.alloc<Node*>(entries.len * 2);
+  Node** kids = ui.alloc<Node*>(entries.len * 2 + 4);
   usize count = 0;
   u8 group = entries[0].group;
   for (const MenuEntry& e : entries) {
     model::Command c;
     if (!entry_command(e, *state, &c)) continue;
-    if (count && e.group != group) kids[count++] = MenubarSeparator(ui, {});
+    if (count && e.group != group) {
+      if (p.menu == kFileMenuIndex && group == 0 && app->settings.recent.len) {
+        const bool busy = file_busy(app);
+        const usize rcount = app->settings.recent.len;
+        Node** rkids = ui.alloc<Node*>(rcount + 2);
+        usize rk = 0;
+        String label;
+        for (usize i = 0; i < rcount; ++i) {
+          recent_menu_label(app->settings.recent, i, label);
+          rkids[rk++] = ui.c(MenubarItem,
+                             MenuItemProps{.disabled = busy,
+                                           .on_select =
+                                               [app, i](Event&) {
+                                                 app->picked = true;
+                                                 open_recent(app, i);
+                                               }},
+                             ui.str(label.str()));
+        }
+        rkids[rk++] = MenubarSeparator(ui, {});
+        rkids[rk++] = ui.c(MenubarItem,
+                           MenuItemProps{.on_select =
+                                             [app](Event&) {
+                                               app->picked = true;
+                                               clear_recent_files(app);
+                                             }},
+                           "Clear Recent");
+        kids[count++] = ui.c(MenubarSub, MenuSubProps{},
+                             ui.c(MenubarSubTrigger, MenuSubTriggerProps{.disabled = busy}, "Open Recent"),
+                             ui.c(MenubarSubContent, MenuSubContentProps{}, Slice<Node*>{rkids, rk}));
+      }
+      kids[count++] = MenubarSeparator(ui, {});
+    }
     group = e.group;
     const bool read_only_ok = p.menu == kFileMenuIndex || e.act == Act::SelectAll ||
                               (e.act == Act::Named && cstr(e.name) == Str("find"));
@@ -264,6 +320,21 @@ inline Node* MenuList(Ui& ui, const MenuListProps& p) {
                                              app->picked_keep_focus = app->find_focus != before_find;
                                            }},
                          cstr(e.label), keys);
+  }
+  if (p.menu == kFileMenuIndex) {
+    const bool export_disabled = file_busy(app) || app->exporting > 0;
+    kids[count++] = MenubarSeparator(ui, {});
+    kids[count++] = ui.c(MenubarSub, MenuSubProps{},
+                         ui.c(MenubarSubTrigger, MenuSubTriggerProps{.disabled = export_disabled}, "Export"),
+                         ui.c(MenubarSubContent, MenuSubContentProps{},
+                              ui.c(MenubarItem,
+                                   MenuItemProps{.disabled = export_disabled,
+                                                 .on_select =
+                                                     [app](Event&) {
+                                                       app->picked = true;
+                                                       export_html_dialog(app);
+                                                     }},
+                                   "HTML...")));
   }
   return ui.fragment(Slice<Node*>{kids, count});
 }
@@ -326,6 +397,7 @@ inline Node* status_line(Ui& ui, App* app, bool dirty) {
   Str text;
   if (app->loading) text = "Opening";
   else if (app->saving) text = "Saving";
+  else if (app->exporting) text = "Exporting";
   else if (app->status.len()) text = ui.str(app->status.str());
   else if (dirty) text = "Unsaved";
   else if (app->on_disk) text = "Saved";
