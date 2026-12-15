@@ -132,6 +132,8 @@ inline constexpr MenuEntry kInsertMenu[] = {
     {"Cycle Callout Variant", "Mod-Alt-v", "cycleCallout", Act::Named, 1, 0},
     {"Unwrap Callout", "Mod-Alt-u", "unsetCallout", Act::Named, 1, 0},
     {"Link...", "Mod-k", "openLinkEditor", Act::Named, 2, 0},
+    {"Image...", nullptr, "openImageInsert", Act::Named, 2, 0},
+    {"Attachment...", nullptr, "openAttachmentInsert", Act::Named, 2, 0},
 };
 
 inline constexpr const char* kMenuNames[] = {"File", "Edit", "Format", "Insert"};
@@ -321,9 +323,11 @@ inline Node* MenuList(Ui& ui, const MenuListProps& p) {
                                               .on_select =
                                                   [app, entry](Event&) {
                                                     const u32 before_find = app->find_focus;
+                                                    const u32 before_media = app->media_opens;
                                                     app->picked = true;
                                                     run_entry(app, *entry);
-                                                    app->picked_keep_focus = app->find_focus != before_find;
+                                                    app->picked_keep_focus =
+                                                        app->find_focus != before_find || app->media_opens != before_media;
                                                   }},
                                 cstr(e.label), keys);
   }
@@ -1526,6 +1530,141 @@ inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
       });
 }
 
+// Insert Image / Insert Attachment modal dialog: native file picker plus direct path/URL entry.
+struct MediaDialogProps {
+  App* app = nullptr;
+  bool operator==(const MediaDialogProps&) const = default;
+};
+
+inline Node* MediaDialog(Ui& ui, const MediaDialogProps& p) {
+  App* app = p.app;
+  app->media_tick = ui.use_state<u32>(0);
+  (void)app->media_tick.get();
+  app->media_src_el = ui.use_ref<Element*>(nullptr);
+  Document* doc = ui.document();
+  const bool open = app->media_open != MediaKind::None;
+  const bool is_image = app->media_open != MediaKind::Attachment;
+  const u32 rev = app->media_field_rev;
+  auto submit_on_enter = [app](Event& e) {
+    if (e.key == platform::Key::Enter && !e.mods) {
+      e.prevent_default();
+      media_submit(app);
+    }
+  };
+  Node* browse_btn =
+      app->host.file_dialog
+          ? Button(ui,
+                   ButtonProps{.variant = ButtonVariant::Outline,
+                               .size = ButtonSize::Sm,
+                               .disabled = app->dialog,
+                               .on_click = [app] { media_browse(app); }},
+                   "Browse...")
+                ->test_id("editor-media-browse")
+          : nullptr;
+  Node* src_row = ui.div(
+      "flex items-center gap-2",
+      Input(ui, InputProps{.classes = "h-8 flex-1 text-xs",
+                           .placeholder = is_image ? Str("Path or image URL (e.g. assets/photo.png)")
+                                                   : Str("File path or URL (e.g. docs/report.pdf)"),
+                           .default_value = ui.str(app->media_src.str()),
+                           .invalid = app->media_error.len() > 0,
+                           .on_input =
+                               [app](Event& e) {
+                                 app->media_src.clear();
+                                 app->media_src.append(e.text);
+                                 app->media_size = -1;
+                                 app->media_mime.clear();
+                                 if (app->media_error.len()) {
+                                   app->media_error.clear();
+                                   media_bump(app);
+                                 }
+                               }})
+          ->ref(app->media_src_el)
+          ->key(rev)
+          ->aria("label", is_image ? Str("Image path or URL") : Str("Attachment path or URL"))
+          ->test_id("editor-media-src")
+          ->on(EventType::KeyDown, submit_on_enter),
+      browse_btn);
+  Node* alt_row = ui.div(
+      "flex flex-col gap-1",
+      ui.text("text-xs font-medium text-foreground", is_image ? Str("Alt text") : Str("Display name")),
+      Input(ui, InputProps{.classes = "h-8 text-xs",
+                           .placeholder = is_image ? Str("Describe the image for accessibility")
+                                                   : Str("Shown on the attachment card"),
+                           .default_value = ui.str(app->media_alt.str()),
+                           .on_input =
+                               [app](Event& e) {
+                                 app->media_alt.clear();
+                                 app->media_alt.append(e.text);
+                               }})
+          ->key(rev)
+          ->aria("label", is_image ? Str("Alt text") : Str("Display name"))
+          ->test_id("editor-media-alt")
+          ->on(EventType::KeyDown, submit_on_enter));
+  Node* cap_row =
+      is_image
+          ? ui.div("flex flex-col gap-1",
+                   ui.text("text-xs font-medium text-foreground", "Caption (optional)"),
+                   Input(ui, InputProps{.classes = "h-8 text-xs",
+                                        .placeholder = "Optional caption shown below the image",
+                                        .default_value = ui.str(app->media_caption.str()),
+                                        .on_input =
+                                            [app](Event& e) {
+                                              app->media_caption.clear();
+                                              app->media_caption.append(e.text);
+                                            }})
+                       ->key(rev)
+                       ->aria("label", "Caption")
+                       ->test_id("editor-media-caption")
+                       ->on(EventType::KeyDown, submit_on_enter))
+          : nullptr;
+  Node* err_row = app->media_error.len()
+                      ? ui.text("text-xs text-destructive", ui.str(app->media_error.str()))
+                            ->test_id("editor-media-error")
+                      : nullptr;
+  return Dialog(
+      ui,
+      DialogProps{.open = open,
+                  .on_open_change =
+                      [app](bool next) {
+                        if (!next) media_close(app);
+                      }},
+      DialogContent(
+          ui,
+          DialogContentProps{.classes = "sm:max-w-md",
+                             .on_open_auto_focus =
+                                 [app, doc](Event& e) {
+                                   if (Element* inp = app->media_src_el.get()) {
+                                     e.prevent_default();
+                                     ui::focus(doc, inp, last_input_keyboard(doc));
+                                   }
+                                 },
+                             .on_close_auto_focus =
+                                 [app, doc](Event& e) {
+                                   e.prevent_default();
+                                   if (app->ask == Then::None && !app->drop_open && !app->theme_open)
+                                     focus_document(app, doc, last_input_keyboard(doc));
+                                 }},
+          DialogHeader(ui, {},
+                       DialogTitle(ui, DialogTextProps{}, is_image ? Str("Insert Image") : Str("Insert Attachment")),
+                       DialogDescription(ui, DialogTextProps{},
+                                         is_image ? Str("Choose a local image file or enter a relative path or URL.")
+                                                  : Str("Choose a file to attach or enter a relative path or URL."))),
+          ui.div("flex flex-col gap-3",
+                 ui.div("flex flex-col gap-1",
+                        ui.text("text-xs font-medium text-foreground", "Path or URL"), src_row),
+                 alt_row, cap_row, err_row)
+              ->test_id("editor-media-dialog"),
+          DialogFooter(ui, {},
+                       Button(ui,
+                              ButtonProps{.variant = ButtonVariant::Outline,
+                                          .on_click = [app] { media_close(app); }},
+                              "Cancel")
+                           ->test_id("editor-media-cancel"),
+                       Button(ui, ButtonProps{.on_click = [app] { media_submit(app); }}, "Insert")
+                           ->test_id("editor-media-submit"))));
+}
+
 inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
   App* app = p.app;
   app->tick = ui.use_state<u32>(0);
@@ -1546,7 +1685,7 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
     e.prevent_default();
     const bool keep = app->picked_keep_focus;
     app->picked_keep_focus = false;
-    if (!keep && app->ask == Then::None && !app->drop_open && !app->theme_open)
+    if (!keep && app->ask == Then::None && !app->drop_open && !app->theme_open && app->media_open == MediaKind::None)
       focus_document(app, doc, last_input_keyboard(doc));
   };
   const model::StateRef state = app->ed.state();
@@ -1607,8 +1746,11 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
           },
       .on_hover_change = [app] { link_hover_changed(app); },
       .on_copy_code = [app, doc](Str text) { return copy_plain_text(app, doc, text); },
+      .doc_dir = doc_dir(app),
+      .on_open_attachment = [app](Str href) { (void)open_attachment(app, href); },
+      .on_reveal_attachment = [app](Str href) { (void)reveal_attachment(app, href); },
       .editable = editable(app),
-      .modal_open = app->ask != Then::None || app->drop_open || app->theme_open,
+      .modal_open = app->ask != Then::None || app->drop_open || app->theme_open || app->media_open != MediaKind::None,
       .placeholder = {.text = "Start writing, or type '/' for commands...",
                       .block_text = block_placeholder,
                       .only_current = false}};
@@ -1639,11 +1781,13 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
                   ui.c(LinkPopover,
                        LinkPopoverProps{.app = app,
                                         .suppressed = app->ask != Then::None || app->drop_open || app->theme_open ||
+                                                      app->media_open != MediaKind::None ||
                                                       (state && menu_is_visible(app, *state))}),
                   ui.c(LinkBar, LinkBarProps{.app = app}))
                ->ref(app->column),
            status_line(ui, app, dirty), ask_dialog(ui, app, doc), drop_dialog(ui, app, doc),
-           ui.c(ThemeDialog, ThemeDialogProps{.app = app}))
+           ui.c(ThemeDialog, ThemeDialogProps{.app = app}),
+           ui.c(MediaDialog, MediaDialogProps{.app = app}))
       // The file keys where the document does not have the focus (the menu bar, a banner's button).
       ->on(EventType::KeyDown,
            [app](Event& e) {

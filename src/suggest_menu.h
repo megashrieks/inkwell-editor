@@ -44,6 +44,8 @@ struct SlashEntry {
 };
 inline const SlashEntry kSlashEntries[] = {
     {"Table", "grid", ui::icons::Table, "insertTable"},
+    {"Image", "img photo picture media", ui::icons::Image, "openImageInsert"},
+    {"Attachment", "file attach download", ui::icons::Paperclip, "openAttachmentInsert"},
     {"Divider", "hr rule line", ui::icons::SeparatorHorizontal, "insertHorizontalRule"},
     {"Toggle", "details collapse", ui::icons::ChevronRight, "insertToggle"},
     {"Callout", "info", ui::icons::Info, "setCallout"},

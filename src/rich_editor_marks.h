@@ -268,6 +268,7 @@ inline void editor_free_slot(EditorCore* c, u32 s) {
   }
   if (c->table_menu_slot == s) c->table_menu_slot = kEditorNoSlot;
   if (c->table_resize.active && c->table_resize.table_slot == s) c->table_resize = {};
+  if (c->image_resize.active && c->image_resize.slot == s) c->image_resize = {};
   c->free_slots.push(s);
 }
 
@@ -313,6 +314,7 @@ inline void editor_clear_slots(EditorCore* c) {
   c->hover = {};
   c->table_menu_slot = kEditorNoSlot;
   c->table_resize = {};
+  c->image_resize = {};
 }
 
 // The slot of the mounted owner showing the textblock around pos, or kEditorNoSlot: pos between

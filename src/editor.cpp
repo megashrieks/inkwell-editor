@@ -462,6 +462,12 @@ int main(int argc, char** argv) {
     if (!validate_external_url(url, &safe)) return false;
     return pf::open_url(safe.str());
   };
+  app->host.open_file = [](Str path) {
+    String file_url;
+    if (!media_path_to_file_url(path, &file_url)) return false;
+    return pf::open_url(file_url.str());
+  };
+  app->host.reveal_file = [](Str path) { return path.len() > 0 && pf::reveal_path(path); };
   app->host.copy_text = [](Str text) { return pf::clipboard_write(pf::TransferData{.text = text}); };
   if (settings_file.len()) {
     app->settings_file = move(settings_file);
