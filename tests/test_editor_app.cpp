@@ -10829,4 +10829,424 @@ TEST(editor_app_context_menu_actions_table_readonly_dismiss_and_set_state) {
     EXPECT(f.s.query_by_test_id("editor-context-menu") == nullptr);
   }
 }
+
+// Regression test for review Finding 1: percent-encoded control bytes (%00..%1F, %7F) must fail
+// closed (never bypass UNC detection), leading percent-encoded whitespace (%20) must be trimmed
+// after decoding, and multi-layer percent encoding (%255c, %2520) must be caught across all
+// URL/path validators and rich HTML paste sanitization.
+TEST(editor_app_unc_url_percent_control_and_whitespace_bypasses) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3c_unc_bypass");
+
+  const Str bad_payloads[] = {
+      "%5c%5chost%5cshare%0a",
+      "%2f%2fhost/share%09",
+      "/%2fhost/share%00",
+      "%5c%5chost%5cshare%7f",
+      "%20//host/share",
+      "%20%5c%5chost%5cshare",
+      "%20%2f%2fhost/share",
+      "%255c%255chost%255cshare",
+      "%2520//host/share",
+      "%2500//host/share",
+  };
+  for (const Str payload : bad_payloads) {
+    EXPECT(editor_app::media_is_unc_or_decoded(payload));
+    EXPECT(!editor_app::media_is_safe_export_url(payload, false));
+    EXPECT(!editor_app::media_is_safe_export_url(payload, true));
+    String out;
+    EXPECT(!editor_app::media_validate_insert_src(payload, &out));
+    EXPECT(!editor_app::clipboard_is_safe_link_href(payload, &out));
+    EXPECT(!editor_app::clipboard_is_safe_image_src(payload, &out));
+    EXPECT(!editor_app::clipboard_is_safe_attachment_href(payload, &out));
+    EXPECT(!editor_app::media_resolve_path(dir.path.str(), payload, &out));
+  }
+
+  // Benign percent-encoded URLs and relative local paths remain accepted.
+  const Str ok_urls[] = {
+      "https://example.com/my%20file.png",
+      "https://example.com/q?pct=100%25",
+  };
+  for (const Str ok : ok_urls) {
+    EXPECT(!editor_app::media_is_unc_or_decoded(ok));
+    EXPECT(editor_app::media_is_safe_export_url(ok, true));
+    String out;
+    EXPECT(editor_app::media_validate_insert_src(ok, &out));
+    EXPECT(editor_app::clipboard_is_safe_link_href(ok, &out));
+    EXPECT(editor_app::clipboard_is_safe_image_src(ok, &out));
+    EXPECT(editor_app::clipboard_is_safe_attachment_href(ok, &out));
+  }
+  EXPECT(!editor_app::media_is_unc_or_decoded("assets/my%20photo.png"));
+  EXPECT(editor_app::media_is_safe_export_url("assets/my%20photo.png", true));
+
+  // End-to-end HTML paste strips all bypass link hrefs and drops all bypass images.
+  Fixture f;
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  f.s.focus(box);
+  f.host.clip.set_html(
+      "<p>"
+      "<a href=\"%5c%5chost%5cshare%0a\">b1</a> "
+      "<a href=\"%2f%2fhost/share%09\">b2</a> "
+      "<a href=\"/%2fhost/share%00\">b3</a> "
+      "<a href=\"%20//host/share\">b4</a> "
+      "<a href=\"%20%5c%5chost%5cshare\">b5</a> "
+      "<a href=\"%255c%255chost%255cshare\">b6</a> "
+      "<a href=\"%2520//host/share\">b7</a>"
+      "</p>"
+      "<img src=\"%5c%5chost%5cshare%0a\" alt=\"bad1\">"
+      "<img src=\"%20//host/share\" alt=\"bad2\">"
+      "<img src=\"%255c%255chost%255cshare\" alt=\"bad3\">");
+  f.s.key(Key::V, kMod);
+
+  const model::Node* doc = f.app.ed.state()->doc.get();
+  EXPECT(nth_node_of_type(doc, "image", 0) == nullptr);
+  const model::MarkType* link_t = f.app.ed.state()->schema()->mark_type("link");
+  REQUIRE(link_t);
+  EXPECT(!doc->range_has_mark(0, doc->content_size(), link_t));
+}
+
+// Regression test for review Finding 2: macOS Finder and Linux file managers populate data.files
+// together with data.text (filename/path) and sometimes data.png (file icon). Pasting must insert
+// real image/attachment blocks from data.files first, while Mod+Shift+V still pastes plain text
+// and code-block / rejected-file pastes fall back cleanly.
+TEST(editor_app_clipboard_files_with_text_and_png_priority) {
+  ArenaScope scope(scratch());
+  static constexpr u8 kMiniPng[] = {
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00,
+      0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00,
+      0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+      0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+  };
+
+  TempDir dir("edw3c_files_pri");
+  const Str doc_path = dir.at("doc.md");
+  const Str img_path = dir.at("shot.png");
+  const Str pdf_path = dir.at("spec.pdf");
+  REQUIRE(write_file(doc_path, "Start\n"));
+  REQUIRE(write_file(img_path, Str{(const char*)kMiniPng, IW_COUNT(kMiniPng)}));
+  REQUIRE(write_file(pdf_path, "%PDF-1.4\n"));
+
+  {
+    Fixture f(doc_path);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    f.s.focus(box);
+
+    // Simultaneous files + text + icon png -> inserts image referencing shot.png (not icon pasted-*.png).
+    f.host.clip.clear();
+    f.host.clip.files.push(String(img_path));
+    f.host.clip.text.append("shot.png");
+    for (u8 b : kMiniPng) f.host.clip.png.push(b);
+    f.s.key(Key::V, kMod);
+
+    const model::Node* img = nth_node_of_type(f.app.ed.state()->doc.get(), "image", 0);
+    REQUIRE(img);
+    EXPECT_EQ(img->attr("src").str(), "shot.png");
+
+    // Simultaneous non-image file + text + icon png -> inserts attachment for spec.pdf.
+    f.host.clip.clear();
+    f.host.clip.files.push(String(pdf_path));
+    f.host.clip.text.append(pdf_path);
+    for (u8 b : kMiniPng) f.host.clip.png.push(b);
+    f.s.key(Key::V, kMod);
+
+    const model::Node* att = nth_node_of_type(f.app.ed.state()->doc.get(), "attachment", 0);
+    REQUIRE(att);
+    EXPECT_EQ(att->attr("name").str(), "spec.pdf");
+    EXPECT_EQ(att->attr("href").str(), "spec.pdf");
+
+    // Mod+Shift+V (Paste Without Formatting) still pastes plain text only, ignoring data.files/png.
+    f.host.clip.clear();
+    f.host.clip.files.push(String(img_path));
+    f.host.clip.text.append("plain-filename.png");
+    for (u8 b : kMiniPng) f.host.clip.png.push(b);
+    f.s.key(Key::V, kMod | platform::ModShift);
+    EXPECT(nth_node_of_type(f.app.ed.state()->doc.get(), "image", 1) == nullptr);
+    EXPECT(find(f.blocks().str(), "plain-filename.png") >= 0);
+
+    // Rejected file entries fall through to text instead of inserting unsafe blocks or icon PNG.
+    f.host.clip.clear();
+    f.host.clip.files.push(String("%5c%5cevil%5cshare%5cleak.png"));
+    f.host.clip.text.append("safe-fallback-label");
+    for (u8 b : kMiniPng) f.host.clip.png.push(b);
+    f.s.key(Key::V, kMod);
+    EXPECT(nth_node_of_type(f.app.ed.state()->doc.get(), "image", 1) == nullptr);
+    EXPECT(find(f.blocks().str(), "safe-fallback-label") >= 0);
+  }
+
+  // Inside a code block, data.files falls through to plain text filename.
+  {
+    const Str code_path = dir.at("code.md");
+    REQUIRE(write_file(code_path, "```\ncode\n```\n"));
+    Fixture fc(code_path);
+    Element* cbox = document_box(fc.s);
+    REQUIRE(cbox);
+    fc.s.focus(cbox);
+    {
+      model::Transaction tr = fc.app.ed.state()->tr();
+      const i32 p = fc.end_of("code");
+      tr.set_selection(model::text_selection(tr.doc.get(), p));
+      fc.app.ed.dispatch(tr);
+      fc.s.act();
+    }
+    fc.host.clip.clear();
+    fc.host.clip.files.push(String(img_path));
+    fc.host.clip.text.append("shot.png");
+    for (u8 b : kMiniPng) fc.host.clip.png.push(b);
+    fc.s.key(Key::V, kMod);
+    EXPECT(nth_node_of_type(fc.app.ed.state()->doc.get(), "image", 0) == nullptr);
+    EXPECT(find(fc.blocks().str(), "codeshot.png") >= 0);
+  }
+}
+
+// Regression test for review Finding 3: window resize must re-anchor overlays AFTER editor_placer
+// updates wrapped line coordinates, and height shrink/expand must unmount/re-mount
+// FloatingFormatBar and LinkPopover cleanly.
+TEST(editor_app_resize_reanchors_overlays_and_toggles_visibility) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3c_resize");
+  const auto overlay_box = [](Element* el) -> Rect {
+    const V2 off = el->offset();
+    return {el->rect.x0 + off.x, el->rect.y0 + off.y, el->rect.x1 + off.x, el->rect.y1 + off.y};
+  };
+
+  // Part A: Width shrink wraps paragraph onto lower lines; FloatingFormatBar, LinkBar, and
+  // SuggestMenu re-anchor to the new post-rewrap coordinates.
+  {
+    const Str path = dir.at("wrap.md");
+    REQUIRE(write_file(
+        path,
+        "Lead one\n\nLead two\n\nLead three\n\n"
+        "Alpha01 Alpha02 Alpha03 Alpha04 Alpha05 Alpha06 Alpha07 Alpha08 Alpha09 Alpha10 "
+        "Alpha11 Alpha12 Alpha13 Alpha14 Alpha15 Alpha16 Alpha17 Alpha18 TARGET\n"));
+    Fixture f(path);
+    f.s.resize({1000, 560});
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    f.s.focus(box);
+
+    const i32 t_end = f.end_of("Alpha01");
+    REQUIRE(t_end >= 6);
+    const i32 t_start = t_end - 6;
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), t_start, t_end));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    Element* fmt_wide = f.s.query_by_test_id("editor-fmt-bar");
+    REQUIRE(fmt_wide);
+    const Rect sel_wide = f.app.ed.selection_bounds();
+    const Rect bar_wide = overlay_box(fmt_wide);
+    EXPECT(bar_wide.y1 <= sel_wide.y0);
+
+    f.s.resize({360, 560});
+    Element* fmt_narrow = f.s.query_by_test_id("editor-fmt-bar");
+    REQUIRE(fmt_narrow);
+    const Rect sel_narrow = f.app.ed.selection_bounds();
+    const Rect bar_narrow = overlay_box(fmt_narrow);
+    EXPECT(sel_narrow.y0 > sel_wide.y0 + 16.0f);
+    EXPECT(bar_narrow.y0 > bar_wide.y0 + 12.0f);
+    EXPECT(fabsf((bar_narrow.y1 + 6.0f) - sel_narrow.y0) <= 2.0f);
+    EXPECT(bar_narrow.x0 >= 0.0f && bar_narrow.x1 <= 360.0f);
+
+    // LinkBar also tracks width rewrap.
+    f.s.resize({1000, 560});
+    f.s.key(Key::K, kMod);
+    Element* lb_wide = f.s.query_by_test_id("editor-link");
+    REQUIRE(lb_wide);
+    const Rect lb_box_wide = overlay_box(lb_wide);
+    f.s.resize({360, 560});
+    Element* lb_narrow = f.s.query_by_test_id("editor-link");
+    REQUIRE(lb_narrow);
+    const Rect lb_box_narrow = overlay_box(lb_narrow);
+    const Rect lb_sel_narrow = f.app.ed.selection_bounds();
+    EXPECT(lb_box_narrow.y0 > lb_box_wide.y0 + 12.0f);
+    EXPECT(fabsf(lb_box_narrow.y0 - (lb_sel_narrow.y1 + 6.0f)) <= 2.0f);
+    EXPECT(lb_box_narrow.x0 >= 0.0f && lb_box_narrow.x1 <= 360.0f);
+    f.s.key(Key::Escape);
+
+    // SuggestMenu ('@') also tracks width rewrap.
+    f.s.resize({1000, 560});
+    f.s.focus(document_box(f.s));
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), f.end_of("Alpha01")));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    type_text(f.s, " @");
+    Element* sm_wide = f.s.query_by_test_id("editor-menu");
+    REQUIRE(sm_wide);
+    const Rect sm_box_wide = overlay_box(sm_wide);
+    f.s.resize({360, 560});
+    Element* sm_narrow = f.s.query_by_test_id("editor-menu");
+    REQUIRE(sm_narrow);
+    const Rect sm_box_narrow = overlay_box(sm_narrow);
+    const editor_app::MenuMatch sm_match = editor_app::open_menu(*f.app.ed.state());
+    REQUIRE(sm_match.kind == editor_app::MenuKind::People);
+    const Rect sm_caret_narrow = f.app.ed.coords_at_pos(sm_match.from);
+    EXPECT(sm_box_narrow.y0 > sm_box_wide.y0 + 12.0f);
+    EXPECT(fabsf(sm_box_narrow.y0 - (sm_caret_narrow.y1 + 4.0f)) <= 2.0f);
+    EXPECT(sm_box_narrow.x0 >= 0.0f && sm_box_narrow.x1 <= 360.0f);
+  }
+
+  // Part B: Height shrink hides off-screen FloatingFormatBar and LinkPopover; height expand
+  // re-shows both cleanly.
+  {
+    String md;
+    for (int i = 0; i < 10; ++i) {
+      md.appendf("Spacer line %02d for viewport height test.\n\n", i);
+    }
+    md.append("Footer [Example](https://example.com) markme\n");
+    const Str path = dir.at("tall.md");
+    REQUIRE(write_file(path, md.str()));
+    Fixture f(path);
+    f.s.resize({800, 720});
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    f.s.focus(box);
+
+    // FloatingFormatBar: visible at height 720 -> unmounts at height 160 -> re-mounts at height 720.
+    const i32 m_end = f.end_of("Footer");
+    REQUIRE(m_end >= 14);
+    const i32 m_start = m_end - 6;
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), m_start, m_end));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    REQUIRE(f.s.query_by_test_id("editor-fmt-bar") != nullptr);
+    f.s.resize({800, 160});
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") == nullptr);
+    f.s.resize({800, 720});
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") != nullptr);
+
+    // LinkPopover: visible at height 720 -> unmounts at height 160 -> re-mounts at height 720.
+    // "Footer Example markme": " markme" is 7 chars, "Example" ends at m_end - 7.
+    const i32 l_pos = m_end - 10;
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), l_pos));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    REQUIRE(f.s.query_by_test_id("editor-link-preview") != nullptr);
+    f.s.resize({800, 160});
+    EXPECT(f.s.query_by_test_id("editor-link-preview") == nullptr);
+    f.s.resize({800, 720});
+    EXPECT(f.s.query_by_test_id("editor-link-preview") != nullptr);
+  }
+}
+
+// Regression test for review Finding 4: opening the unsaved-changes dialog (ask) or Markdown loss
+// dialog (drop_open) must immediately unmount FloatingFormatBar and close DocContextMenu so stale
+// context menus do not reopen when the modal is cancelled.
+TEST(editor_app_modals_ask_and_drop_open_dismiss_fmt_bar_and_context_menu) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3c_modals");
+  const auto right_click_at = [](Screen& s, V2 pt) {
+    s.pointer_down(pt, platform::MouseButton::Right);
+    s.pointer_up(pt, platform::MouseButton::Right);
+  };
+
+  // Part A: ask (unsaved changes confirmation dialog).
+  {
+    const Str path = dir.at("dirty.md");
+    REQUIRE(write_file(path, "Hello world\n"));
+    Fixture f(path);
+    f.s.resize({800, 520});
+    Element* col = f.app.column.get();
+    REQUIRE(col);
+
+    const i32 p_end = f.end_of("Hello");
+    REQUIRE(p_end >= 11);
+    f.insert(p_end, "!");
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), p_end - 11, p_end - 6));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    REQUIRE(f.s.query_by_test_id("editor-fmt-bar") != nullptr);
+
+    // Trigger ask via Mod+N on dirty document -> FloatingFormatBar unmounts immediately.
+    f.s.key(Key::N, kMod);
+    REQUIRE(f.app.ask != editor_app::Then::None);
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") == nullptr);
+
+    // Cancelling ask restores FloatingFormatBar for the active selection.
+    f.s.click(f.s.get_by_role(Role::Button, "Cancel"));
+    EXPECT(f.app.ask == editor_app::Then::None);
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") != nullptr);
+
+    // Open DocContextMenu, then trigger ask via window_close -> menu closes and stays closed after Cancel.
+    const Rect sel = f.app.ed.selection_bounds();
+    const Rect cw = ui::element_box(col).border;
+    right_click_at(f.s, {cw.x0 + (sel.x0 + sel.x1) * 0.5f, cw.y0 + (sel.y0 + sel.y1) * 0.5f});
+    REQUIRE(f.s.query_by_test_id("editor-context-menu") != nullptr);
+    EXPECT(f.app.ctx_open);
+
+    EXPECT(!editor_app::request_close(&f.app));
+    f.s.act();
+    REQUIRE(f.app.ask == editor_app::Then::Close);
+    EXPECT(!f.app.ctx_open);
+    EXPECT(f.s.query_by_test_id("editor-context-menu") == nullptr);
+
+    f.s.click(f.s.get_by_role(Role::Button, "Cancel"));
+    EXPECT(f.app.ask == editor_app::Then::None);
+    EXPECT(!f.app.ctx_open);
+    EXPECT(f.s.query_by_test_id("editor-context-menu") == nullptr);
+  }
+
+  // Part B: drop_open (Markdown save loss confirmation dialog).
+  {
+    const Str path = dir.at("comment.md");
+    REQUIRE(write_file(path, "A <!-- one --> target\n"));
+    Fixture f(path);
+    f.s.resize({800, 520});
+    Element* col = f.app.column.get();
+    REQUIRE(col);
+
+    const i32 c_end = f.end_of("A ");
+    REQUIRE(c_end >= 7);
+    f.insert(c_end, "x");
+    const i32 t_end = f.end_of("A ");
+    REQUIRE(t_end >= 7);
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), t_end - 7, t_end - 1));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    REQUIRE(f.s.query_by_test_id("editor-fmt-bar") != nullptr);
+
+    f.s.key(Key::S, kMod);
+    REQUIRE(f.app.drop_open);
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") == nullptr);
+
+    f.s.click(f.s.get_by_role(Role::Button, "Cancel"));
+    EXPECT(!f.app.drop_open);
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") != nullptr);
+
+    // Open DocContextMenu, then trigger drop_open via Mod+S -> closes cleanly and does not reopen on Cancel.
+    const Rect sel = f.app.ed.selection_bounds();
+    const Rect cw = ui::element_box(col).border;
+    right_click_at(f.s, {cw.x0 + (sel.x0 + sel.x1) * 0.5f, cw.y0 + (sel.y0 + sel.y1) * 0.5f});
+    REQUIRE(f.s.query_by_test_id("editor-context-menu") != nullptr);
+    EXPECT(f.app.ctx_open);
+
+    f.s.key(Key::S, kMod);
+    REQUIRE(f.app.drop_open);
+    EXPECT(!f.app.ctx_open);
+    EXPECT(f.s.query_by_test_id("editor-context-menu") == nullptr);
+
+    f.s.click(f.s.get_by_role(Role::Button, "Cancel"));
+    EXPECT(!f.app.drop_open);
+    EXPECT(!f.app.ctx_open);
+    EXPECT(f.s.query_by_test_id("editor-context-menu") == nullptr);
+  }
+}
 }  // namespace iw::test_editor_app

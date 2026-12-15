@@ -1526,6 +1526,10 @@ inline void editor_place(EditorCore* c) {
   c->laid_doc_changes = c->seen_doc_changes;
   c->laid_preedit = c->seen_preedit;
   editor_motion_placed(c);
+  if (c->on_placed) {
+    Fn<void()> fn = c->on_placed;
+    fn();
+  }
 }
 
 // Mounted after the view's list. Every state change and every owner mount ticks it; it places the

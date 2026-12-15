@@ -757,7 +757,14 @@ inline bool clipboard_paste(App* app, const model::EditorState& state, const mod
     return false;
   }
 
-  // 3. Clipboard raster image payload (PNG/JPEG) when no non-empty text accompanies it.
+  // 3. Clipboard file list (local images / attachments). Checked before raster PNG and plain text
+  // because macOS Finder and Linux file managers populate data.files alongside data.text (filename)
+  // and sometimes data.png (file icon). Falls through if inside a code block or all files fail.
+  if (data.files.len && !data.html.len() && !in_code) {
+    if (clipboard_paste_files(app, state, data.files, dispatch)) return true;
+  }
+
+  // 4. Clipboard raster image payload (PNG/JPEG) when no non-empty text accompanies it.
   if (data.png.len && !trimmed_text.len() && !in_code && schema->node_type("image")) {
     Str ext;
     Str mime;
@@ -853,12 +860,7 @@ inline bool clipboard_paste(App* app, const model::EditorState& state, const mod
     if (clipboard_slice_has_content(parsed) && !clipboard_slice_has_content(clean)) return false;
   }
 
-  // 7. Clipboard file list (local images / attachments).
-  if (data.files.len && !data.text.len()) {
-    if (clipboard_paste_files(app, state, data.files, dispatch)) return true;
-  }
-
-  // 8. Plain text fallback.
+  // 7. Plain text fallback.
   if (data.text.len()) {
     model::Transaction tr;
     if (clipboard_insert_plain_text(state, data.text, true, &tr)) {
