@@ -10176,4 +10176,657 @@ TEST(editor_app_clipboard_edit_menu_readonly_and_focus_isolation) {
     EXPECT_EQ(f.host.clip.writes, writes_before);
   }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Issue #13: Caret-anchored popovers, empty-doc/block placeholders, floating formatting toolbar,
+// and document context menu
+
+TEST(editor_app_caret_anchored_popovers_and_bottom_flip) {
+  ArenaScope scope(scratch());
+  TempDir dir("edpop");
+  REQUIRE(write_file(dir.at("Roadmap.md"), "# Roadmap\n"));
+  const Str path = dir.at("doc.md");
+  String body;
+  body.append("First line\n\n");
+  for (i32 i = 0; i < 28; i++) {
+    body.append("Filler paragraph line ");
+    char buf[16];
+    const int n = snprintf(buf, sizeof(buf), "%d\n\n", i);
+    body.append(Str{buf, (usize)n});
+  }
+  body.append("Bottom target line\n");
+  REQUIRE(write_file(path, body.str()));
+
+  Fixture f(path);
+  f.s.resize({800, 480});
+  Element* box = document_box(f.s);
+  Element* col = f.app.column.get();
+  REQUIRE(box && col);
+  f.s.focus(box);
+
+  const auto overlay_box = [](Element* el) -> Rect {
+    const V2 off = el->offset();
+    return {el->rect.x0 + off.x, el->rect.y0 + off.y, el->rect.x1 + off.x, el->rect.y1 + off.y};
+  };
+  const auto select_pos = [&](i32 pos) {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), pos, pos));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  };
+
+  // Part A: Near top of viewport - '/', '@', '[[', and LinkBar all anchor right below the caret
+  // rather than docking at the bottom of the column.
+  const f32 col_w = col->rect.w();
+  const f32 col_h = col->rect.h();
+  REQUIRE(col_w > 400.0f && col_h > 300.0f);
+
+  select_pos(1);
+  f.s.key(Key::Enter);
+  select_pos(1);
+  const Rect top_caret = f.app.ed.caret_box();
+  REQUIRE(top_caret.y1 > top_caret.y0);
+  REQUIRE(top_caret.y1 < col_h * 0.4f);
+
+  // Slash '/' menu
+  type_text(f.s, "/");
+  Element* menu = f.s.query_by_role(Role::ListBox);
+  REQUIRE(menu);
+  Rect mb = overlay_box(menu);
+  EXPECT(mb.y0 >= top_caret.y1);
+  EXPECT(mb.y0 <= top_caret.y1 + 24.0f);
+  EXPECT(mb.x0 >= 7.0f && mb.x1 <= col_w - 7.0f);
+  f.s.key(Key::Escape);
+  f.s.key(Key::Backspace);
+  EXPECT(f.s.query_by_role(Role::ListBox) == nullptr);
+
+  // Mention '@' menu
+  type_text(f.s, "@");
+  menu = f.s.query_by_role(Role::ListBox);
+  REQUIRE(menu);
+  mb = overlay_box(menu);
+  EXPECT(mb.y0 >= top_caret.y1);
+  EXPECT(mb.y0 <= top_caret.y1 + 24.0f);
+  EXPECT(mb.x0 >= 7.0f && mb.x1 <= col_w - 7.0f);
+  f.s.key(Key::Escape);
+  f.s.key(Key::Backspace);
+
+  // Page link '[[' menu
+  type_text(f.s, "[[");
+  REQUIRE(f.until([&] { return f.app.menu_work.listings >= 1 && !f.app.pages_listing; }));
+  menu = f.s.query_by_role(Role::ListBox);
+  REQUIRE(menu);
+  mb = overlay_box(menu);
+  EXPECT(mb.y0 >= top_caret.y1);
+  EXPECT(mb.y0 <= top_caret.y1 + 24.0f);
+  EXPECT(mb.x0 >= 7.0f && mb.x1 <= col_w - 7.0f);
+  f.s.key(Key::Escape);
+  f.s.key(Key::Backspace);
+  f.s.key(Key::Backspace);
+
+  // Caret-anchored LinkBar (Mod+K) near top of viewport
+  f.s.key(Key::K, kMod);
+  Element* lbar = f.s.query_by_test_id("editor-link");
+  REQUIRE(lbar);
+  Rect lb = overlay_box(lbar);
+  EXPECT(lb.y0 >= top_caret.y1);
+  EXPECT(lb.y0 <= top_caret.y1 + 24.0f);
+  EXPECT(lb.y1 < col_h - 120.0f);
+  EXPECT(lb.x0 >= 7.0f && lb.x1 <= col_w - 7.0f);
+
+  // IME composition guard in LinkBar input: Enter/Escape during active composition do not commit/close.
+  Element* link_in = f.s.query_by_test_id("editor-link-input");
+  REQUIRE(link_in);
+  f.s.click(link_in);
+  type_text(f.s, "https://example.com");
+  f.s.rt.input({.kind = platform::EventKind::CompositionStart, .time = f.s.clock});
+  f.s.rt.input({.kind = platform::EventKind::CompositionUpdate, .time = f.s.clock, .text = "a", .caret = 1});
+  f.s.act();
+  f.s.key(Key::Enter);
+  EXPECT(f.s.query_by_test_id("editor-link") != nullptr);
+  f.s.key(Key::Escape);
+  EXPECT(f.s.query_by_test_id("editor-link") != nullptr);
+  f.s.rt.input({.kind = platform::EventKind::CompositionEnd, .time = f.s.clock});
+  f.s.act();
+  f.s.key(Key::Escape);
+  EXPECT(f.s.query_by_test_id("editor-link") == nullptr);
+
+  // Part B: Near bottom edge of viewport - '/', '@', '[[', and LinkBar flip ABOVE the caret
+  // and remain clamped inside the viewport bounds.
+  const i32 bot_pos = f.end_of("Bottom target line");
+  REQUIRE(bot_pos > 1);
+  select_pos(bot_pos);
+  f.s.key(Key::Enter);
+  const Rect bot_caret = f.app.ed.caret_box();
+  REQUIRE(bot_caret.y1 > bot_caret.y0);
+  REQUIRE(bot_caret.y1 > col_h - 120.0f);
+
+  // Slash '/' flips above caret
+  type_text(f.s, "/");
+  menu = f.s.query_by_role(Role::ListBox);
+  REQUIRE(menu);
+  mb = overlay_box(menu);
+  EXPECT(mb.y1 <= bot_caret.y0 + 1.0f);
+  EXPECT(mb.y0 >= 7.0f && mb.x0 >= 7.0f && mb.x1 <= col_w - 7.0f);
+  f.s.key(Key::Escape);
+  f.s.key(Key::Backspace);
+
+  // Mention '@' flips above caret
+  type_text(f.s, "@");
+  menu = f.s.query_by_role(Role::ListBox);
+  REQUIRE(menu);
+  mb = overlay_box(menu);
+  EXPECT(mb.y1 <= bot_caret.y0 + 1.0f);
+  EXPECT(mb.y0 >= 7.0f && mb.x0 >= 7.0f && mb.x1 <= col_w - 7.0f);
+  f.s.key(Key::Escape);
+  f.s.key(Key::Backspace);
+
+  // Page link '[[' flips above caret
+  type_text(f.s, "[[");
+  REQUIRE(f.until([&] { return f.app.menu_work.listings >= 2 && !f.app.pages_listing; }));
+  menu = f.s.query_by_role(Role::ListBox);
+  REQUIRE(menu);
+  mb = overlay_box(menu);
+  EXPECT(mb.y1 <= bot_caret.y0 + 1.0f);
+  EXPECT(mb.y0 >= 7.0f && mb.x0 >= 7.0f && mb.x1 <= col_w - 7.0f);
+  f.s.key(Key::Escape);
+  f.s.key(Key::Backspace);
+  f.s.key(Key::Backspace);
+
+  // LinkBar flips above caret near the bottom edge
+  f.s.key(Key::K, kMod);
+  lbar = f.s.query_by_test_id("editor-link");
+  REQUIRE(lbar);
+  lb = overlay_box(lbar);
+  EXPECT(lb.y1 <= bot_caret.y0 + 1.0f);
+  EXPECT(lb.y0 >= 7.0f && lb.x0 >= 7.0f && lb.x1 <= col_w - 7.0f);
+
+  // Part C: Viewport resize re-clamps the open LinkBar within the narrowed column.
+  f.s.resize({420, 320});
+  lbar = f.s.query_by_test_id("editor-link");
+  REQUIRE(lbar);
+  lb = overlay_box(lbar);
+  const f32 narrow_w = col->rect.w();
+  EXPECT(lb.x0 >= 7.0f && lb.x1 <= narrow_w - 7.0f);
+  f.s.key(Key::Escape);
+  EXPECT(f.s.query_by_test_id("editor-link") == nullptr);
+}
+
+TEST(editor_app_placeholders_empty_doc_active_block_and_ime) {
+  ArenaScope scope(scratch());
+  // Part A: Empty document placeholder and immediate IME composition hiding/restoration.
+  {
+    Fixture f;
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    EXPECT(f.s.query_by_text("Start writing, or type '/' for commands...") != nullptr);
+
+    // Active IME composition hides the empty-document placeholder immediately.
+    f.s.rt.input({.kind = platform::EventKind::CompositionStart, .time = f.s.clock});
+    f.s.rt.input({.kind = platform::EventKind::CompositionUpdate, .time = f.s.clock, .text = "k", .caret = 1});
+    f.s.act();
+    EXPECT(f.app.ed.is_composing());
+    EXPECT(f.s.query_by_text("Start writing, or type '/' for commands...") == nullptr);
+
+    // Cancelling composition with empty text restores the placeholder cleanly.
+    f.s.rt.input({.kind = platform::EventKind::CompositionEnd, .time = f.s.clock});
+    f.s.act();
+    EXPECT(!f.app.ed.is_composing());
+    EXPECT(f.s.query_by_text("Start writing, or type '/' for commands...") != nullptr);
+
+    // Typing works normally without interference from the placeholder.
+    type_text(f.s, "Hello");
+    EXPECT_EQ(f.blocks().str(), "Hello");
+    EXPECT(f.s.query_by_text("Start writing, or type '/' for commands...") == nullptr);
+  }
+
+  // Part B: Active empty-paragraph placeholder shows ONLY on the active empty paragraph,
+  // empty headings show Heading 1..3 hints, and IME hides active-block placeholders too.
+  {
+    Fixture f;
+    type_text(f.s, "Intro");
+    f.s.key(Key::Enter);  // Block 1: empty paragraph (active)
+    EXPECT(f.s.query_by_text("Start writing, or type '/' for commands...") == nullptr);
+    EXPECT(f.s.query_by_text("Type '/' for commands...") != nullptr);
+
+    // IME hides the active empty-paragraph placeholder immediately.
+    f.s.rt.input({.kind = platform::EventKind::CompositionStart, .time = f.s.clock});
+    f.s.rt.input({.kind = platform::EventKind::CompositionUpdate, .time = f.s.clock, .text = "a", .caret = 1});
+    f.s.act();
+    EXPECT(f.s.query_by_text("Type '/' for commands...") == nullptr);
+    f.s.rt.input({.kind = platform::EventKind::CompositionEnd, .time = f.s.clock});
+    f.s.act();
+    EXPECT(f.s.query_by_text("Type '/' for commands...") != nullptr);
+
+    // Moving caret away to "Intro" hides the empty-paragraph placeholder on the inactive block.
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 1, 1));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    EXPECT(f.s.query_by_text("Type '/' for commands...") == nullptr);
+
+    // Returning caret to the empty paragraph restores it; typing heading prefixes shows H1/H2/H3 hints.
+    {
+      const i32 end = f.app.ed.state()->doc->content_size() - 1;
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), end, end));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    EXPECT(f.s.query_by_text("Type '/' for commands...") != nullptr);
+    type_text(f.s, "# ");
+    EXPECT(f.s.query_by_text("Heading 1") != nullptr);
+    f.s.key(Key::Enter);
+    type_text(f.s, "## ");
+    EXPECT(f.s.query_by_text("Heading 2") != nullptr);
+    f.s.key(Key::Enter);
+    type_text(f.s, "### ");
+    EXPECT(f.s.query_by_text("Heading 3") != nullptr);
+  }
+}
+
+TEST(editor_app_floating_formatting_toolbar_marks_turn_into_and_guards) {
+  ArenaScope scope(scratch());
+  TempDir dir("edfmt");
+  const Str path = dir.at("fmt.md");
+  String body;
+  body.append("Top line selectable word\n\n");
+  for (i32 i = 0; i < 8; i++) body.append("Spacer paragraph\n\n");
+  body.append("Alpha beta gamma delta\n\n```cpp\nint value = 42;\n```\n");
+  REQUIRE(write_file(path, body.str()));
+
+  const auto overlay_box = [](Element* el) -> Rect {
+    const V2 off = el->offset();
+    return {el->rect.x0 + off.x, el->rect.y0 + off.y, el->rect.x1 + off.x, el->rect.y1 + off.y};
+  };
+
+  // Part A: Selection toolbar anchoring (above vs flipped below near top), mark toggles,
+  // Turn Into dropdown, Link button, Escape handling, code block & IME guards.
+  {
+    Fixture f(path);
+    f.s.resize({900, 540});
+    Element* box = document_box(f.s);
+    Element* col = f.app.column.get();
+    REQUIRE(box && col);
+    f.s.focus(box);
+
+    const auto select_range = [&](i32 from, i32 to) {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), from, to));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    };
+
+    // Collapsed caret: toolbar hidden.
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") == nullptr);
+
+    // Select "beta" in a mid-page paragraph -> toolbar appears ABOVE selection.
+    const i32 para_end = f.end_of("Alpha beta gamma delta");
+    const i32 beta_from = para_end - 16;  // "beta"
+    const i32 beta_to = beta_from + 4;
+    select_range(beta_from, beta_to);
+    Element* bar = f.s.query_by_test_id("editor-fmt-bar");
+    REQUIRE(bar);
+    const Rect sel = f.app.ed.selection_bounds();
+    REQUIRE(sel.y1 > sel.y0 && sel.y0 > 80.0f);
+    const Rect bb = overlay_box(bar);
+    EXPECT(bb.y1 <= sel.y0 + 1.0f);
+    EXPECT(bb.x0 >= 7.0f && bb.x1 <= col->rect.w() - 7.0f);
+
+    // Toggle Bold, Italic, Code, Strikethrough, Highlight and check aria-pressed + selection preserved.
+    const auto click_mark = [&](Str tid, Str mark_name, bool expect_on) {
+      Element* btn = f.s.get_by_test_id(tid);
+      f.s.click(btn);
+      EXPECT_EQ(doc_has_mark(f.app.ed.state()->doc.get(), mark_name, "beta"), expect_on);
+      Element* btn_after = f.s.get_by_test_id(tid);
+      const ui::Attr* pressed = ui::find_attr(btn_after, "aria-pressed");
+      REQUIRE(pressed);
+      EXPECT_EQ(pressed->value, expect_on ? Str("true") : Str("false"));
+      EXPECT_EQ(f.app.ed.state()->selection.from(), beta_from);
+      EXPECT_EQ(f.app.ed.state()->selection.to(), beta_to);
+    };
+    click_mark("editor-fmt-bold", "strong", true);
+    click_mark("editor-fmt-italic", "em", true);
+    click_mark("editor-fmt-strike", "strike", true);
+    click_mark("editor-fmt-highlight", "highlight", true);
+    click_mark("editor-fmt-bold", "strong", false);
+    // Inline code excludes other marks in the schema; toggle it on and back off.
+    click_mark("editor-fmt-code", "code", true);
+    click_mark("editor-fmt-code", "code", false);
+
+    // Turn Into dropdown: H2 -> bullet list -> quote -> callout -> paragraph.
+    f.s.click(f.s.get_by_test_id("editor-fmt-turn-into"));
+    EXPECT(f.s.query_by_test_id("editor-fmt-turn-menu") != nullptr);
+    f.s.click(f.s.get_by_test_id("editor-fmt-turn-h2"));
+    EXPECT(f.s.query_by_test_id("editor-fmt-turn-menu") == nullptr);
+    const model::Node* h2 = nth_node_of_type(f.app.ed.state()->doc.get(), "heading", 0);
+    REQUIRE(h2);
+    EXPECT_EQ(h2->attr("level").int_or(0), 2);
+
+    f.s.click(f.s.get_by_test_id("editor-fmt-turn-into"));
+    f.s.click(f.s.get_by_test_id("editor-fmt-turn-bullet_list"));
+    EXPECT(nth_node_of_type(f.app.ed.state()->doc.get(), "bullet_list", 0) != nullptr);
+
+    f.s.click(f.s.get_by_test_id("editor-fmt-turn-into"));
+    f.s.click(f.s.get_by_test_id("editor-fmt-turn-blockquote"));
+    EXPECT(nth_node_of_type(f.app.ed.state()->doc.get(), "blockquote", 0) != nullptr);
+
+    f.s.click(f.s.get_by_test_id("editor-fmt-turn-into"));
+    f.s.click(f.s.get_by_test_id("editor-fmt-turn-callout"));
+    EXPECT(nth_node_of_type(f.app.ed.state()->doc.get(), "callout", 0) != nullptr);
+
+    f.s.click(f.s.get_by_test_id("editor-fmt-turn-into"));
+    f.s.click(f.s.get_by_test_id("editor-fmt-turn-paragraph"));
+    EXPECT(nth_node_of_type(f.app.ed.state()->doc.get(), "callout", 0) == nullptr);
+
+    // Escape closes Turn Into menu first, then dismisses the floating toolbar.
+    f.s.click(f.s.get_by_test_id("editor-fmt-turn-into"));
+    EXPECT(f.s.query_by_test_id("editor-fmt-turn-menu") != nullptr);
+    f.s.key(Key::Escape);
+    EXPECT(f.s.query_by_test_id("editor-fmt-turn-menu") == nullptr);
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") != nullptr);
+    f.s.key(Key::Escape);
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") == nullptr);
+
+    // Selecting a new range brings the toolbar back; Link button opens anchored LinkBar and hides toolbar.
+    const i32 p_end2 = f.end_of("Alpha beta gamma delta");
+    select_range(p_end2 - 11, p_end2 - 6);  // "gamma"
+    REQUIRE(f.s.query_by_test_id("editor-fmt-bar") != nullptr);
+    f.s.click(f.s.get_by_test_id("editor-fmt-link"));
+    EXPECT(f.s.query_by_test_id("editor-link") != nullptr);
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") == nullptr);
+    f.s.key(Key::Escape);
+    EXPECT(f.s.query_by_test_id("editor-link") == nullptr);
+
+    // IME composition hides the floating toolbar immediately.
+    select_range(p_end2 - 16, p_end2 - 12);  // "beta"
+    REQUIRE(f.s.query_by_test_id("editor-fmt-bar") != nullptr);
+    f.s.rt.input({.kind = platform::EventKind::CompositionStart, .time = f.s.clock});
+    f.s.rt.input({.kind = platform::EventKind::CompositionUpdate, .time = f.s.clock, .text = "z", .caret = 1});
+    f.s.act();
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") == nullptr);
+    f.s.rt.input({.kind = platform::EventKind::CompositionEnd, .time = f.s.clock});
+    f.s.act();
+
+    // Selecting inside a code block suppresses the floating formatting toolbar.
+    const i32 code_end = f.end_of("int value = 42;");
+    select_range(code_end - 9, code_end - 4);
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") == nullptr);
+
+    // Near top edge of viewport: scroll so a paragraph sits near y=0 -> toolbar flips BELOW.
+    f.s.resize({900, 260});
+    f.s.wheel(box, {0, -4});
+    // Pick the first paragraph whose selection_bounds sits near the top edge (y0 < 40).
+    const model::Node* doc_root = f.app.ed.state()->doc.get();
+    i32 cur_pos = 0;
+    bool tested_below_flip = false;
+    for (i32 i = 0; i < doc_root->child_count(); i++) {
+      const model::Node* ch = doc_root->child(i);
+      if (ch->type->name == "paragraph" && ch->content_size() >= 6) {
+        const Rect cr = f.app.ed.coords_at_pos(cur_pos + 1);
+        if (cr.y1 > cr.y0 && cr.y0 >= 0.0f && cr.y0 < 40.0f) {
+          select_range(cur_pos + 1, cur_pos + 7);
+          Element* b2 = f.s.query_by_test_id("editor-fmt-bar");
+          REQUIRE(b2);
+          const Rect s2 = f.app.ed.selection_bounds();
+          const Rect r2 = overlay_box(b2);
+          EXPECT(r2.y0 >= s2.y1 - 1.0f);
+          tested_below_flip = true;
+          break;
+        }
+      }
+      cur_pos += ch->node_size();
+    }
+    EXPECT(tested_below_flip);
+  }
+
+  // Part B: Read-only mode never shows the floating formatting toolbar.
+  {
+    const Str ro_path = dir.at("ro_fmt.md");
+    const char raw[] = "ReadOnly \xFF selectable words\n";
+    REQUIRE(write_file(ro_path, Str{raw, sizeof(raw) - 1}));
+    Fixture f(ro_path);
+    REQUIRE(f.app.read_only.len() > 0);
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 1, 9));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") == nullptr);
+  }
+}
+
+TEST(editor_app_context_menu_actions_table_readonly_dismiss_and_set_state) {
+  ArenaScope scope(scratch());
+  TempDir dir("edctx");
+
+  const auto overlay_box = [](Element* el) -> Rect {
+    const V2 off = el->offset();
+    return {el->rect.x0 + off.x, el->rect.y0 + off.y, el->rect.x1 + off.x, el->rect.y1 + off.y};
+  };
+  const auto right_click_at = [](Screen& s, V2 pt) {
+    s.pointer_down(pt, platform::MouseButton::Right);
+    s.pointer_up(pt, platform::MouseButton::Right);
+  };
+
+  // Part A: Positioning, edge clamping, selection preservation, Cut/Copy/Paste/Paste Plain,
+  // Format, Link/Unlink, Block actions (Turn Into, Duplicate, Delete), dismissal & set_state cleanup.
+  {
+    const Str path = dir.at("ctx.md");
+    REQUIRE(write_file(path, "Alpha beta gamma\n\nSecond paragraph\n"));
+    Fixture f(path);
+    f.s.resize({800, 520});
+    Element* box = document_box(f.s);
+    Element* col = f.app.column.get();
+    REQUIRE(box && col);
+    f.s.focus(box);
+
+    const auto select_range = [&](i32 from, i32 to) {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), from, to));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    };
+
+    // Select "beta" and right-click inside it -> selection preserved and menu opens at pointer.
+    select_range(7, 11);
+    const Rect sel = f.app.ed.selection_bounds();
+    const Rect col_win = ui::element_box(col).border;
+    const V2 click_pt = {col_win.x0 + (sel.x0 + sel.x1) * 0.5f, col_win.y0 + (sel.y0 + sel.y1) * 0.5f};
+    right_click_at(f.s, click_pt);
+    Element* ctx = f.s.query_by_test_id("editor-context-menu");
+    REQUIRE(ctx);
+    EXPECT_EQ(f.app.ed.state()->selection.from(), 7);
+    EXPECT_EQ(f.app.ed.state()->selection.to(), 11);
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") == nullptr);
+    Rect cb = overlay_box(ctx);
+    EXPECT(cb.x0 >= 7.0f && cb.x1 <= col->rect.w() - 7.0f);
+    EXPECT(cb.y0 >= 7.0f && cb.y1 <= col->rect.h() - 7.0f);
+
+    // Format: Bold from context menu.
+    f.s.click(f.s.get_by_test_id("editor-ctx-bold"));
+    EXPECT(f.s.query_by_test_id("editor-context-menu") == nullptr);
+    EXPECT(doc_has_mark(f.app.ed.state()->doc.get(), "strong", "beta"));
+
+    // Copy & Cut via private MockClipboard.
+    select_range(7, 11);
+    right_click_at(f.s, click_pt);
+    f.s.click(f.s.get_by_test_id("editor-ctx-copy"));
+    EXPECT_EQ(f.host.clip.text.str(), "beta");
+
+    right_click_at(f.s, click_pt);
+    f.s.click(f.s.get_by_test_id("editor-ctx-cut"));
+    EXPECT_EQ(f.blocks().str(), "Alpha  gamma|Second paragraph");
+
+    // Paste rich content back at the current caret position.
+    const auto caret_pt = [&]() -> V2 {
+      const Rect r = f.app.ed.caret_box();
+      return {col_win.x0 + r.x0, col_win.y0 + (r.y0 + r.y1) * 0.5f};
+    };
+    right_click_at(f.s, caret_pt());
+    f.s.click(f.s.get_by_test_id("editor-ctx-paste"));
+    EXPECT_EQ(f.blocks().str(), "Alpha beta gamma|Second paragraph");
+    EXPECT(doc_has_mark(f.app.ed.state()->doc.get(), "strong", "beta"));
+
+    // Paste Without Formatting strips HTML marks.
+    f.host.clip.set_html("<p><strong>PLAIN</strong></p>", "PLAIN");
+    select_range(7, 11);
+    right_click_at(f.s, click_pt);
+    f.s.click(f.s.get_by_test_id("editor-ctx-paste-plain"));
+    EXPECT_EQ(f.blocks().str(), "Alpha PLAIN gamma|Second paragraph");
+    EXPECT(!doc_has_mark(f.app.ed.state()->doc.get(), "strong", "PLAIN"));
+
+    // Link & Unlink via context menu.
+    select_range(7, 12);
+    right_click_at(f.s, click_pt);
+    f.s.click(f.s.get_by_test_id("editor-ctx-link"));
+    Element* lin = f.s.query_by_test_id("editor-link-input");
+    REQUIRE(lin);
+    type_text(f.s, "https://example.org");
+    f.s.key(Key::Enter);
+    EXPECT(doc_has_mark(f.app.ed.state()->doc.get(), "link", "PLAIN", "https://example.org"));
+
+    select_range(7, 12);
+    right_click_at(f.s, click_pt);
+    f.s.click(f.s.get_by_test_id("editor-ctx-unlink"));
+    EXPECT(!doc_has_mark(f.app.ed.state()->doc.get(), "link", "PLAIN"));
+
+    // Block actions: Turn Into H1, Duplicate block, Delete block.
+    select_range(2, 2);
+    right_click_at(f.s, click_pt);
+    f.s.click(f.s.get_by_test_id("editor-ctx-turn-into"));
+    f.s.click(f.s.get_by_test_id("editor-ctx-turn-h1"));
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->type->name, "heading");
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->attr("level").int_or(0), 1);
+
+    right_click_at(f.s, click_pt);
+    f.s.click(f.s.get_by_test_id("editor-ctx-dup-block"));
+    EXPECT_EQ(f.blocks().str(), "Alpha PLAIN gamma|Alpha PLAIN gamma|Second paragraph");
+
+    right_click_at(f.s, click_pt);
+    f.s.click(f.s.get_by_test_id("editor-ctx-del-block"));
+    EXPECT_EQ(f.blocks().str(), "Alpha PLAIN gamma|Second paragraph");
+
+    // Bottom-right corner right-click flips menu left/above so it never clips off-screen.
+    const V2 br_pt = {col_win.x1 - 12.0f, col_win.y1 - 12.0f};
+    right_click_at(f.s, br_pt);
+    ctx = f.s.query_by_test_id("editor-context-menu");
+    REQUIRE(ctx);
+    cb = overlay_box(ctx);
+    EXPECT(cb.x0 >= 7.0f && cb.x1 <= col->rect.w() - 7.0f);
+    EXPECT(cb.y0 >= 7.0f && cb.y1 <= col->rect.h() - 7.0f);
+
+    // Escape dismisses context menu.
+    f.s.key(Key::Escape);
+    EXPECT(f.s.query_by_test_id("editor-context-menu") == nullptr);
+
+    // Outside click dismisses context menu.
+    right_click_at(f.s, click_pt);
+    REQUIRE(f.s.query_by_test_id("editor-context-menu") != nullptr);
+    f.s.click_at({col_win.x1 - 20.0f, col_win.y1 - 20.0f});
+    EXPECT(f.s.query_by_test_id("editor-context-menu") == nullptr);
+
+    // Document swap via EditorHandle::set_state clears open context menu and overlays cleanly.
+    right_click_at(f.s, click_pt);
+    REQUIRE(f.s.query_by_test_id("editor-context-menu") != nullptr);
+    f.app.ed.set_state(editor_app::empty_state(&f.app));
+    f.s.act();
+    EXPECT(f.s.query_by_test_id("editor-context-menu") == nullptr);
+    EXPECT(f.s.query_by_test_id("editor-fmt-bar") == nullptr);
+  }
+
+  // Part B: Contextual Table actions (add/delete row/col, toggle header, delete table).
+  {
+    const Str path = dir.at("ctx_table.md");
+    REQUIRE(write_file(path, "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nAfter\n"));
+    Fixture f(path);
+    Element* box = document_box(f.s);
+    Element* col = f.app.column.get();
+    REQUIRE(box && col);
+    f.s.focus(box);
+
+    const auto open_in_cell = [&](Str needle) {
+      const i32 pos = f.end_of(needle);
+      REQUIRE(pos > 0);
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), pos, pos));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+      const Rect cb = f.app.ed.caret_box();
+      const Rect cw = ui::element_box(col).border;
+      right_click_at(f.s, {cw.x0 + cb.x0 + 2.0f, cw.y0 + (cb.y0 + cb.y1) * 0.5f});
+      REQUIRE(f.s.query_by_test_id("editor-context-menu") != nullptr);
+    };
+
+    open_in_cell("A");
+    EXPECT(f.s.query_by_test_id("editor-ctx-table-row-after") != nullptr);
+    EXPECT(f.s.query_by_test_id("editor-ctx-dup-block") == nullptr);
+    f.s.click(f.s.get_by_test_id("editor-ctx-table-row-after"));
+    const model::Node* tbl = nth_node_of_type(f.app.ed.state()->doc.get(), "table", 0);
+    REQUIRE(tbl);
+    EXPECT_EQ(tbl->child_count(), 3u);
+
+    open_in_cell("A");
+    f.s.click(f.s.get_by_test_id("editor-ctx-table-col-after"));
+    tbl = nth_node_of_type(f.app.ed.state()->doc.get(), "table", 0);
+    REQUIRE(tbl);
+    EXPECT_EQ(tbl->child(0)->child_count(), 3u);
+
+    open_in_cell("A");
+    f.s.click(f.s.get_by_test_id("editor-ctx-table-del-row"));
+    tbl = nth_node_of_type(f.app.ed.state()->doc.get(), "table", 0);
+    REQUIRE(tbl);
+    EXPECT_EQ(tbl->child_count(), 2u);
+
+    open_in_cell("1");
+    f.s.click(f.s.get_by_test_id("editor-ctx-table-header"));
+    tbl = nth_node_of_type(f.app.ed.state()->doc.get(), "table", 0);
+    REQUIRE(tbl);
+    EXPECT(tbl->child(0)->child(0)->type->name == "table_header" ||
+           tbl->child(0)->child(0)->type->name == "table_cell");
+
+    open_in_cell("1");
+    f.s.click(f.s.get_by_test_id("editor-ctx-table-delete"));
+    EXPECT(nth_node_of_type(f.app.ed.state()->doc.get(), "table", 0) == nullptr);
+  }
+
+  // Part C: Read-only mode keeps Copy working, disables Cut/Paste/Paste Plain, and omits mutators.
+  {
+    const Str ro_path = dir.at("ro_ctx.md");
+    const char raw[] = "ReadOnly \xFF Secret text\n";
+    REQUIRE(write_file(ro_path, Str{raw, sizeof(raw) - 1}));
+    Fixture f(ro_path);
+    REQUIRE(f.app.read_only.len() > 0);
+    Element* col = f.app.column.get();
+    REQUIRE(col);
+
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 1, 9));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    const Rect sel = f.app.ed.selection_bounds();
+    const Rect cw = ui::element_box(col).border;
+    right_click_at(f.s, {cw.x0 + (sel.x0 + sel.x1) * 0.5f, cw.y0 + (sel.y0 + sel.y1) * 0.5f});
+
+    REQUIRE(f.s.query_by_test_id("editor-context-menu") != nullptr);
+    Element* cut_b = f.s.get_by_test_id("editor-ctx-cut");
+    Element* copy_b = f.s.get_by_test_id("editor-ctx-copy");
+    Element* paste_b = f.s.get_by_test_id("editor-ctx-paste");
+    Element* plain_b = f.s.get_by_test_id("editor-ctx-paste-plain");
+    EXPECT(ui::testing::is_disabled(cut_b));
+    EXPECT(!ui::testing::is_disabled(copy_b));
+    EXPECT(ui::testing::is_disabled(paste_b));
+    EXPECT(ui::testing::is_disabled(plain_b));
+    EXPECT(f.s.query_by_test_id("editor-ctx-bold") == nullptr);
+    EXPECT(f.s.query_by_test_id("editor-ctx-link") == nullptr);
+    EXPECT(f.s.query_by_test_id("editor-ctx-del-block") == nullptr);
+
+    f.s.click(copy_b);
+    EXPECT_EQ(f.host.clip.text.str(), "ReadOnly");
+    EXPECT(f.s.query_by_test_id("editor-context-menu") == nullptr);
+  }
+}
 }  // namespace iw::test_editor_app

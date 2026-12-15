@@ -684,6 +684,66 @@ inline Rect editor_clip_in_view(EditorCore* c, u32 slot, bool outer) {
   return {clip.x0 - v.x0, clip.y0 - v.y0, clip.x1 - v.x0, clip.y1 - v.y0};
 }
 
+inline Rect editor_selection_bounds(EditorCore* c) {
+  const ui::Document* doc = c && c->ui ? c->ui->document() : nullptr;
+  ui::Element* root = c ? c->root.get() : nullptr;
+  if (!doc || !root || !c->view.state) return {};
+  const model::Selection& sel = c->view.state->selection;
+  if (sel.empty()) return {};
+  const Rect vb = ui::element_box(root, doc).border;
+  const f32 vw = vb.x1 - vb.x0;
+  const f32 vh = vb.y1 - vb.y0;
+  if (vw <= 0.0f || vh <= 0.0f) return {};
+
+  bool has = false;
+  Rect u{};
+  auto add = [&](const Rect& r) {
+    if (r.y1 <= r.y0 || r.y1 <= 0.0f || r.y0 >= vh) return;
+    if (r.x1 <= 0.0f || r.x0 >= vw) return;
+    const Rect cl{max(0.0f, r.x0), max(0.0f, r.y0), min(vw, r.x1), min(vh, r.y1)};
+    if (cl.y1 <= cl.y0) return;
+    if (!has) {
+      u = cl;
+      has = true;
+    } else {
+      u.x0 = min(u.x0, cl.x0);
+      u.y0 = min(u.y0, cl.y0);
+      u.x1 = max(u.x1, cl.x1);
+      u.y1 = max(u.y1, cl.y1);
+    }
+  };
+
+  for (u32 s = 0; s < c->slots.len; ++s) {
+    const EditorBlockSlot& b = c->slots[s];
+    if (!b.live || b.drawn.len == 0) continue;
+    for (const EditorMark& m : b.drawn) {
+      if (m.look != 0) continue;
+      if (m.kind == EditorMarkKind::partial) {
+        add(editor_in_view(c, s, {m.x0, m.y0, m.x1, m.y1}, false));
+      } else if (m.kind == EditorMarkKind::full) {
+        if (ui::Element* el = b.element.get()) {
+          const Rect eb = ui::element_box(el, doc).border;
+          add({eb.x0 - vb.x0, eb.y0 - vb.y0, eb.x1 - vb.x0, eb.y1 - vb.y0});
+        }
+      }
+    }
+  }
+  if (has) return u;
+
+  const i32 size = c->view.state->doc->content_size();
+  auto add_pos = [&](i32 pos) {
+    if (pos < 0 || pos > size) return;
+    i32 start = 0;
+    const u32 slot = editor_owner_at(c, pos, &start);
+    EditorMark m;
+    if (slot != kEditorNoSlot && editor_caret_rect(c, slot, start, pos, false, &m))
+      add(editor_in_view(c, slot, {m.x0, m.y0, m.x1, m.y1}, false));
+  };
+  add_pos(sel.from());
+  add_pos(sel.to());
+  return has ? u : Rect{};
+}
+
 // The mark the state's selection puts in `block` while the placer has not run for that state: a
 // hidden caret at its cursor or gap cursor (the placer moves it into place after layout), a frame
 // on its selected node. False when it puts none there. Blocks compare by node: a node shown twice

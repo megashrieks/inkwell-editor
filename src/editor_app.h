@@ -755,7 +755,7 @@ inline Node* SuggestMenu(Ui& ui, const SuggestMenuProps& p) {
           menu_bump(app);
         }
       },
-      (u32)kind, match.from, n, marked, app->menu_tick.get());
+      (u32)kind, match.from, match.to, n, marked, app->menu_tick.get());
   if (kind == MenuKind::None || !n) return nullptr;
   Node** rows = ui.alloc<Node*>(n);
   for (u32 i = 0; i < n; ++i) {
@@ -886,28 +886,7 @@ inline Node* FindHighlights(Ui& ui, const FindHighlightsProps& p) {
   app->find_hl_tick = ui.use_state<u32>(0);
   const StateHandle<u32> drawn_rev = ui.use_state<u32>(0);
   const Ref<u32> retried_tick = ui.use_ref<u32>(0);
-  const Ref<Element*> observed_col = ui.use_ref<Element*>(nullptr);
   const u32 tick = app->find_hl_tick.get();
-  ui.use_layout_effect(
-      [app, observed_col] {
-        Element* col = app->column.get();
-        if (observed_col.get() != col) {
-          if (Element* prev = observed_col.get()) layout_observe(prev, nullptr);
-          observed_col.set(col);
-          if (col) {
-            layout_observe(col, [app](Element*) {
-              if (app->find_open && app->find_needle.len()) find_hl_bump(app);
-            });
-          }
-        }
-        return [observed_col] {
-          if (Element* prev = observed_col.get()) {
-            layout_observe(prev, nullptr);
-            observed_col.set(nullptr);
-          }
-        };
-      },
-      app);
   ui.use_layout_effect(
       [app, drawn_rev, retried_tick, tick] {
         Array<App::FindHighlightRect> next;
@@ -1156,11 +1135,59 @@ inline void link_enter(App* app, Document* doc, Str text, bool visible) {
   }
 }
 
+// Positions the open link editor bar next to the edited range / caret, clamping within the column
+// and flipping above the line when near the bottom edge.
+inline bool place_link_bar(App* app) {
+  Element* el = app->link_el.get();
+  if (!el || !app->ed.alive()) return false;
+  const model::StateRef state = app->ed.state();
+  if (!state) return false;
+  const model::LinkState* ls = model::link_state(*state);
+  if (!ls || !ls->editing) return false;
+  Rect r{};
+  if (ls->from < ls->to && state->selection.from() == ls->from && state->selection.to() == ls->to)
+    r = app->ed.selection_bounds();
+  if (r.y1 <= r.y0 && ls->from >= 0 && ls->from <= state->doc->content_size()) {
+    r = app->ed.coords_at_pos(ls->from);
+    if (r.y1 > r.y0 && ls->to > ls->from && ls->to <= state->doc->content_size()) {
+      const Rect r2 = app->ed.coords_at_pos(ls->to);
+      if (r2.y1 > r2.y0 && fabsf(r2.y0 - r.y0) < 4.0f) r.x1 = max(r.x1, r2.x1);
+    }
+  }
+  if (r.y1 <= r.y0) r = app->ed.caret_box();
+  Element* col = app->column.get();
+  const f32 col_w = col ? col->rect.w() : 0.0f;
+  const f32 col_h = col ? col->rect.h() : 0.0f;
+  const f32 bar_w = el->rect.w() > 0.0f ? el->rect.w() : 328.0f;
+  const f32 bar_h = el->rect.h() > 0.0f ? el->rect.h() : 38.0f;
+  constexpr f32 kPad = 8.0f;
+  constexpr f32 kGap = 6.0f;
+  f32 x = 40.0f;
+  f32 y = col_h > 0.0f ? max(kPad, col_h - bar_h - kPad) : kPad;
+  const bool anchored = r.y1 > r.y0;
+  if (anchored) {
+    const f32 max_x = col_w > 0.0f ? max(kPad, col_w - bar_w - kPad) : r.x0;
+    x = clamp(r.x0, kPad, max_x);
+    y = r.y1 + kGap;
+    if (col_h > 0.0f && y + bar_h > col_h - kPad) {
+      const f32 above = r.y0 - bar_h - kGap;
+      y = above >= kPad ? above : max(kPad, col_h - bar_h - kPad);
+    }
+    y = max(kPad, y);
+  }
+  el->set_offset({x, y});
+  return anchored;
+}
+
 inline Node* LinkBar(Ui& ui, const LinkBarProps& p) {
   App* app = p.app;
   app->link_tick = ui.use_state<u32>(0);
+  app->link_el = ui.use_ref<Element*>(nullptr);
   const Ref<Element*> input = ui.use_ref<Element*>(nullptr);
+  const Ref<u32> retried_open = ui.use_ref<u32>(0);
   Document* doc = ui.document();
+  const bool editing = link_editing(app);
+  if (!editing) retried_open.set(0);
   ui.use_layout_effect(
       [input, doc] {
         Element* el = input.get();
@@ -1169,7 +1196,20 @@ inline Node* LinkBar(Ui& ui, const LinkBarProps& p) {
         if (doc->text_input) text_field_select(doc->text_input, el, 0, (u32)el->text.len());
       },
       app->link_opens);
-  if (!link_editing(app)) return nullptr;
+  ui.use_layout_effect(
+      [app, retried_open, editing, opens = app->link_opens] {
+        if (!editing) return;
+        Element* el = app->link_el.get();
+        if (!el) return;
+        if (place_link_bar(app)) {
+          retried_open.set(0);
+        } else if (retried_open.get() != opens) {
+          retried_open.set(opens);
+          link_bump(app);
+        }
+      },
+      editing, app->link_opens, app->link_tick.get());
+  if (!editing) return nullptr;
   const model::StateRef state = app->ed.state();
   const model::LinkState* ls = model::link_state(*state);
   const model::MarkType* type = state->schema()->mark_type("link");
@@ -1193,6 +1233,7 @@ inline Node* LinkBar(Ui& ui, const LinkBarProps& p) {
                     ->test_id("editor-link-input")
                     ->on_key_down([app, doc](Event& e) {
                       if (e.prevented || e.mods) return;
+                      if (e.target && e.target->text_field() && e.target->text_field()->ime.active) return;
                       if (e.key == platform::Key::Enter) {
                         e.prevent_default();
                         link_enter(app, doc, app->link_text.str(), true);
@@ -1211,9 +1252,10 @@ inline Node* LinkBar(Ui& ui, const LinkBarProps& p) {
                               ->test_id("editor-link-remove")
                         : nullptr;
   return ui
-      .div("absolute bottom-2 left-10 z-20 flex items-center gap-1 rounded-none border border-border bg-popover p-1 "
+      .div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-none border border-border bg-popover p-1 "
            "text-popover-foreground shadow-lg",
            ui.icon("mx-1 size-4 shrink-0 text-muted-foreground", icons::Link), field, remove)
+      ->ref(app->link_el)
       ->role("group")
       ->aria("label", "Edit link")
       ->test_id("editor-link");
@@ -1232,6 +1274,11 @@ inline Str block_placeholder(const model::Node* block) {
     }
   }
   if (block->type->name == Str("code_block")) return "Write code...";
+  return {};
+}
+
+inline Str current_block_placeholder(const model::Node* block) {
+  if (block && block->type->name == Str("paragraph")) return "Type '/' for commands...";
   return {};
 }
 
@@ -1534,6 +1581,548 @@ inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
       });
 }
 
+// ---------------------------------------------------------------------------------------------
+// Floating selection formatting toolbar and right-click document context menu.
+
+inline bool el_contains(const Element* ancestor, const Element* el) {
+  for (const Element* cur = el; cur; cur = cur->parent)
+    if (cur == ancestor) return true;
+  return false;
+}
+
+inline bool editor_mark_active(const model::EditorState& state, Str name) {
+  const model::MarkType* type = state.schema()->mark_type(name);
+  if (!type) return false;
+  if (state.selection.empty()) {
+    if (state.has_stored_marks) return type->is_in_set(state.stored_marks.get()) != nullptr;
+    const model::MarkSetRef at = state.selection.from_pos().marks();
+    return type->is_in_set(at.get()) != nullptr;
+  }
+  return state.doc->range_has_mark(state.selection.from(), state.selection.to(), type);
+}
+
+struct TurnIntoItem {
+  const char* kind;
+  const char* label;
+  IconId icon;
+};
+
+inline constexpr TurnIntoItem kTurnIntoItems[] = {
+    {"paragraph", "Text", icons::Pilcrow},
+    {"h1", "Heading 1", icons::Heading1},
+    {"h2", "Heading 2", icons::Heading2},
+    {"h3", "Heading 3", icons::Heading3},
+    {"bullet_list", "Bulleted list", icons::List},
+    {"ordered_list", "Numbered list", icons::ListOrdered},
+    {"task_list", "Task list", icons::ListTodo},
+    {"blockquote", "Quote", icons::Quote},
+    {"callout", "Callout", icons::Info},
+    {"code_block", "Code block", icons::CodeXml},
+};
+
+inline bool turn_into_available(const model::EditorState& state, Str kind) {
+  if (kind == "paragraph") return true;
+  if (kind == "h1" || kind == "h2" || kind == "h3") return state.schema()->node_type("heading") != nullptr;
+  if (kind == "bullet_list") return state.config->command("toggleBulletList") != nullptr;
+  if (kind == "ordered_list") return state.config->command("toggleOrderedList") != nullptr;
+  if (kind == "task_list") return state.config->command("toggleTaskList") != nullptr;
+  if (kind == "blockquote") return state.config->command("toggleBlockquote") != nullptr;
+  if (kind == "callout") return state.config->command("setCallout") != nullptr;
+  if (kind == "code_block") return state.config->command("setCodeBlock") != nullptr;
+  return false;
+}
+
+inline bool run_named_editor_cmd(App* app, Str name) {
+  if (!app || !app->ed.alive()) return false;
+  app->ed.commit_ime();
+  const model::StateRef state = app->ed.state();
+  if (!state) return false;
+  const model::Command* c = state->config->command(name);
+  return c && app->ed.run(*c);
+}
+
+inline bool run_mark_editor_cmd(App* app, const char* mark_name) {
+  if (!app || !app->ed.alive() || !editable(app)) return false;
+  app->ed.commit_ime();
+  const model::StateRef state = app->ed.state();
+  if (!state || !state->schema()->mark_type(cstr(mark_name))) return false;
+  return app->ed.run(model::toggle_mark(mark_name));
+}
+
+struct FloatingFormatBarProps {
+  App* app = nullptr;
+  bool operator==(const FloatingFormatBarProps&) const = default;
+};
+
+inline bool place_fmt_bar(App* app) {
+  Element* el = app->fmt_bar_el.get();
+  if (!el || !fmt_bar_should_show(app)) return false;
+  Element* col = app->column.get();
+  const f32 col_w = col ? col->rect.w() : 0.0f;
+  const f32 col_h = col ? col->rect.h() : 0.0f;
+  const Rect r = app->ed.selection_bounds();
+  if (!link_popover_rect_visible(r, col_h)) return false;
+  const f32 bar_w = el->rect.w() > 0.0f ? el->rect.w() : 280.0f;
+  const f32 bar_h = el->rect.h() > 0.0f ? el->rect.h() : 34.0f;
+  constexpr f32 kPad = 8.0f;
+  constexpr f32 kGap = 6.0f;
+  const f32 max_x = col_w > 0.0f ? max(kPad, col_w - bar_w - kPad) : r.x0;
+  const f32 x = clamp(r.x0, kPad, max_x);
+  f32 y = r.y0 - bar_h - kGap;
+  if (y < kPad) {
+    const f32 below = r.y1 + kGap;
+    y = (col_h > 0.0f && below + bar_h > col_h - kPad) ? max(kPad, col_h - bar_h - kPad) : below;
+  }
+  y = max(kPad, y);
+  el->set_offset({x, y});
+  return true;
+}
+
+inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
+  App* app = p.app;
+  app->fmt_bar_tick = ui.use_state<u32>(0);
+  app->fmt_bar_el = ui.use_ref<Element*>(nullptr);
+  Document* doc = ui.document();
+  const bool want = fmt_bar_should_show(app);
+  Element* col = app->column.get();
+  const f32 col_h = col ? col->rect.h() : 0.0f;
+  const Rect sel_r = want ? app->ed.selection_bounds() : Rect{};
+  const bool visible = want && link_popover_rect_visible(sel_r, col_h);
+  const model::StateRef state = visible ? app->ed.state() : model::StateRef{};
+  const i32 sel_from = state ? state->selection.from() : -1;
+  const i32 sel_to = state ? state->selection.to() : -1;
+  const Ref<i32> retried_from = ui.use_ref<i32>(-1);
+  if (!want) retried_from.set(-1);
+  ui.use_layout_effect(
+      [app, retried_from, want, visible, sel_from] {
+        if (!want) return;
+        if (!visible) {
+          Element* c = app->column.get();
+          const f32 ch = c ? c->rect.h() : 0.0f;
+          if (link_popover_rect_visible(app->ed.selection_bounds(), ch) && retried_from.get() != sel_from) {
+            retried_from.set(sel_from);
+            fmt_bar_bump(app);
+          }
+          return;
+        }
+        if (place_fmt_bar(app)) {
+          retried_from.set(-1);
+        } else if (retried_from.get() != sel_from) {
+          retried_from.set(sel_from);
+          fmt_bar_bump(app);
+        }
+      },
+      want, visible, sel_from, sel_to, app->fmt_turn_open, app->fmt_bar_tick.get());
+  if (!visible || !state) return nullptr;
+
+  auto fmt_btn = [&](const char* mark_name, const char* label, const char* tid, IconId icon) -> Node* {
+    if (!state->schema()->mark_type(cstr(mark_name))) return nullptr;
+    const bool active = editor_mark_active(*state, cstr(mark_name));
+    const Str cls = active ? Str("rounded-none bg-primary-text/15 text-primary-text hover:bg-primary-text/20 "
+                                 "hover:text-primary-text")
+                           : Str("rounded-none text-foreground hover:bg-primary-text/10 hover:text-primary-text");
+    return Button(ui,
+                  ButtonProps{.variant = ButtonVariant::Ghost,
+                              .size = ButtonSize::IconXs,
+                              .classes = cls,
+                              .on_click =
+                                  [app, doc, mark_name] {
+                                    app->fmt_turn_open = false;
+                                    if (run_mark_editor_cmd(app, mark_name)) {
+                                      fmt_bar_bump(app);
+                                      focus_document(app, doc, false);
+                                    }
+                                  }},
+                  ui.icon("", icon))
+        ->aria("label", cstr(label))
+        ->attr("aria-pressed", active ? Str("true") : Str("false"))
+        ->test_id(cstr(tid))
+        ->on_pointer_down([](Event& e) { e.prevent_default(); });
+  };
+
+  Node* turn_menu = nullptr;
+  if (app->fmt_turn_open) {
+    const Str cur_kind = active_block_kind(*state);
+    Node** items = ui.alloc<Node*>(IW_COUNT(kTurnIntoItems));
+    usize n_items = 0;
+    for (usize i = 0; i < IW_COUNT(kTurnIntoItems); ++i) {
+      const TurnIntoItem& it = kTurnIntoItems[i];
+      if (!turn_into_available(*state, cstr(it.kind))) continue;
+      const bool active = cur_kind == cstr(it.kind);
+      const Str row_cls =
+          active ? Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none bg-primary-text/15 px-2 "
+                       "py-1 text-left text-xs text-primary-text outline-none hover:bg-primary-text/20")
+                 : Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1 text-left "
+                       "text-xs text-popover-foreground outline-none hover:bg-primary-text/10 hover:text-primary-text");
+      String tid;
+      tid.append("editor-fmt-turn-");
+      tid.append(cstr(it.kind));
+      items[n_items++] =
+          ui.el(Tag::Button, row_cls,
+                ui.icon(active ? Str("size-3.5 shrink-0 text-primary-text") : Str("size-3.5 shrink-0 text-muted-foreground"),
+                        it.icon),
+                ui.text("min-w-0 truncate", cstr(it.label)))
+              ->role("menuitem")
+              ->test_id(ui.str(tid.str()))
+              ->on_pointer_down([](Event& e) { e.prevent_default(); })
+              ->on_click([app, doc, kind = it.kind] {
+                app->fmt_turn_open = false;
+                run_turn_into(app, cstr(kind));
+                fmt_bar_bump(app);
+                focus_document(app, doc, false);
+              })
+              ->key((u32)i);
+    }
+    if (n_items) {
+      turn_menu = ui.div("absolute top-full left-0 z-30 mt-1 flex w-44 flex-col rounded-none border border-border "
+                         "bg-popover p-1 text-popover-foreground shadow-lg",
+                         Slice<Node*>(items, n_items))
+                      ->role("menu")
+                      ->aria("label", "Turn into")
+                      ->test_id("editor-fmt-turn-menu");
+    }
+  }
+
+  Node* turn_trigger =
+      ui.div("relative flex shrink-0 items-center",
+             Button(ui,
+                    ButtonProps{.variant = ButtonVariant::Ghost,
+                                .size = ButtonSize::Xs,
+                                .classes = app->fmt_turn_open
+                                               ? Str("h-6 gap-1 rounded-none bg-primary-text/15 px-1.5 text-xs "
+                                                     "text-primary-text hover:bg-primary-text/20")
+                                               : Str("h-6 gap-1 rounded-none px-1.5 text-xs text-foreground "
+                                                     "hover:bg-primary-text/10 hover:text-primary-text"),
+                                .on_click =
+                                    [app] {
+                                      app->fmt_turn_open = !app->fmt_turn_open;
+                                      fmt_bar_bump(app);
+                                    }},
+                    ui.text("whitespace-nowrap", ui.str(active_block_label(*state))),
+                    ui.icon("size-3 text-muted-foreground", icons::ChevronDown))
+                 ->aria("label", "Turn into")
+                 ->attr("aria-expanded", app->fmt_turn_open ? Str("true") : Str("false"))
+                 ->test_id("editor-fmt-turn-into")
+                 ->on_pointer_down([](Event& e) { e.prevent_default(); }),
+             turn_menu);
+
+  Node* link_btn = nullptr;
+  if (state->config->command("openLinkEditor")) {
+    const bool linked = editor_mark_active(*state, "link");
+    const Str cls = linked ? Str("rounded-none bg-primary-text/15 text-primary-text hover:bg-primary-text/20 "
+                                 "hover:text-primary-text")
+                           : Str("rounded-none text-foreground hover:bg-primary-text/10 hover:text-primary-text");
+    link_btn = Button(ui,
+                      ButtonProps{.variant = ButtonVariant::Ghost,
+                                  .size = ButtonSize::IconXs,
+                                  .classes = cls,
+                                  .on_click =
+                                      [app] {
+                                        app->fmt_turn_open = false;
+                                        run_named_editor_cmd(app, "openLinkEditor");
+                                      }},
+                      ui.icon("", icons::Link))
+                   ->aria("label", "Link")
+                   ->attr("aria-pressed", linked ? Str("true") : Str("false"))
+                   ->test_id("editor-fmt-link")
+                   ->on_pointer_down([](Event& e) { e.prevent_default(); });
+  }
+
+  return ui
+      .div("absolute top-0 left-0 z-20 flex items-center gap-0.5 rounded-none border border-border bg-popover p-1 "
+           "text-popover-foreground shadow-lg",
+           turn_trigger, ui.div("mx-0.5 h-4 w-px shrink-0 bg-border"),
+           fmt_btn("strong", "Bold", "editor-fmt-bold", icons::Bold),
+           fmt_btn("em", "Italic", "editor-fmt-italic", icons::Italic),
+           fmt_btn("code", "Inline code", "editor-fmt-code", icons::Code),
+           fmt_btn("strike", "Strikethrough", "editor-fmt-strike", icons::Strikethrough),
+           fmt_btn("highlight", "Highlight", "editor-fmt-highlight", icons::Highlighter), link_btn)
+      ->ref(app->fmt_bar_el)
+      ->role("toolbar")
+      ->aria("label", "Formatting toolbar")
+      ->test_id("editor-fmt-bar");
+}
+
+struct DocContextMenuProps {
+  App* app = nullptr;
+  bool operator==(const DocContextMenuProps&) const = default;
+};
+
+inline bool place_ctx_menu(App* app) {
+  Element* el = app->ctx_el.get();
+  if (!el || !app->ctx_open) return false;
+  Element* col = app->column.get();
+  const f32 col_w = col ? col->rect.w() : 0.0f;
+  const f32 col_h = col ? col->rect.h() : 0.0f;
+  const f32 menu_w = el->rect.w() > 0.0f ? el->rect.w() : 224.0f;
+  const f32 menu_h = el->rect.h() > 0.0f ? el->rect.h() : 240.0f;
+  constexpr f32 kPad = 8.0f;
+  f32 x = app->ctx_pos.x;
+  f32 y = app->ctx_pos.y;
+  if (col_w > 0.0f) {
+    if (x + menu_w > col_w - kPad) x = app->ctx_pos.x - menu_w;
+    x = clamp(x, kPad, max(kPad, col_w - menu_w - kPad));
+  } else {
+    x = max(kPad, x);
+  }
+  if (col_h > 0.0f) {
+    if (y + menu_h > col_h - kPad) y = app->ctx_pos.y - menu_h;
+    y = clamp(y, kPad, max(kPad, col_h - menu_h - kPad));
+  } else {
+    y = max(kPad, y);
+  }
+  el->set_offset({x, y});
+  return true;
+}
+
+inline void open_doc_context_menu(App* app, Event& e) {
+  if (!app || app->stopped || !app->ed.alive()) return;
+  if (app->ask != Then::None || app->drop_open || app->theme_open || app->media_open != MediaKind::None) return;
+  if (app->ed.is_composing()) return;
+  app->ed.commit_ime();
+  V2 local{};
+  Element* col = app->column.get();
+  if ((e.pos.x != 0.0f || e.pos.y != 0.0f) && col) {
+    const Rect cb = ui::element_box(col).border;
+    local = {e.pos.x - cb.x0, e.pos.y - cb.y0};
+  } else {
+    const Rect cb = app->ed.caret_box();
+    local = {cb.x0 > 0.0f ? cb.x0 : 40.0f, cb.y1 > cb.y0 ? cb.y1 : 40.0f};
+  }
+  app->ctx_pos = local;
+  app->ctx_open = true;
+  app->ctx_turn_open = false;
+  app->fmt_turn_open = false;
+  link_pop_clear_hold(app);
+  e.prevent_default();
+  ctx_bump(app);
+  fmt_bar_bump(app);
+  link_pop_bump(app);
+}
+
+inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
+  App* app = p.app;
+  app->ctx_tick = ui.use_state<u32>(0);
+  app->ctx_el = ui.use_ref<Element*>(nullptr);
+  Document* doc = ui.document();
+  const bool open = app->ctx_open && app->ed.alive();
+  ui.use_layout_effect(
+      [app, open] {
+        if (open) place_ctx_menu(app);
+      },
+      open, app->ctx_turn_open, app->ctx_tick.get());
+  if (!open) return nullptr;
+  const model::StateRef state = app->ed.state();
+  if (!state) return nullptr;
+
+  const bool can_edit = editable(app);
+  const bool has_sel = !state->selection.empty();
+  const bool in_code = state->selection.from_pos().parent() && state->selection.from_pos().parent()->type->code &&
+                       state->selection.to_pos().parent() && state->selection.to_pos().parent()->type->code;
+  const bool in_table = model::is_in_table(*state);
+  const bool has_link = model::active_link(*state) != nullptr || editor_mark_active(*state, "link");
+
+  auto item_row = [&](const char* label, IconId icon, bool disabled, const char* tid, Fn<void()> fn) -> Node* {
+    const Str cls =
+        disabled ? Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1 text-left "
+                       "text-xs text-muted-foreground opacity-50 outline-none")
+                 : Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1 text-left "
+                       "text-xs text-popover-foreground outline-none hover:bg-primary-text/10 hover:text-primary-text");
+    Node* n = ui.el(Tag::Button, cls, ui.icon("size-3.5 shrink-0 text-muted-foreground", icon),
+                    ui.text("min-w-0 flex-1 truncate", cstr(label)))
+                  ->role("menuitem")
+                  ->test_id(cstr(tid))
+                  ->on_pointer_down([](Event& e) { e.prevent_default(); });
+    if (disabled) {
+      n->attr("disabled", "true");
+      n->attr("aria-disabled", "true");
+    } else {
+      n->on_click(move(fn));
+    }
+    return n;
+  };
+
+  auto sep = [&]() -> Node* { return ui.div("my-1 h-px w-full shrink-0 bg-border"); };
+
+  Node** rows = ui.alloc<Node*>(32);
+  usize nr = 0;
+
+  rows[nr++] = item_row("Cut", icons::Scissors, !can_edit || !has_sel, "editor-ctx-cut", [app, doc] {
+    ctx_menu_close(app);
+    run_named_editor_cmd(app, "cut");
+    focus_document(app, doc, false);
+  });
+  rows[nr++] = item_row("Copy", icons::Copy, !has_sel, "editor-ctx-copy", [app, doc] {
+    ctx_menu_close(app);
+    run_named_editor_cmd(app, "copy");
+    focus_document(app, doc, false);
+  });
+  rows[nr++] = item_row("Paste", icons::ClipboardPaste, !can_edit, "editor-ctx-paste", [app, doc] {
+    ctx_menu_close(app);
+    run_named_editor_cmd(app, "paste");
+    focus_document(app, doc, false);
+  });
+  rows[nr++] = item_row("Paste Without Formatting", icons::Clipboard, !can_edit, "editor-ctx-paste-plain", [app, doc] {
+    ctx_menu_close(app);
+    run_named_editor_cmd(app, "pastePlainText");
+    focus_document(app, doc, false);
+  });
+
+  if (can_edit) {
+    if (!in_code) {
+      auto mark_btn = [&](const char* mark_name, const char* label, const char* tid, IconId icon) -> Node* {
+        if (!state->schema()->mark_type(cstr(mark_name))) return nullptr;
+        const bool active = editor_mark_active(*state, cstr(mark_name));
+        const Str cls = active ? Str("rounded-none bg-primary-text/15 text-primary-text hover:bg-primary-text/20")
+                               : Str("rounded-none text-popover-foreground hover:bg-primary-text/10 hover:text-primary-text");
+        return Button(ui,
+                      ButtonProps{.variant = ButtonVariant::Ghost,
+                                  .size = ButtonSize::IconXs,
+                                  .classes = cls,
+                                  .on_click =
+                                      [app, doc, mark_name] {
+                                        ctx_menu_close(app);
+                                        run_mark_editor_cmd(app, mark_name);
+                                        focus_document(app, doc, false);
+                                      }},
+                      ui.icon("", icon))
+            ->aria("label", cstr(label))
+            ->attr("aria-pressed", active ? Str("true") : Str("false"))
+            ->test_id(cstr(tid))
+            ->on_pointer_down([](Event& e) { e.prevent_default(); });
+      };
+      Node** fmt_btns = ui.alloc<Node*>(5);
+      usize nf = 0;
+      auto push_fmt = [&](Node* b) {
+        if (b) fmt_btns[nf++] = b;
+      };
+      push_fmt(mark_btn("strong", "Bold", "editor-ctx-bold", icons::Bold));
+      push_fmt(mark_btn("em", "Italic", "editor-ctx-italic", icons::Italic));
+      push_fmt(mark_btn("code", "Inline code", "editor-ctx-code", icons::Code));
+      push_fmt(mark_btn("strike", "Strikethrough", "editor-ctx-strike", icons::Strikethrough));
+      push_fmt(mark_btn("highlight", "Highlight", "editor-ctx-highlight", icons::Highlighter));
+      if (nf) {
+        rows[nr++] = sep();
+        rows[nr++] = ui.div("flex items-center justify-between gap-0.5 px-1 py-0.5", Slice<Node*>(fmt_btns, nf));
+      }
+      if (state->config->command("openLinkEditor")) {
+        rows[nr++] = sep();
+        rows[nr++] = item_row(has_link ? "Edit link" : "Add link", icons::Link, false, "editor-ctx-link", [app] {
+          ctx_menu_close(app);
+          run_named_editor_cmd(app, "openLinkEditor");
+        });
+        if (has_link) {
+          rows[nr++] = item_row("Remove link", icons::Unlink, false, "editor-ctx-unlink", [app, doc] {
+            ctx_menu_close(app);
+            app->ed.commit_ime();
+            app->ed.run(model::unset_link());
+            focus_document(app, doc, false);
+          });
+        }
+      }
+    }
+
+    if (in_table) {
+      rows[nr++] = sep();
+      auto tbl_row = [&](const char* label, const char* cmd, const char* tid, IconId icon) {
+        if (!state->config->command(cstr(cmd))) return;
+        rows[nr++] = item_row(label, icon, false, tid, [app, doc, cmd] {
+          ctx_menu_close(app);
+          run_named_editor_cmd(app, cstr(cmd));
+          focus_document(app, doc, false);
+        });
+      };
+      tbl_row("Add row above", "addRowBefore", "editor-ctx-table-row-before", icons::Table);
+      tbl_row("Add row below", "addRowAfter", "editor-ctx-table-row-after", icons::Table);
+      tbl_row("Add column left", "addColumnBefore", "editor-ctx-table-col-before", icons::Table);
+      tbl_row("Add column right", "addColumnAfter", "editor-ctx-table-col-after", icons::Table);
+      tbl_row("Delete row", "deleteRow", "editor-ctx-table-del-row", icons::Trash);
+      tbl_row("Delete column", "deleteColumn", "editor-ctx-table-del-col", icons::Trash);
+      tbl_row("Toggle header row", "toggleHeaderRow", "editor-ctx-table-header", icons::Table);
+      tbl_row("Delete table", "deleteTable", "editor-ctx-table-delete", icons::Trash);
+    } else {
+      rows[nr++] = sep();
+      rows[nr++] =
+          ui.el(Tag::Button,
+                "flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1 text-left text-xs "
+                "text-popover-foreground outline-none hover:bg-primary-text/10 hover:text-primary-text",
+                ui.icon("size-3.5 shrink-0 text-muted-foreground", icons::Pilcrow),
+                ui.text("min-w-0 flex-1 truncate", "Turn into"),
+                ui.icon("size-3 shrink-0 text-muted-foreground",
+                        app->ctx_turn_open ? icons::ChevronDown : icons::ChevronRight))
+              ->role("menuitem")
+              ->attr("aria-expanded", app->ctx_turn_open ? Str("true") : Str("false"))
+              ->test_id("editor-ctx-turn-into")
+              ->on_pointer_down([](Event& e) { e.prevent_default(); })
+              ->on_click([app] {
+                app->ctx_turn_open = !app->ctx_turn_open;
+                ctx_bump(app);
+              });
+      if (app->ctx_turn_open) {
+        const Str cur_kind = active_block_kind(*state);
+        Node** t_items = ui.alloc<Node*>(IW_COUNT(kTurnIntoItems));
+        usize nt = 0;
+        for (usize i = 0; i < IW_COUNT(kTurnIntoItems); ++i) {
+          const TurnIntoItem& it = kTurnIntoItems[i];
+          if (!turn_into_available(*state, cstr(it.kind))) continue;
+          const bool active = cur_kind == cstr(it.kind);
+          String tid;
+          tid.append("editor-ctx-turn-");
+          tid.append(cstr(it.kind));
+          t_items[nt++] =
+              ui.el(Tag::Button,
+                    active ? Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none "
+                                 "bg-primary-text/15 py-1 pr-2 pl-6 text-left text-xs text-primary-text outline-none "
+                                 "hover:bg-primary-text/20")
+                           : Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none py-1 pr-2 pl-6 "
+                                 "text-left text-xs text-popover-foreground outline-none hover:bg-primary-text/10 "
+                                 "hover:text-primary-text"),
+                    ui.icon("size-3.5 shrink-0 text-muted-foreground", it.icon),
+                    ui.text("min-w-0 truncate", cstr(it.label)))
+                  ->role("menuitem")
+                  ->test_id(ui.str(tid.str()))
+                  ->on_pointer_down([](Event& e) { e.prevent_default(); })
+                  ->on_click([app, doc, kind = it.kind] {
+                    ctx_menu_close(app);
+                    run_turn_into(app, cstr(kind));
+                    focus_document(app, doc, false);
+                  })
+                  ->key((u32)i);
+        }
+        if (nt) rows[nr++] = ui.div("flex flex-col", Slice<Node*>(t_items, nt));
+      }
+      rows[nr++] = item_row("Duplicate block", icons::Copy, false, "editor-ctx-dup-block", [app, doc] {
+        ctx_menu_close(app);
+        duplicate_current_block(app);
+        focus_document(app, doc, false);
+      });
+      rows[nr++] = item_row("Delete block", icons::Trash, false, "editor-ctx-del-block", [app, doc] {
+        ctx_menu_close(app);
+        delete_current_block(app);
+        focus_document(app, doc, false);
+      });
+    }
+  }
+
+  return ui
+      .div("absolute top-0 left-0 z-30 flex max-h-[80vh] w-56 flex-col overflow-y-auto rounded-none border "
+           "border-border bg-popover p-1 text-popover-foreground shadow-lg",
+           Slice<Node*>(rows, nr))
+      ->ref(app->ctx_el)
+      ->role("menu")
+      ->aria("label", "Document context menu")
+      ->test_id("editor-context-menu");
+}
+
+inline void place_all_overlays(App* app) {
+  if (!app || app->stopped || !app->ed.alive()) return;
+  if (app->menu_el.get()) place_suggest_menu(app);
+  if (app->link_el.get()) place_link_bar(app);
+  if (app->link_pop_el.get()) place_link_popover(app);
+  if (app->fmt_bar_el.get()) place_fmt_bar(app);
+  if (app->ctx_el.get()) place_ctx_menu(app);
+}
+
 // Insert Image / Insert Attachment modal dialog: native file picker plus direct path/URL entry.
 struct MediaDialogProps {
   App* app = nullptr;
@@ -1738,13 +2327,45 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
   app->shown_outline = outline;
   const Str box = outline ? Str("min-h-0 w-full flex-1 pl-10 pr-10 py-6 outline-none min-[900px]:pr-[264px]")
                           : Str("min-h-0 w-full flex-1 pl-10 pr-10 py-6 outline-none");
+  const Ref<Element*> observed_col = ui.use_ref<Element*>(nullptr);
+  ui.use_layout_effect(
+      [app, observed_col]() -> Fn<void()> {
+        Element* col = app->column.get();
+        if (observed_col.get() != col) {
+          if (Element* prev = observed_col.get()) layout_observe(prev, nullptr);
+          observed_col.set(col);
+          if (col) {
+            app->col_obs_w = col->rect.w();
+            app->col_obs_h = col->rect.h();
+            layout_observe(col, [app](Element* el) {
+              if (app->stopped) return;
+              if (app->find_open && app->find_needle.len()) find_hl_bump(app);
+              const f32 w = el->rect.w();
+              const f32 h = el->rect.h();
+              if (fabsf(w - app->col_obs_w) < 0.5f && fabsf(h - app->col_obs_h) < 0.5f) return;
+              app->col_obs_w = w;
+              app->col_obs_h = h;
+              place_all_overlays(app);
+            });
+          }
+        }
+        return [observed_col] {
+          if (Element* prev = observed_col.get()) {
+            layout_observe(prev, nullptr);
+            observed_col.set(nullptr);
+          }
+        };
+      },
+      app);
   const editor::EditorViewProps view{
       .classes = box,
       .label = "Document",
       .on_scroll =
           [app] {
             outline_spy(app);
+            ctx_menu_close(app);
             place_suggest_menu(app);
+            if (app->link_el.get()) place_link_bar(app);
             const bool had_pop =
                 app->link_pop_held || app->link_pop_inside || app->link_pop_el.get() != nullptr;
             link_pop_clear_hold(app);
@@ -1752,9 +2373,15 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
             link_pop_clear_hold(app);
             if (app->link_pop_el.get()) place_link_popover(app);
             if (had_pop || link_preview_target(app, nullptr)) link_pop_bump(app);
+            const bool had_fmt = app->fmt_bar_el.get() != nullptr;
+            if (had_fmt && !place_fmt_bar(app)) fmt_bar_bump(app);
+            else if (!had_fmt && fmt_bar_should_show(app)) fmt_bar_bump(app);
             if (app->find_open && app->find_needle.len()) find_hl_bump(app);
           },
       .on_hover_change = [app] { link_hover_changed(app); },
+      .on_doc_change = [app](bool replaced) { overlays_on_doc_change(app, replaced); },
+      .on_interaction_change = [app] { overlays_on_interaction_change(app); },
+      .on_context_menu = [app](Event& e) { open_doc_context_menu(app, e); },
       .on_copy_code = [app, doc](Str text) { return copy_plain_text(app, doc, text); },
       .doc_dir = doc_dir(app),
       .on_open_attachment = [app](Str href) { (void)open_attachment(app, href); },
@@ -1763,6 +2390,7 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
       .modal_open = app->ask != Then::None || app->drop_open || app->theme_open || app->media_open != MediaKind::None,
       .placeholder = {.text = "Start writing, or type '/' for commands...",
                       .block_text = block_placeholder,
+                      .current_block_text = current_block_placeholder,
                       .only_current = false}};
   app->theme_button = ui.use_ref<Element*>(nullptr);
   Node* theme_btn = ui.div(
@@ -1791,13 +2419,61 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
                   ui.c(LinkPopover,
                        LinkPopoverProps{.app = app,
                                         .suppressed = app->ask != Then::None || app->drop_open || app->theme_open ||
-                                                      app->media_open != MediaKind::None ||
+                                                      app->media_open != MediaKind::None || app->ctx_open ||
                                                       (state && menu_is_visible(app, *state))}),
-                  ui.c(LinkBar, LinkBarProps{.app = app}))
-               ->ref(app->column),
+                  ui.c(LinkBar, LinkBarProps{.app = app}),
+                  ui.c(FloatingFormatBar, FloatingFormatBarProps{.app = app}),
+                  ui.c(DocContextMenu, DocContextMenuProps{.app = app}))
+               ->ref(app->column)
+               ->on(EventType::FocusOut,
+                    [app](Event& e) {
+                      if (el_contains(app->column.get(), e.related)) return;
+                      if (app->ctx_open) ctx_menu_close(app);
+                      if (app->fmt_turn_open) {
+                        app->fmt_turn_open = false;
+                        fmt_bar_bump(app);
+                      }
+                    })
+               ->on(EventType::KeyDown,
+                    [app, doc](Event& e) {
+                      if (e.prevented || e.mods || e.key != platform::Key::Escape) return;
+                      if (app->ed.is_composing()) return;
+                      if (e.target && e.target->text_field() && e.target->text_field()->ime.active) return;
+                      if (app->ctx_open) {
+                        e.prevent_default();
+                        ctx_menu_close(app);
+                        focus_document(app, doc, true);
+                      } else if (app->fmt_turn_open) {
+                        e.prevent_default();
+                        app->fmt_turn_open = false;
+                        fmt_bar_bump(app);
+                        focus_document(app, doc, true);
+                      } else if (fmt_bar_should_show(app)) {
+                        const model::StateRef st = app->ed.state();
+                        if (st) {
+                          e.prevent_default();
+                          app->fmt_dismissed_doc = st->doc.get();
+                          app->fmt_dismissed_from = st->selection.from();
+                          app->fmt_dismissed_to = st->selection.to();
+                          fmt_bar_bump(app);
+                          focus_document(app, doc, true);
+                        }
+                      }
+                    }),
            status_line(ui, app, dirty), ask_dialog(ui, app, doc), drop_dialog(ui, app, doc),
            ui.c(ThemeDialog, ThemeDialogProps{.app = app}),
            ui.c(MediaDialog, MediaDialogProps{.app = app}))
+      // Outside-click dismissal for context menu and formatting toolbar's Turn Into dropdown.
+      ->on(
+          EventType::PointerDown,
+          [app](Event& e) {
+            if (app->ctx_open && !el_contains(app->ctx_el.get(), e.target)) ctx_menu_close(app);
+            if (app->fmt_turn_open && !el_contains(app->fmt_bar_el.get(), e.target)) {
+              app->fmt_turn_open = false;
+              fmt_bar_bump(app);
+            }
+          },
+          true)
       // The file keys where the document does not have the focus (the menu bar, a banner's button).
       ->on(EventType::KeyDown,
            [app](Event& e) {
