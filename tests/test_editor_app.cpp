@@ -4538,4 +4538,144 @@ TEST(editor_app_theme_dialog_zero_match_filter_reverts_preview) {
   EXPECT(persisted.theme == initial);
   EXPECT(persisted.mode == target_mode);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Issue #16: Editor visual aesthetics (typography scale, sharp 0px chrome, inline code, links)
+
+static Element* find_slot_el(Element* root, Str slot) {
+  if (!root) return nullptr;
+  if (const ui::Attr* a = ui::find_attr(root, "data-slot"); a && a->value == slot) return root;
+  for (Element* c = root->first; c; c = c->next)
+    if (Element* hit = find_slot_el(c, slot)) return hit;
+  return nullptr;
+}
+
+static void collect_slot_els(Element* root, Str slot, Array<Element*>* out) {
+  if (!root) return;
+  if (const ui::Attr* a = ui::find_attr(root, "data-slot"); a && a->value == slot) out->push(root);
+  for (Element* c = root->first; c; c = c->next) collect_slot_els(c, slot, out);
+}
+
+TEST(editor_app_aesthetics_prose_typography_and_sharp_chrome) {
+  ArenaScope scope(scratch());
+  TempDir dir("edaes16");
+  const Str path = dir.at("prose.md");
+  REQUIRE(write_file(
+      path,
+      "# Heading One\n\n## Heading Two\n\n### Heading Three\n\n#### Heading Four\n\n##### Heading Five\n\n"
+      "###### Heading Six\n\nBody with `inline_code` and plain text.\n\n```\ncode line\n```\n"));
+  Fixture f(path);
+
+  // Default theme is sharp 0px zinc-and-blue.
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  Array<Element*> headings;
+  collect_slot_els(box, "heading", &headings);
+  REQUIRE_EQ(headings.len, 6u);
+
+  const f32 expected_size[6] = {30.0f, 20.0f, 16.0f, 14.0f, 14.0f, 12.0f};
+  for (u32 i = 0; i < 6; ++i) {
+    REQUIRE(headings[i]->style);
+    EXPECT(fabsf(headings[i]->style->text.size - expected_size[i]) < 0.1f);
+  }
+  // H1 bold (700), H2 semibold (600) with crisp 1px bottom divider and pb-2 (8px).
+  EXPECT_EQ(headings[0]->style->text.weight, 700);
+  EXPECT_EQ(headings[1]->style->text.weight, 600);
+  EXPECT(fabsf(headings[1]->style->layout.border[ui::SideBottom] - 1.0f) < 0.01f);
+  EXPECT(fabsf(headings[1]->style->layout.padding[ui::SideBottom].px - 8.0f) < 0.01f);
+  EXPECT_EQ(headings[2]->style->text.weight, 600);
+  EXPECT_EQ(headings[3]->style->text.weight, 600);
+  EXPECT_EQ(headings[4]->style->text.weight, 500);
+  EXPECT_EQ(headings[5]->style->text.weight, 600);
+
+  // Body paragraph: 14px text-sm with relaxed line height (~1.625) and inline code pill.
+  Element* pill = find_slot_el(box, "inline-code");
+  REQUIRE(pill);
+  REQUIRE(pill->style);
+  EXPECT(pill->rect.w() > 20.0f && pill->rect.h() > 10.0f);
+  EXPECT(fabsf(pill->style->radius[0] - 4.0f) < 0.1f);
+  Element* para = pill->parent;
+  REQUIRE(para && para->style);
+  EXPECT(fabsf(para->style->text.size - 14.0f) < 0.1f);
+  EXPECT(para->style->text.line_height_ratio >= 1.6f);
+
+  // Code block uses sharp 0px corners.
+  Element* code_block = find_slot_el(box, "code-block");
+  REQUIRE(code_block && code_block->style);
+  EXPECT_EQ(code_block->style->radius[0], 0.0f);
+
+  // Find bar and its input use flat sharp 0px corners.
+  f.s.key(Key::F, kMod);
+  Element* find_bar = f.s.get_by_test_id("editor-find");
+  Element* find_in = find_field(f.s);
+  REQUIRE(find_bar && find_in && find_bar->style && find_in->style);
+  EXPECT_EQ(find_bar->style->radius[0], 0.0f);
+  EXPECT_EQ(find_in->style->radius[0], 0.0f);
+  f.s.key(Key::Escape);
+
+  // Outline items use 12px sharp entries and active item highlights in primary-text.
+  Element* outline = f.s.get_by_test_id("editor-outline");
+  REQUIRE(outline);
+  Array<Element*> outline_btns = f.s.within(outline).get_all_by_role(Role::Button);
+  REQUIRE_EQ(outline_btns.len, 6u);
+  REQUIRE(outline_btns[0]->style);
+  EXPECT(fabsf(outline_btns[0]->style->text.size - 12.0f) < 0.1f);
+  EXPECT_EQ(outline_btns[0]->style->radius[0], 0.0f);
+}
+
+TEST(editor_app_aesthetics_link_hover_underline) {
+  ArenaScope scope(scratch());
+  TempDir dir("edlink16");
+  const Str path = dir.at("link.md");
+  REQUIRE(write_file(path, "Visit [Docs](https://example.com) today.\n"));
+  Fixture f(path);
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  // Locate the Text element displaying "Visit Docs today.".
+  Element* txt = nullptr;
+  auto find_text = [&](auto&& self, Element* e) -> void {
+    if (!e || txt) return;
+    if (e->tag == ui::Tag::Text && find(e->text, "Docs") >= 0) {
+      txt = e;
+      return;
+    }
+    for (Element* c = e->first; c; c = c->next) self(self, c);
+  };
+  find_text(find_text, box);
+  REQUIRE(txt);
+
+  auto link_underlined = [&]() {
+    ui::TextRuns* tr = txt->text_runs();
+    if (!tr) return false;
+    const text::ColorRun* runs = tr->data();
+    for (u32 i = 0; i < tr->len; ++i) {
+      if (runs[i].from <= 6u && runs[i].to >= 10u) return runs[i].underline != 0;
+    }
+    return false;
+  };
+
+  // At rest, link has primary-text color run and NO underline.
+  REQUIRE(txt->text_runs() && txt->text_runs()->len >= 1u);
+  EXPECT(!link_underlined());
+
+  // Hover directly over "Docs": underline activates.
+  const Rect r0 = f.app.ed.coords_at_pos(1 + 6);
+  const Rect r1 = f.app.ed.coords_at_pos(1 + 10);
+  const Rect view_box = ui::element_box(box, &f.s.doc).border;
+  const V2 on_link{view_box.x0 + (r0.x0 + r1.x0) * 0.5f, view_box.y0 + (r0.y0 + r0.y1) * 0.5f};
+  f.s.pointer_move(on_link);
+  EXPECT(link_underlined());
+
+  // Hover empty whitespace to the right of the line: underline clears.
+  const V2 empty_right{view_box.x1 - 20.0f, on_link.y};
+  f.s.pointer_move(empty_right);
+  EXPECT(!link_underlined());
+
+  // Hover link again, then move pointer completely out of the document: underline clears.
+  f.s.pointer_move(on_link);
+  EXPECT(link_underlined());
+  f.s.pointer_move({10.0f, 10.0f});
+  EXPECT(!link_underlined());
+}
 }  // namespace iw::test_editor_app

@@ -1,0 +1,723 @@
+#pragma once
+// Presses and drags in an editor's view, and the position at a point (EditorHandle::pos_at_point).
+//
+// The point. A press goes down the layout: the row at its height (the list's offsets), then in a
+// container the child whose box starts above it (a binary search over the children's tops; in the
+// gap between two, the nearer), down to a textblock or a block atom. In a textblock it takes the
+// visual line nearest the point and the stop nearest its x on that line (editor_stop_near), so a
+// press right of a line or in a list's indentation lands at the line's end or start, and one below
+// the last row on the last line. Without chips, a binary search over the lines' tops finds that
+// line and only it is read (EditorStats::line_scans 1 in a 2,000-line code block). A point above
+// or below the view counts at its edge.
+// EditorStats::hit_visits counts the boxes looked at: 13 for a press in a list of 2,000 items (the
+// row, 11 items and the item's paragraph).
+//
+// Units. A press selects a stop, a double click a word (or a chip), a triple click the textblock; a
+// press on a chip or a block atom selects it as a node. Shift extends the selection from its anchor
+// (a node selection's node) by the press's unit. A drag extends from the range the press selected
+// to the unit under the pointer, covering both: back over the pressed word, the word stays
+// selected. A range ending at a block atom covers it ("Above", a rule, "Below": a drag from "Above"
+// into "Below" selects the rule too).
+//
+// Drags. The root takes the pointer's capture, so moves outside the view come to it. While the
+// pointer is above or below the view, an interval timer (16 ms) scrolls the list by half the
+// distance past its edge, at least a px and at most two lines a step, and the selection follows
+// after the next layout. A touch press puts the caret and does not drag.
+//
+// Stale layout. A press while an edit waits for its layout (or behind waiting input) waits in the
+// input ring with its point in the list's content (EditorInput::press) and replays after the next
+// layout, in order with the keys. A drag's move waits for the layout too; a change of the document
+// during a drag ends it.
+//
+// Hooks. A press of any button goes to the plugins' pointer_down hooks first (editor_hooks.h), with
+// the stop under it, the chip or leaf block there and the point in its box; a press a hook takes,
+// or whose hooks changed the document, moves no caret and starts no drag.
+#include "rich_editor_view.h"
+#include "model/caret.h"
+#include "model/selection.h"
+#include "ui/events.h"
+
+namespace iw::editor::detail {
+
+// ---- The point
+
+// The part of the view that shows rows (the list's scrollport, within the clips over it and the
+// window) and how far p is past it vertically (negative above, positive below); p moves into it.
+// False when the view shows no rows.
+inline bool editor_clamp_point(EditorCore* c, V2* p, f32* over) {
+  ui::Document* doc = c->ui ? c->ui->document() : nullptr;
+  ui::Element* scroller = c->layout.alive() ? c->layout.scroller() : nullptr;
+  if (!doc || !scroller) return false;
+  const ui::ElementBox b = ui::element_box(scroller, doc);
+  const Rect r = intersect(intersect(b.padding, b.clip), Rect{0, 0, doc->viewport.x, doc->viewport.y});
+  if (r.x1 - r.x0 < 1 || r.y1 - r.y0 < 1) return false;
+  *over = p->y < r.y0 ? p->y - r.y0 : p->y > r.y1 ? p->y - r.y1 : 0;
+  p->x = clamp(p->x, r.x0 + 0.5f, r.x1 - 0.5f);
+  p->y = clamp(p->y, r.y0 + 0.5f, r.y1 - 0.5f);
+  return true;
+}
+
+// Window y as an offset in the list's content (row_offset's), from the first rendered row.
+inline bool editor_content_y(EditorCore* c, f32 wy, f64* y) {
+  const ui::VirtualListHandle& l = c->layout;
+  ui::Document* doc = c->ui ? c->ui->document() : nullptr;
+  const ui::IndexRange rows = l.alive() ? l.rendered() : ui::IndexRange{};
+  ui::Element* row = doc && !rows.empty() ? l.row_element(rows.start) : nullptr;
+  if (!row) return false;
+  *y = l.row_offset(rows.start) + (f64)(wy - ui::element_box(row, doc).border.y0);
+  return true;
+}
+
+// The element showing child i of the container slot b shows, and its slot: null when its owner is
+// not mounted.
+inline ui::Element* editor_child_element(EditorCore* c, const EditorBlockSlot& b, u32 i, u32* slot) {
+  ++c->stats.hit_visits;
+  const u32* s = c->slot_of_key.find(b.shown.keys[i]);
+  if (!s || !c->slots[*s].live) return nullptr;
+  *slot = *s;
+  return c->slots[*s].element.get();
+}
+
+// Element e's border rect in ancestor's border-box coordinates. Zero loop iterations for direct
+// children; handles containers that wrap children inside a layout flex column (callout, toggle, list).
+inline Rect editor_rect_in(const ui::Element* e, const ui::Element* ancestor) {
+  Rect r = e->rect;
+  for (const ui::Element* p = e->parent; p && p != ancestor; p = p->parent) {
+    r.x0 += p->rect.x0;
+    r.y0 += p->rect.y0;
+    r.x1 += p->rect.x0;
+    r.y1 += p->rect.y0;
+  }
+  return r;
+}
+
+// What a press at window point p hits in row `index`: down the nested blocks at its height to a
+// textblock or a leaf block. False when an owner on the way does not show the document yet.
+inline bool editor_hit_row(EditorCore* c, u32 index, V2 p, EditorHit* out) {
+  ++c->stats.hit_visits;
+  ui::Document* doc = c->ui->document();
+  const model::Node* d = c->view.state->doc.get();
+  if (index >= (u32)d->child_count()) return false;
+  const u32* found = c->slot_of_key.find(c->keys[index]);
+  if (!found || !c->slots[*found].live) return false;
+  u32 slot = *found;
+  const model::Node* node = d->child((i32)index);
+  ui::Element* el = c->slots[slot].element.get();
+  if (!el || c->slots[slot].shown.node.get() != node) return false;
+  const Rect box = ui::element_box(el, doc).border;
+  // The point in the current block's box (child rects are in their parent's).
+  f32 x = p.x - box.x0, y = p.y - box.y0, h = box.y1 - box.y0;
+  i32 before = d->content().offset_at((i32)index);  // the position before node
+  while (!node->is_textblock() && !node->is_leaf()) {
+    const EditorBlockSlot& b = c->slots[slot];
+    const u32 n = (u32)node->child_count();
+    if (!n || b.shown.keys.len != n) return false;
+    // A binary search over the children's tops: above, the last child whose box starts above the
+    // point; below, the one after it.
+    u32 lo = 0, hi = n, i = 0, s = 0, above_slot = 0, below_slot = 0;
+    ui::Element *above = nullptr, *below = nullptr;
+    Rect above_r{}, below_r{};
+    while (lo < hi) {
+      const u32 mid = (lo + hi) / 2;
+      ui::Element* e = editor_child_element(c, b, mid, &s);
+      if (!e) return false;
+      const Rect r = editor_rect_in(e, el);
+      if (r.y0 > y) {
+        hi = mid;
+        below = e;
+        below_slot = s;
+        below_r = r;
+      } else {
+        lo = mid + 1;
+        above = e;
+        above_slot = s;
+        above_r = r;
+        i = mid;
+      }
+    }
+    // Above the first child: the first; in the gap between two: the nearer.
+    ui::Element* e = above;
+    u32 child_slot = above_slot;
+    Rect er = above_r;
+    if (!above || (below && y > above_r.y1 && below_r.y0 - y < y - above_r.y1)) {
+      e = below;
+      child_slot = below_slot;
+      er = below_r;
+      i = lo;
+    }
+    const model::Node* child = node->child((i32)i);
+    if (c->slots[child_slot].shown.node.get() != child) return false;
+    before += 1 + node->content().offset_at((i32)i);
+    x -= er.x0;
+    y -= er.y0;
+    h = er.y1 - er.y0;
+    node = child;
+    slot = child_slot;
+    el = e;
+  }
+  *out = {};
+  out->block = before;
+  out->local = {x, y};
+  if (node->is_leaf()) {
+    const i32 after = before + node->node_size();
+    out->pos = y < h * 0.5f ? before : after;
+    out->under = before;
+    if (model::node_selectable(node)) {
+      out->node = before;
+      out->node_end = after;
+    }
+    return true;
+  }
+  const i32 start = before + 1;
+  const EditorLineWant at_y[] = {{.by_y = true, .y = y}};
+  if (!editor_line_items(c, slot, start, {at_y, 1})) return false;
+  u32 line = 0;
+  f32 best = 1e30f;
+  for (const EditorLineItem& it : c->items) {
+    const f32 dy = y < it.y0 ? it.y0 - y : y > it.y1 ? y - it.y1 : 0;
+    if (dy < best) {
+      best = dy;
+      line = it.group;
+    }
+  }
+  bool upstream = false;
+  const i32 target = editor_stop_near(c, line, x, &upstream);
+  if (target < 0) return false;
+  const model::ResolvedPos head = model::snap_caret(model::resolve(d, target), -1);
+  out->pos = head.pos;
+  out->upstream = upstream && head.pos == target;
+  out->text = true;
+  for (const EditorLineItem& it : c->items) {
+    if (!it.chip || x < it.x0 || x > it.x1 || y < it.y0 || y > it.y1) continue;
+    out->under = it.from;
+    out->local = {x - it.x0, y - it.y0};
+    const model::Node* chip = node->node_at(it.from - start);
+    if (chip && model::node_selectable(chip)) {
+      out->node = it.from;
+      out->node_end = it.to;
+    }
+    break;
+  }
+  return true;
+}
+
+// What a press at (x, y) hits: x in the view's box, y in the list's content (above the first row:
+// the first row; below the last: the last). False when the row there is not rendered or its owners
+// do not show the document yet.
+inline bool editor_hit_content(EditorCore* c, f64 y, f32 x, EditorHit* out) {
+  const ui::VirtualListHandle& l = c->layout;
+  ui::Document* doc = c->ui ? c->ui->document() : nullptr;
+  ui::Element* root = c->root.get();
+  if (!doc || !root || !l.alive() || !c->view.state || !c->keys.len) return false;
+  const u32 index = min(l.index_at(max(0.0, y)), c->keys.len - 1);
+  ui::Element* row = l.row_element(index);
+  if (!row) return false;
+  const V2 p = {ui::element_box(root, doc).border.x0 + x, ui::element_box(row, doc).border.y0 + (f32)(y - l.row_offset(index))};
+  return editor_hit_row(c, index, p, out);
+}
+
+// What a press at window point p (in the view's rows) hits.
+inline bool editor_hit(EditorCore* c, V2 p, EditorHit* out) {
+  ui::Element* root = c->root.get();
+  f64 y = 0;
+  if (!root || !editor_content_y(c, p.y, &y)) return false;
+  return editor_hit_content(c, y, p.x - ui::element_box(root, c->ui->document()).border.x0, out);
+}
+
+// ---- Selections
+
+// pos when it is in inline content, else the nearest text position towards dir (the other way when
+// there is none): a range's end there covers a block atom next to it.
+inline model::ResolvedPos editor_text_edge(const model::Node* d, i32 pos, i32 dir) {
+  const model::ResolvedPos rp = model::resolve(d, pos);
+  if (rp.parent()->inline_content()) return rp;
+  model::Selection s = model::find_selection_from(rp, dir, true);
+  if (!s) s = model::find_selection_from(rp, -dir, true);
+  return s ? s.head_pos() : rp;
+}
+
+// The range a press's unit covers at hit, [a, b]: a node under the point (a double click's, or any
+// press's on a block atom), the word or the textblock, or the stop.
+inline void editor_unit_range(const model::Node* d, const EditorHit& hit, u8 unit, i32* a, i32* b) {
+  if (hit.node >= 0 && (unit == 1 || !hit.text)) {
+    *a = hit.node;
+    *b = hit.node_end;
+    return;
+  }
+  if (!hit.text || unit == 0) {
+    *a = *b = hit.pos;
+    return;
+  }
+  const model::ResolvedPos rp = model::resolve(d, hit.pos);
+  if (unit == 1) {
+    model::word_range_at(rp, a, b);
+  } else {
+    *a = rp.start();
+    *b = rp.end();
+  }
+}
+
+// A drag's or a Shift press's selection: the range [from, to] the press selected (node: its node,
+// or -1) and the unit at hit, covered both; the node again when the pointer is back on it.
+inline model::Selection editor_extend(const model::Node* d, const EditorHit& hit, u8 unit, i32 from, i32 to, i32 node) {
+  if (node >= 0 && hit.node == node) return model::node_selection(d, node);
+  i32 a = 0, b = 0;
+  editor_unit_range(d, hit, unit, &a, &b);
+  if (a < from) return model::text_between(editor_text_edge(d, to, 1), editor_text_edge(d, a, -1));
+  return model::text_between(editor_text_edge(d, from, -1), editor_text_edge(d, max(b, to), 1));
+}
+
+// The selection a press with `unit` makes at hit, and the range it selects ([from, to]; node: the
+// selected node, or -1).
+inline model::Selection editor_press_selection(const model::Node* d, const EditorHit& hit, u8 unit, i32* from, i32* to,
+                                               i32* node) {
+  *node = -1;
+  if (hit.node >= 0 && (unit == 0 || !hit.text)) {
+    *from = *node = hit.node;
+    *to = hit.node_end;
+    return model::node_selection(d, hit.node);
+  }
+  if (!hit.text) {
+    const model::Selection s = model::selection_near(model::resolve(d, hit.pos), hit.pos > hit.block ? 1 : -1);
+    if (s) {
+      *from = s.from();
+      *to = s.to();
+      if (s.is_node()) *node = *from;
+    }
+    return s;
+  }
+  i32 a = 0, b = 0;
+  editor_unit_range(d, hit, unit, &a, &b);
+  *from = a;
+  *to = b;
+  if (a == b) return model::text_selection(model::resolve(d, a));
+  return model::text_between(model::resolve(d, a), model::resolve(d, b));
+}
+
+// Puts a press's or a drag's selection: a transaction when it changed (the head keeps the affinity
+// the point gave it), else the caret's affinity, shown and blinking from now.
+inline void editor_select(EditorCore* c, const model::Selection& next, const EditorHit& hit, u64 time_ns) {
+  if (!next) return;
+  const bool upstream = hit.upstream && next.head() == hit.pos;
+  const model::StateRef keep = c->view.state;
+  if (next.eq(keep->selection)) {
+    if (next.cursor() && upstream != c->head_upstream) {
+      c->head_upstream = upstream;
+      editor_tick(c->placer);
+    }
+    editor_blink_restart(c);
+    editor_caret_show(c);
+    return;
+  }
+  c->pred_set = true;
+  c->pred_pos = next.head();
+  c->pred_upstream = upstream;
+  c->goal_next_set = false;
+  EditorEventScope time(c, time_ns);
+  EditorModelScope scope(c);
+  model::Transaction tr = keep->tr();
+  tr.set_selection(next);
+  tr.set_meta_ptr(&model::kMetaUiEvent, "pointer");
+  editor_dispatch(c, tr, c->site);
+}
+
+// Offers a press at hit to the plugins' pointer_down hooks in priority order (editor_hooks.h): true
+// when one took it. Its transactions carry the press's time; once one changed the document, the
+// later hooks do not get the press.
+inline bool editor_press_hooks(EditorCore* c, const EditorHit& hit, u8 clicks, platform::MouseButton button, u8 mods,
+                               u64 time_ns) {
+  const model::StateRef keep = c->view.state;  // the press's nodes, through the hooks' dispatches
+  const EditorPress press{.pos = hit.pos,
+                          .node_pos = hit.under,
+                          .node = keep->doc->node_at(hit.under >= 0 ? hit.under : hit.block),
+                          .local = hit.local,
+                          .clicks = clicks,
+                          .button = button,
+                          .mods = mods};
+  const u64 doc_changes = c->doc_changes;
+  EditorEventScope time(c, time_ns);
+  EditorModelScope scope(c);
+  for (u32 i = 0; i < c->pointers.len && c->doc_changes == doc_changes; ++i)
+    if (c->pointers[i]->pointer_down(&c->view, press)) return true;
+  return false;
+}
+
+// A press at hit, live or replayed: the plugins' pointer_down hooks first, then a primary press's
+// selection; the latest press sets the range its drag keeps. A press a hook took, or whose hooks
+// changed the document (its positions are stale), selects nothing and ends its drag.
+inline void editor_press_at(EditorCore* c, const EditorHit& hit, u8 clicks, platform::MouseButton button, u8 mods, u64 time_ns,
+                            u32 serial) {
+  const u64 doc_changes = c->doc_changes;
+  const bool taken = c->pointers.len && editor_press_hooks(c, hit, clicks, button, mods, time_ns);
+  if (button != platform::MouseButton::Left) return;
+  if (taken || c->doc_changes != doc_changes) {
+    if (serial == c->drag.serial) editor_drag_end(c);
+    return;
+  }
+  const model::Node* d = c->view.state->doc.get();
+  const u8 unit = clicks >= 3 ? 2 : clicks == 2 ? 1 : 0;
+  i32 from = -1, to = -1, node = -1;
+  model::Selection next;
+  if (mods & platform::ModShift) {
+    const model::Selection& main = c->view.state->selection.main();
+    if (main.is_node()) {
+      from = node = main.from();
+      to = main.to();
+    } else {
+      from = to = main.anchor();
+    }
+    next = editor_extend(d, hit, unit, from, to, node);
+  } else {
+    next = editor_press_selection(d, hit, unit, &from, &to, &node);
+  }
+  EditorDrag& g = c->drag;
+  if (serial == g.serial) {
+    g.unit = unit;
+    g.from = from;
+    g.to = to;
+    g.node = node;
+    g.doc_changes = c->doc_changes;
+  }
+  c->goal_set = false;  // a press that keeps the selection drops the goal x too
+  editor_select(c, next, hit, time_ns);
+}
+
+inline void editor_press_replay(EditorCore* c, const EditorInput& in) {
+  EditorHit hit;
+  bool found = false;
+  {
+    EditorViewScope scope(c);
+    found = editor_hit_content(c, in.y, in.x, &hit);
+  }
+  if (found) editor_press_at(c, hit, in.clicks, in.button, in.mods, in.time, in.serial);
+  else if (in.button == platform::MouseButton::Left && in.serial == c->drag.serial) editor_drag_end(c);
+}
+
+// ---- Drags
+
+inline void editor_autoscroll_stop(EditorCore* c) {
+  if (c->drag.armed && c->ui) c->ui->clear_timer(c->drag.timer);
+  c->drag.armed = false;
+  c->drag.timer = {};
+}
+
+// The drag stops following the pointer. A move waiting for the layout still lands (the release's).
+inline void editor_drag_end(EditorCore* c) {
+  c->drag.active = false;
+  editor_autoscroll_stop(c);
+}
+
+// The drag's range is set and the layout shows the state: a move can extend the selection.
+inline bool editor_drag_ready(const EditorCore* c) {
+  return c->drag.from >= 0 && !c->page.active && c->ring_next >= c->ring.len && editor_laid(c);
+}
+
+// Extends the selection from the press's range to the unit under the pointer. False when the
+// layout cannot say yet; a change of the document since the press ends the drag.
+inline bool editor_drag_extend(EditorCore* c) {
+  EditorDrag& g = c->drag;
+  if (!c->view.state) return true;
+  if (g.doc_changes != c->doc_changes) {
+    editor_drag_end(c);
+    g.pending = false;
+    return true;
+  }
+  V2 p = g.pos;
+  f32 over = 0;
+  EditorHit hit;
+  bool found = false;
+  {
+    EditorViewScope scope(c);
+    found = editor_clamp_point(c, &p, &over) && editor_hit(c, p, &hit);
+  }
+  if (!found) return false;
+  editor_select(c, editor_extend(c->view.state->doc.get(), hit, g.unit, g.from, g.to, g.node), hit, g.time);
+  return true;
+}
+
+// A step of the autoscroll: half the distance past the view's edge, at least a px and at most two
+// lines (the head's, else 24 px). It stops when the pointer is back over the rows, the drag ended
+// or the list scrolls no further.
+inline void editor_autoscroll_tick(EditorCore* c) {
+  EditorDrag& g = c->drag;
+  const ui::VirtualListHandle& l = c->layout;
+  V2 p = g.pos;
+  f32 over = 0;
+  if (!g.active || !c->ui || !l.alive() || !editor_clamp_point(c, &p, &over) || over == 0) {
+    editor_autoscroll_stop(c);
+    return;
+  }
+  const f32 line = c->head_slot != kEditorNoSlot && c->head_mark.y1 > c->head_mark.y0 ? c->head_mark.y1 - c->head_mark.y0 : 24;
+  const f32 step = min(max(fabsf(over) * 0.5f, 1.0f), 2 * line);
+  const f64 offset = l.scroll_offset();
+  l.scroll_by(over < 0 ? -step : step);
+  if (l.scroll_offset() == offset) {
+    editor_autoscroll_stop(c);
+    return;
+  }
+  g.pending = true;
+  g.retries = 0;
+  g.time = c->ui->now();
+  editor_tick(c->placer);
+}
+
+// Starts the autoscroll while the dragging pointer is above or below the rows.
+inline void editor_autoscroll(EditorCore* c) {
+  EditorDrag& g = c->drag;
+  V2 p = g.pos;
+  f32 over = 0;
+  if (!g.active || g.armed || !c->ui || !editor_clamp_point(c, &p, &over) || over == 0) return;
+  const ui::Ref<EditorCore> self = c->self;
+  g.timer = c->ui->set_interval(
+      [self] {
+        if (EditorCore* core = self.ptr()) editor_autoscroll_tick(core);
+      },
+      16);
+  g.armed = true;
+}
+
+// A press in the view (its PointerDown, bubbling to the root): for a primary press the
+// composition's commit first, then the plugins' pointer_down hooks, then for a primary press the
+// selection at the point and a drag following the pointer (not a touch's). A press of another
+// button reaches only the hooks.
+inline void editor_press(EditorCore* c, ui::Event& e) {
+  ui::Document* doc = c->ui ? c->ui->document() : nullptr;
+  ui::Element* root = c->root.get();
+  const bool primary = e.button == platform::MouseButton::Left;
+  if (!doc || !root || !c->view.state || e.prevented || (!primary && !c->pointers.len)) return;
+  EditorDrag& g = c->drag;
+  u32 serial = 0;
+  if (primary) {
+    c->ime.commit();  // the composition goes in before the press moves the caret
+    editor_drag_end(c);
+    const bool touch = e.pointer.type == platform::PointerType::Touch;
+    if (!touch) ui::set_pointer_capture(doc, root, e.pointer.id);
+    g.active = !touch;
+    g.pending = false;
+    serial = ++g.serial;
+    g.pointer = e.pointer.id;
+    g.from = g.to = g.node = -1;
+    g.time = e.time;
+    g.pos = e.pos;
+  }
+  V2 p = e.pos;
+  f32 over = 0;
+  EditorHit hit;
+  bool found = false;
+  {
+    EditorViewScope scope(c);
+    if (!editor_clamp_point(c, &p, &over)) {
+      found = false;
+    } else if (editor_can_wait(c) && (c->ring_next < c->ring.len || c->page.active || !editor_laid(c))) {
+      f64 y = 0;
+      if (editor_content_y(c, p.y, &y)) {
+        c->ring.push({.time = e.time,
+                      .mods = e.mods,
+                      .press = true,
+                      .clicks = e.clicks,
+                      .button = e.button,
+                      .serial = serial,
+                      .x = p.x - ui::element_box(root, doc).border.x0,
+                      .y = y});
+        return;
+      }
+    } else {
+      found = editor_hit(c, p, &hit);
+    }
+  }
+  if (found) editor_press_at(c, hit, e.clicks, e.button, e.mods, e.time, serial);
+  else if (primary) editor_drag_end(c);
+}
+
+// A move of the dragging pointer: the selection follows it (after the layout when it is stale), and
+// the list scrolls while it is above or below the rows.
+inline void editor_drag_move(EditorCore* c, ui::Event& e) {
+  EditorDrag& g = c->drag;
+  if (!g.active || e.pointer.id != g.pointer) return;
+  g.pos = e.pos;
+  g.time = e.time;
+  if (!editor_drag_ready(c) || !editor_drag_extend(c)) {
+    g.pending = true;
+    g.retries = 0;
+    editor_tick(c->placer);
+  }
+  editor_autoscroll(c);
+}
+
+// After the placer ran: a move or a scroll waiting for the layout extends the selection (after the
+// release too), with up to three more placer runs while the rows there render.
+inline void editor_drag_placed(EditorCore* c) {
+  EditorDrag& g = c->drag;
+  if (!g.pending || c->page.active || c->ring_next < c->ring.len || !editor_laid(c)) return;
+  g.pending = false;
+  if (g.from >= 0 && !editor_drag_extend(c) && g.retries++ < 3) {
+    g.pending = true;
+    editor_tick(c->placer);
+  }
+}
+
+// ---- The position at a point
+
+// EditorHandle::pos_at_point: p in the view's box.
+inline i32 editor_pos_at_point(EditorCore* c, V2 p) {
+  ui::Document* doc = c->ui ? c->ui->document() : nullptr;
+  ui::Element* root = c->root.get();
+  if (!doc || !root || !c->view.state || !editor_laid(c)) return -1;
+  const Rect box = ui::element_box(root, doc).border;
+  V2 w = {box.x0 + p.x, box.y0 + p.y};
+  if (w.x < box.x0 || w.x >= box.x1 || w.y < box.y0 || w.y >= box.y1) return -1;
+  f32 over = 0;
+  EditorHit hit;
+  {
+    EditorViewScope scope(c);
+    if (!editor_clamp_point(c, &w, &over) || !editor_hit(c, w, &hit)) return -1;
+  }
+  i32 from = 0, to = 0, node = -1;
+  const model::Selection s = editor_press_selection(c->view.state->doc.get(), hit, 0, &from, &to, &node);
+  if (!s) return -1;
+  return s.is_node() ? s.from() : s.head();
+}
+
+// ---- Link hover underline
+
+inline void editor_hover_set(EditorCore* c, u32 slot, i32 from, i32 to) {
+  if (c->hover_link_slot == slot && c->hover_link_from == from && c->hover_link_to == to) return;
+  const u32 old_slot = c->hover_link_slot;
+  c->hover_link_slot = slot;
+  c->hover_link_from = from;
+  c->hover_link_to = to;
+  if (old_slot != kEditorNoSlot && old_slot < c->slots.len && c->slots[old_slot].live)
+    editor_tick(c->slots[old_slot].tick);
+  if (slot != kEditorNoSlot && slot != old_slot && slot < c->slots.len && c->slots[slot].live)
+    editor_tick(c->slots[slot].tick);
+}
+
+inline void editor_hover_clear(EditorCore* c) { editor_hover_set(c, kEditorNoSlot, -1, -1); }
+
+// Tracks whether the pointer lies directly over a link-marked text span so links underline on hover.
+inline void editor_hover_move(EditorCore* c, ui::Event& e) {
+  ui::Document* doc = c->ui ? c->ui->document() : nullptr;
+  ui::Element* root = c->root.get();
+  if (!doc || !doc->runtime || !root || !c->view.state || !editor_laid(c)) {
+    editor_hover_clear(c);
+    return;
+  }
+  const ui::VirtualListHandle& l = c->layout;
+  if (!l.alive() || !c->keys.len) {
+    editor_hover_clear(c);
+    return;
+  }
+  const Rect box = ui::element_box(root, doc).border;
+  if (e.pos.x < box.x0 || e.pos.x >= box.x1 || e.pos.y < box.y0 || e.pos.y >= box.y1) {
+    editor_hover_clear(c);
+    return;
+  }
+  f64 cy = 0;
+  if (!editor_content_y(c, e.pos.y, &cy) || cy < 0.0) {
+    editor_hover_clear(c);
+    return;
+  }
+  const u32 index = min(l.index_at(cy), c->keys.len - 1);
+  ui::Element* row = l.row_element(index);
+  if (!row) {
+    editor_hover_clear(c);
+    return;
+  }
+  const Rect rbox = ui::element_box(row, doc).border;
+  if (e.pos.y < rbox.y0 || e.pos.y > rbox.y1) {
+    editor_hover_clear(c);
+    return;
+  }
+  EditorHit hit;
+  bool found = false;
+  {
+    EditorViewScope scope(c);
+    found = editor_hit_row(c, index, e.pos, &hit);
+  }
+  if (!found || !hit.text || hit.pos < 0) {
+    editor_hover_clear(c);
+    return;
+  }
+  i32 start = 0;
+  const u32 slot = editor_owner_at(c, hit.pos, &start);
+  if (slot == kEditorNoSlot || !c->slots[slot].live) {
+    editor_hover_clear(c);
+    return;
+  }
+  ui::Element* owner = c->slots[slot].element.get();
+  const model::Node* block = c->slots[slot].shown.node.get();
+  if (!owner || !block || !block->is_textblock() || block->type->code) {
+    editor_hover_clear(c);
+    return;
+  }
+  bool any_link = false;
+  block->for_each([&](const model::Node* child, i32, i32) {
+    if (!any_link && child->is_text() && editor_has_mark_named(child->marks, "link")) any_link = true;
+  });
+  if (!any_link) {
+    editor_hover_clear(c);
+    return;
+  }
+  const f32 lx = hit.local.x, ly = hit.local.y;
+  ui::Element* scan = owner->first;
+  auto next_text = [&]() -> ui::Element* {
+    while (scan) {
+      ui::Element* ch = scan;
+      scan = scan->next;
+      if (ch->tag == ui::Tag::Text) return ch;
+    }
+    return nullptr;
+  };
+  ui::Element* kid = next_text();
+  u32 seg_byte = 0;
+  bool in_link = false;
+  u32 link_seg_from = 0;
+  i32 link_off_from = -1, link_off_to = -1;
+  u32 hit_slot = kEditorNoSlot;
+  i32 hit_from = -1, hit_to = -1;
+  Array<Rect>& tmp = c->sel_rects;
+  auto test_link = [&](ui::Element* el, u32 sfrom, u32 sto, i32 ofrom, i32 oto) {
+    if (hit_slot != kEditorNoSlot || !el || sfrom >= sto) return;
+    const text::TextLayout* t = doc->runtime->text_of(el);
+    if (!t) return;
+    tmp.clear();
+    text::text_selection_rects(t, sfrom, sto, &tmp);
+    for (const Rect& r : tmp) {
+      if (lx >= el->rect.x0 + r.x0 && lx <= el->rect.x0 + r.x1 && ly >= el->rect.y0 + r.y0 &&
+          ly <= el->rect.y0 + r.y1) {
+        hit_slot = slot;
+        hit_from = ofrom;
+        hit_to = oto;
+        break;
+      }
+    }
+    tmp.clear();
+  };
+  block->for_each([&](const model::Node* child, i32 offset, i32) {
+    if (editor_texty(child)) {
+      const u32 len = child->is_text() ? (u32)child->text().len() : 1u;
+      const bool link = child->is_text() && editor_has_mark_named(child->marks, "link");
+      if (link && !in_link) {
+        in_link = true;
+        link_seg_from = seg_byte;
+        link_off_from = offset;
+      } else if (!link && in_link) {
+        test_link(kid, link_seg_from, seg_byte, link_off_from, link_off_to);
+        in_link = false;
+      }
+      if (link) link_off_to = offset + child->node_size();
+      seg_byte += len;
+      return;
+    }
+    if (in_link) {
+      test_link(kid, link_seg_from, seg_byte, link_off_from, link_off_to);
+      in_link = false;
+    }
+    seg_byte = 0;
+    kid = next_text();
+  });
+  if (in_link) test_link(kid, link_seg_from, seg_byte, link_off_from, link_off_to);
+  editor_hover_set(c, hit_slot, hit_from, hit_to);
+}
+
+}  // namespace iw::editor::detail

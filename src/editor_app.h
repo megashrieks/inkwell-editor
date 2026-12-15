@@ -277,26 +277,26 @@ inline Node* MenuList(Ui& ui, const MenuListProps& p) {
         String label;
         for (usize i = 0; i < rcount; ++i) {
           recent_menu_label(app->settings.recent, i, label);
-          rkids[rk++] = ui.c(MenubarItem,
-                             MenuItemProps{.disabled = busy,
-                                           .on_select =
-                                               [app, i](Event&) {
-                                                 app->picked = true;
-                                                 open_recent(app, i);
-                                               }},
-                             ui.str(label.str()));
+          rkids[rk++] = MenubarItem(ui,
+                                    MenuItemProps{.disabled = busy,
+                                                  .on_select =
+                                                      [app, i](Event&) {
+                                                        app->picked = true;
+                                                        open_recent(app, i);
+                                                      }},
+                                    ui.str(label.str()));
         }
         rkids[rk++] = MenubarSeparator(ui, {});
-        rkids[rk++] = ui.c(MenubarItem,
-                           MenuItemProps{.on_select =
-                                             [app](Event&) {
-                                               app->picked = true;
-                                               clear_recent_files(app);
-                                             }},
-                           "Clear Recent");
-        kids[count++] = ui.c(MenubarSub, MenuSubProps{},
-                             ui.c(MenubarSubTrigger, MenuSubTriggerProps{.disabled = busy}, "Open Recent"),
-                             ui.c(MenubarSubContent, MenuSubContentProps{}, Slice<Node*>{rkids, rk}));
+        rkids[rk++] = MenubarItem(ui,
+                                  MenuItemProps{.on_select =
+                                                    [app](Event&) {
+                                                      app->picked = true;
+                                                      clear_recent_files(app);
+                                                    }},
+                                  "Clear Recent");
+        kids[count++] = MenubarSub(ui, MenuSubProps{},
+                                   MenubarSubTrigger(ui, MenuSubTriggerProps{.disabled = busy}, "Open Recent"),
+                                   MenubarSubContent(ui, MenuSubContentProps{}, Slice<Node*>{rkids, rk}));
       }
       kids[count++] = MenubarSeparator(ui, {});
     }
@@ -311,31 +311,31 @@ inline Node* MenuList(Ui& ui, const MenuListProps& p) {
       keys = MenubarShortcut(ui, {}, ui.str(text.str()));
     }
     const MenuEntry* entry = &e;
-    kids[count++] = ui.c(MenubarItem,
-                         MenuItemProps{.disabled = !can,
-                                       .on_select =
-                                           [app, entry](Event&) {
-                                             const u32 before_find = app->find_focus;
-                                             app->picked = true;
-                                             run_entry(app, *entry);
-                                             app->picked_keep_focus = app->find_focus != before_find;
-                                           }},
-                         cstr(e.label), keys);
+    kids[count++] = MenubarItem(ui,
+                                MenuItemProps{.disabled = !can,
+                                              .on_select =
+                                                  [app, entry](Event&) {
+                                                    const u32 before_find = app->find_focus;
+                                                    app->picked = true;
+                                                    run_entry(app, *entry);
+                                                    app->picked_keep_focus = app->find_focus != before_find;
+                                                  }},
+                                cstr(e.label), keys);
   }
   if (p.menu == kFileMenuIndex) {
     const bool export_disabled = file_busy(app) || app->exporting > 0;
     kids[count++] = MenubarSeparator(ui, {});
-    kids[count++] = ui.c(MenubarSub, MenuSubProps{},
-                         ui.c(MenubarSubTrigger, MenuSubTriggerProps{.disabled = export_disabled}, "Export"),
-                         ui.c(MenubarSubContent, MenuSubContentProps{},
-                              ui.c(MenubarItem,
-                                   MenuItemProps{.disabled = export_disabled,
-                                                 .on_select =
-                                                     [app](Event&) {
-                                                       app->picked = true;
-                                                       export_html_dialog(app);
-                                                     }},
-                                   "HTML...")));
+    kids[count++] = MenubarSub(ui, MenuSubProps{},
+                               MenubarSubTrigger(ui, MenuSubTriggerProps{.disabled = export_disabled}, "Export"),
+                               MenubarSubContent(ui, MenuSubContentProps{},
+                                                 MenubarItem(ui,
+                                                             MenuItemProps{.disabled = export_disabled,
+                                                                           .on_select =
+                                                                               [app](Event&) {
+                                                                                 app->picked = true;
+                                                                                 export_html_dialog(app);
+                                                                               }},
+                                                             "HTML...")));
   }
   return ui.fragment(Slice<Node*>{kids, count});
 }
@@ -413,49 +413,55 @@ inline Node* status_line(Ui& ui, App* app, bool dirty) {
 // Unsaved changes: Save, Don't Save or Cancel, before the window closes, a new document or another file.
 inline Node* ask_dialog(Ui& ui, App* app, Document* doc) {
   const Str name = name_of(app);
-  return ui.c(AlertDialog,
-              AlertDialogProps{.open = app->ask != Then::None,
-                               .on_open_change =
-                                   [app](bool open) {
-                                     if (!open) ask_cancel(app);
-                                   }},
-              ui.c(AlertDialogContent,
-                   AlertDialogContentProps{.on_close_auto_focus =
-                                               [app, doc](Event& e) {
-                                                 e.prevent_default();
-                                                 // Save may have opened the drop prompt, which has it.
-                                                 if (!app->drop_open) focus_document(app, doc, last_input_keyboard(doc));
-                                               }},
-                   AlertDialogHeader(ui, {}, ui.c(AlertDialogTitle, DialogTextProps{}, ui.fmt("Save changes to %.*s?", (int)name.len(), name.ptr)),
-                                     ui.c(AlertDialogDescription, DialogTextProps{}, "Your changes are lost if you don't save them.")),
-                   AlertDialogFooter(ui, {}, ui.c(AlertDialogCancel, AlertDialogCancelProps{}, "Cancel"),
-                                     ui.c(AlertDialogAction,
-                                          AlertDialogActionProps{.variant = ButtonVariant::Outline,
-                                                                 .on_click = [app](Event&) { ask_discard(app); }},
-                                          "Don't Save"),
-                                     ui.c(AlertDialogAction, AlertDialogActionProps{.on_click = [app](Event&) { ask_save(app); }},
-                                          "Save"))));
+  return AlertDialog(ui,
+                     AlertDialogProps{.open = app->ask != Then::None,
+                                      .on_open_change =
+                                          [app](bool open) {
+                                            if (!open) ask_cancel(app);
+                                          }},
+                     AlertDialogContent(
+                         ui,
+                         AlertDialogContentProps{.on_close_auto_focus =
+                                                     [app, doc](Event& e) {
+                                                       e.prevent_default();
+                                                       // Save may have opened the drop prompt, which has it.
+                                                       if (!app->drop_open) focus_document(app, doc, last_input_keyboard(doc));
+                                                     }},
+                         AlertDialogHeader(ui, {},
+                                           AlertDialogTitle(ui, DialogTextProps{},
+                                                            ui.fmt("Save changes to %.*s?", (int)name.len(), name.ptr)),
+                                           AlertDialogDescription(ui, DialogTextProps{},
+                                                                  "Your changes are lost if you don't save them.")),
+                         AlertDialogFooter(
+                             ui, {}, AlertDialogCancel(ui, AlertDialogCancelProps{}, "Cancel"),
+                             AlertDialogAction(ui,
+                                               AlertDialogActionProps{.variant = ButtonVariant::Outline,
+                                                                      .on_click = [app](Event&) { ask_discard(app); }},
+                                               "Don't Save"),
+                             AlertDialogAction(ui, AlertDialogActionProps{.on_click = [app](Event&) { ask_save(app); }},
+                                               "Save"))));
 }
 
 // A save that drops HTML comments or tags from the file, or writes all of it again: Save or Cancel.
 inline Node* drop_dialog(Ui& ui, App* app, Document* doc) {
-  return ui.c(AlertDialog,
-              AlertDialogProps{.open = app->drop_open,
-                               .on_open_change =
-                                   [app](bool open) {
-                                     if (!open) drop_cancel(app);
-                                   }},
-              ui.c(AlertDialogContent,
-                   AlertDialogContentProps{.on_close_auto_focus =
-                                               [app, doc](Event& e) {
-                                                 e.prevent_default();
-                                                 focus_document(app, doc, last_input_keyboard(doc));
-                                               }},
-                   AlertDialogHeader(ui, {}, ui.c(AlertDialogTitle, DialogTextProps{}, ui.str(app->drop_title.str())),
-                                     ui.c(AlertDialogDescription, DialogTextProps{}, ui.str(app->drop_text.str()))),
-                   AlertDialogFooter(ui, {}, ui.c(AlertDialogCancel, AlertDialogCancelProps{}, "Cancel"),
-                                     ui.c(AlertDialogAction, AlertDialogActionProps{.on_click = [app](Event&) { drop_save(app); }},
-                                          "Save"))));
+  return AlertDialog(
+      ui,
+      AlertDialogProps{.open = app->drop_open,
+                       .on_open_change =
+                           [app](bool open) {
+                             if (!open) drop_cancel(app);
+                           }},
+      AlertDialogContent(ui,
+                         AlertDialogContentProps{.on_close_auto_focus =
+                                                     [app, doc](Event& e) {
+                                                       e.prevent_default();
+                                                       focus_document(app, doc, last_input_keyboard(doc));
+                                                     }},
+                         AlertDialogHeader(ui, {}, AlertDialogTitle(ui, DialogTextProps{}, ui.str(app->drop_title.str())),
+                                           AlertDialogDescription(ui, DialogTextProps{}, ui.str(app->drop_text.str()))),
+                         AlertDialogFooter(ui, {}, AlertDialogCancel(ui, AlertDialogCancelProps{}, "Cancel"),
+                                           AlertDialogAction(ui, AlertDialogActionProps{.on_click = [app](Event&) { drop_save(app); }},
+                                                             "Save"))));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -538,7 +544,7 @@ inline Node* OutlineItem(Ui& ui, const OutlineItemProps& p) {
                              : Str("border-border text-muted-foreground hover:bg-primary-text/10 hover:text-primary-text");
   const Str indent = kOutlineIndent[min(p.depth, (u32)IW_COUNT(kOutlineIndent) - 1)];
   Node* entry = ui.el(Tag::Button,
-                      ui.fmt("flex w-full shrink-0 cursor-pointer rounded-none border-l-2 py-1 pr-2 text-sm "
+                      ui.fmt("flex w-full shrink-0 cursor-pointer rounded-none border-l-2 py-1 pr-2 text-xs leading-5 "
                              "transition-colors outline-none focus-visible:bg-primary-text/10 "
                              "focus-visible:text-primary-text %.*s %.*s",
                              (int)state.len(), state.ptr, (int)indent.len(), indent.ptr),
@@ -548,7 +554,7 @@ inline Node* OutlineItem(Ui& ui, const OutlineItemProps& p) {
                       outline_go(app, doc, index);
                     });
   if (p.active) entry->aria("current", "location");
-  return p.popover ? ui.c(PopoverClose, PopoverPartProps{}, entry) : entry;
+  return p.popover ? PopoverClose(ui, PopoverPartProps{}, entry) : entry;
 }
 
 // The entries, in the column or in the popover.
@@ -572,8 +578,8 @@ inline Node* outline_entries(Ui& ui, App* app, const Outline* o, u32 active, boo
 }
 
 inline Node* outline_title(Ui& ui) {
-  return ui.div("flex shrink-0 items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase",
-                ui.icon("size-4", icons::List), "On this page");
+  return ui.div("flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-wider text-muted-foreground uppercase",
+                ui.icon("size-3.5", icons::List), "On this page");
 }
 
 // The marked entry of a list stays in view: with 50 headings in a 400 px column, marking Part 40
@@ -625,19 +631,19 @@ inline Node* OutlineArea(Ui& ui, const OutlineAreaProps& p) {
       .variant = ButtonVariant::Ghost, .size = ButtonSize::IconXs, .classes = "absolute top-6 right-2 min-[900px]:hidden"};
   Node* button = Button(ui, open, ui.icon("", icons::List))->aria("label", "On this page")->test_id("editor-outline-button");
   Node* popover =
-      ui.c(Popover, PopoverProps{}, ui.c(PopoverTrigger, PopoverPartProps{}, button),
-           ui.c(PopoverContent,
-                PopoverContentProps{.classes = "flex max-h-(--ui-popover-content-available-height) w-60 flex-col p-3",
-                                    .align = overlay::AnchoredAlign::End,
-                                    .on_close_auto_focus =
-                                        [app, doc](Event& e) {
-                                          if (!app->outline_picked) return;
-                                          app->outline_picked = false;
-                                          e.prevent_default();
-                                          focus_document(app, doc, last_input_keyboard(doc));
-                                        }},
-                ui.el(Tag::Nav, "flex min-h-0 flex-col gap-2", outline_title(ui), outline_entries(ui, app, o, active, true))
-                    ->aria("label", "On this page")));
+      Popover(ui, PopoverProps{}, PopoverTrigger(ui, PopoverPartProps{}, button),
+              PopoverContent(ui,
+                             PopoverContentProps{.classes = "flex max-h-(--ui-popover-content-available-height) w-60 flex-col p-3",
+                                                 .align = overlay::AnchoredAlign::End,
+                                                 .on_close_auto_focus =
+                                                     [app, doc](Event& e) {
+                                                       if (!app->outline_picked) return;
+                                                       app->outline_picked = false;
+                                                       e.prevent_default();
+                                                       focus_document(app, doc, last_input_keyboard(doc));
+                                                     }},
+                             ui.el(Tag::Nav, "flex min-h-0 flex-col gap-2", outline_title(ui), outline_entries(ui, app, o, active, true))
+                                 ->aria("label", "On this page")));
   return ui.fragment(column, popover);
 }
 
@@ -913,9 +919,9 @@ inline Node* FindHighlights(Ui& ui, const FindHighlightsProps& p) {
   for (usize i = 0; i < n; ++i) {
     const App::FindHighlightRect& r = app->find_hl_rects[i];
     const Str cls =
-        r.active ? Str("absolute left-[var(--hl-x)] top-[var(--hl-y)] w-[var(--hl-w)] h-[var(--hl-h)] rounded-[2px] "
+        r.active ? Str("absolute left-[var(--hl-x)] top-[var(--hl-y)] w-[var(--hl-w)] h-[var(--hl-h)] rounded-none "
                        "bg-amber-500/40 ring-1 ring-amber-600/80 dark:bg-amber-400/35 dark:ring-amber-300/90")
-                 : Str("absolute left-[var(--hl-x)] top-[var(--hl-y)] w-[var(--hl-w)] h-[var(--hl-h)] rounded-[2px] "
+                 : Str("absolute left-[var(--hl-x)] top-[var(--hl-y)] w-[var(--hl-w)] h-[var(--hl-h)] rounded-none "
                        "bg-amber-400/25 dark:bg-amber-300/20");
     rects[i] = ui.div(cls)
                    ->var("--hl-x", ui.fmt("%.1fpx", (f64)r.x))
@@ -1236,13 +1242,13 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
   for (u32 m = 0; m < kMenuCount; ++m) {
     if (!state || !menu_available(m, *state)) continue;
     const Str name = cstr(kMenuNames[m]);
-    menus[count++] = ui.c(MenubarMenu, MenubarMenuProps{.value = name}, ui.c(MenubarTrigger, MenuTriggerProps{}, name),
-                          ui.c(MenubarContent, MenubarContentProps{.on = on}, ui.c(MenuList, MenuListProps{.app = app, .menu = m})))
+    menus[count++] = MenubarMenu(ui, MenubarMenuProps{.value = name}, MenubarTrigger(ui, MenuTriggerProps{}, name),
+                                 MenubarContent(ui, MenubarContentProps{.on = on}, ui.c(MenuList, MenuListProps{.app = app, .menu = m})))
                          ->key(name);
   }
   Node* bar = ui.div("flex shrink-0 items-center",
-                     ui.c(Menubar, MenubarProps{.classes = "h-8 border-0 bg-transparent p-0 shadow-none"},
-                          Slice<Node*>{menus, count}))
+                     Menubar(ui, MenubarProps{.classes = "h-8 border-0 bg-transparent p-0 shadow-none"},
+                             Slice<Node*>{menus, count}))
                   // Escape on a closed menu's trigger: back to the document.
                   ->on(EventType::KeyDown, [app, doc](Event& e) {
                     if (e.prevented || e.mods || e.key != platform::Key::Escape || !e.target) return;
@@ -1286,22 +1292,22 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
   app->theme_button = ui.use_ref<Element*>(nullptr);
   Node* theme_btn = ui.div(
       "flex shrink-0 items-center",
-      ui.c(Tooltip, TooltipProps{},
-           ui.c(TooltipTrigger, TooltipTriggerProps{},
-                ui.el(Tag::Button,
-                      "me-1 inline-flex size-8 shrink-0 items-center justify-center rounded-none text-muted-foreground "
-                      "transition-colors outline-none hover:bg-primary-text/10 hover:text-primary-text "
-                      "active:bg-primary-text/15 focus-visible:ring-1 focus-visible:ring-ring [&_svg]:size-4",
-                      ui.icon("", icons::Palette))
-                    ->aria("label", "Theme")
-                    ->test_id("editor-theme-button")
-                    ->on_click([app] { theme_open(app); })),
-           ui.c(TooltipContent, TooltipContentProps{.side = SideBottom}, ui.el(Tag::P, "", "Theme"))))
+      Tooltip(ui, TooltipProps{},
+              TooltipTrigger(ui, TooltipTriggerProps{},
+                             ui.el(Tag::Button,
+                                   "me-1 inline-flex size-8 shrink-0 items-center justify-center rounded-none text-muted-foreground "
+                                   "transition-colors outline-none hover:bg-primary-text/10 hover:text-primary-text "
+                                   "active:bg-primary-text/15 focus-visible:ring-1 focus-visible:ring-ring [&_svg]:size-4",
+                                   ui.icon("", icons::Palette))
+                                 ->aria("label", "Theme")
+                                 ->test_id("editor-theme-button")
+                                 ->on_click([app] { theme_open(app); })),
+              TooltipContent(ui, TooltipContentProps{.side = SideBottom}, ui.el(Tag::P, "", "Theme"))))
                         ->ref(app->theme_button);
   return ui
       .div("flex h-screen flex-col overflow-hidden bg-background text-sm text-foreground",
-           ui.c(TitleBar, TitleBarProps{.classes = "h-10 gap-1 ps-2"}, bar, ui.div("flex-1"), title, ui.div("flex-1"),
-                theme_btn),
+           TitleBar(ui, TitleBarProps{.classes = "h-10 gap-1 ps-2"}, bar, ui.div("flex-1"), title, ui.div("flex-1"),
+                    theme_btn),
            file_banner(ui, app),
            ui.div("relative flex min-h-0 flex-1 flex-col", editor::editor_view(ui, app->ed, view),
                   ui.c(FindHighlights, FindHighlightsProps{.app = app, .outline = outline}),
