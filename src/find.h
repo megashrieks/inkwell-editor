@@ -21,81 +21,123 @@ namespace editor_app {
 
 inline const model::PluginKey kFindKey{"editor-app-find"};
 
+struct FindOptions {
+  bool match_case = false;
+  bool whole_word = false;
+  bool operator==(const FindOptions&) const = default;
+};
+
 struct Finds : model::RcObject {
-  String query;  // ASCII letters lowered; empty: no find
+  String query;  // ASCII letters lowered unless opts.match_case; empty: no find
+  FindOptions opts;
   u64 matches = 0;
 };
 
-inline model::RcRef finds_make(Str query, u64 matches) {
+inline model::RcRef finds_make(Str query, u64 matches, FindOptions opts = {}) {
   Finds* f = heap_new<Finds>();
   f->destroy = [](const model::RcObject* v) { heap_delete((Finds*)v); };
   f->query.append(query);
+  f->opts = opts;
   f->matches = matches;
   return model::RcRef::adopt(f);
 }
 
 inline char find_lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c; }
 
-// query with its ASCII letters lowered, into out: "The" is "the".
-inline void find_query_of(Str query, String& out) {
+// ASCII word byte (letter, digit, underscore) or non-ASCII UTF-8 byte; inline leaf sentinels (0x01)
+// and punctuation/whitespace are non-word boundaries for whole-word matching.
+inline bool find_is_word_byte(u8 b) {
+  return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80;
+}
+
+// query prepared for matching, into out: ASCII letters lowered unless match_case is set.
+inline void find_query_of(Str query, String& out, bool match_case = false) {
   out.clear();
+  if (match_case) {
+    out.append(query);
+    return;
+  }
   for (usize i = 0; i < query.len(); ++i) out.append(find_lower(query[i]));
 }
 
-// A textblock's text as find reads it, into out: ASCII letters lowered, and a byte 0x01 for each
-// position of a child that is not text (1 for an inline leaf), so that offset i in out is the
-// block's content offset i.
-inline void find_text(const model::Node* block, String& out) {
+// A textblock's text as find reads it, into out: ASCII letters lowered unless match_case is set,
+// and a byte 0x01 for each position of a child that is not text (1 for an inline leaf), so that
+// offset i in out is the block's content offset i.
+inline void find_text(const model::Node* block, String& out, bool match_case = false) {
   out.clear();
   block->content().for_each([&](const model::Node* child, i32, i32) {
     if (child->is_text()) {
       const Str t = child->text();
-      for (usize i = 0; i < t.len(); ++i) out.append(find_lower(t[i]));
+      if (match_case) {
+        out.append(t);
+      } else {
+        for (usize i = 0; i < t.len(); ++i) out.append(find_lower(t[i]));
+      }
     } else {
       for (i32 i = 0; i < child->node_size(); ++i) out.append('\x01');
     }
   });
 }
 
-// Calls f(offset) for each match of query (lowered, not empty) in text, from its start and not
-// overlapping, and returns how many there are.
-template<typename F> u64 each_match(Str text, Str query, const F& f) {
+// Calls f(offset) for each match of query (prepared for opts.match_case, not empty) in text, from
+// its start and not overlapping, and returns how many there are. When whole_word is set, requires
+// non-word boundaries on both sides of the match.
+template<typename F> u64 each_match(Str text, Str query, const F& f, bool whole_word = false) {
   u64 n = 0;
-  for (usize at = 0; at + query.len() <= text.len();) {
+  const usize qlen = query.len();
+  for (usize at = 0; at + qlen <= text.len();) {
     const isize i = find(text, query, at);
     if (i < 0) break;
-    f((usize)i);
+    const usize pos = (usize)i;
+    if (whole_word) {
+      const bool left_ok = pos == 0 || !find_is_word_byte((u8)text[pos - 1]);
+      const bool right_ok = pos + qlen == text.len() || !find_is_word_byte((u8)text[pos + qlen]);
+      if (!left_ok || !right_ok) {
+        at = pos + 1;
+        continue;
+      }
+    }
+    f(pos);
     ++n;
-    at = (usize)i + query.len();
+    at = pos + qlen;
   }
   return n;
 }
 
-inline u64 textblock_matches(const model::Node* block, Str query, String& text) {
-  find_text(block, text);
-  return each_match(text.str(), query, [](usize) {});
+inline u64 textblock_matches(const model::Node* block, Str query, String& text, FindOptions opts = {}) {
+  find_text(block, text, opts.match_case);
+  return each_match(text.str(), query, [](usize) {}, opts.whole_word);
 }
 
 // The field of a new state (a new document, a file read): query's matches in all of doc.
-inline model::RcRef finds_of(const model::Node* doc, Str query, String& text, CountWork* work) {
-  if (!query.len()) return finds_make(Str(), 0);
-  const auto count = [query, &text](const model::Node* block) { return textblock_matches(block, query, text); };
-  return finds_make(query, block_total(doc, count, work));
+inline model::RcRef finds_of(const model::Node* doc, Str query, String& text, CountWork* work, FindOptions opts = {}) {
+  if (!query.len()) return finds_make(Str(), 0, opts);
+  const auto count = [query, opts, &text](const model::Node* block) { return textblock_matches(block, query, text, opts); };
+  return finds_make(query, block_total(doc, count, work), opts);
 }
 
-// The field after tr: the one tr carries (a new query, a closed bar), else value itself when the
-// number stays (no query, no change to the document, a key away from the matches), else a new
-// Finds. runs and text are scratch.
+// The field after tr: the one tr carries (a new query, toggled options, a closed bar), else value
+// itself when the number stays (no query, no change to the document, a key away from the matches),
+// else a new Finds. runs and text are scratch. When touched_match is non-null, sets *touched_match
+// if any changed textblock contained at least one match before or after the transaction.
 inline model::RcRef finds_next(const model::RcObject* value, const model::Transaction& tr, Array<BlockRun>& runs, String& text,
-                               CountWork* work) {
+                               CountWork* work, bool* touched_match = nullptr) {
+  if (touched_match) *touched_match = false;
   if (const model::MetaValue* m = tr.get_meta(&kFindKey)) return m->obj;
   const Finds* f = (const Finds*)value;
   if (!f->query.len() || !tr.doc_changed()) return model::RcRef(value);
   const Str query = f->query.str();
-  const auto count = [query, &text](const model::Node* block) { return textblock_matches(block, query, text); };
+  const FindOptions opts = f->opts;
+  bool touched = false;
+  const auto count = [query, opts, &text, &touched](const model::Node* block) {
+    const u64 n = textblock_matches(block, query, text, opts);
+    if (n) touched = true;
+    return n;
+  };
   const i64 d = doc_delta(tr, runs, count, work);
+  if (touched_match) *touched_match = touched;
   if (!d) return model::RcRef(value);
-  return finds_make(query, (u64)((i64)f->matches + d));
+  return finds_make(query, (u64)((i64)f->matches + d), opts);
 }
 
 // The field of a state made with find_plugin (document.h); null without it.
@@ -109,6 +151,33 @@ struct FindHit {
   u32 block = 0;
   u64 number = 0;
 };
+
+struct FindRange {
+  i32 from = 0;
+  i32 to = 0;
+};
+
+// Calls f(textblock, pos, top) for each textblock of doc in top-level blocks [from_block, to_block)
+// in order: pos is the position before it and top the index of the top-level block that holds it.
+template<typename F> void each_textblock_in(const model::Node* doc, u32 from_block, u32 to_block, const F& f) {
+  const u32 total = (u32)doc->child_count();
+  if (from_block >= total || from_block >= to_block) return;
+  if (to_block > total) to_block = total;
+  i32 offset = doc->content().offset_at((i32)from_block);
+  for (u32 index = from_block; index < to_block; ++index) {
+    const model::Node* top = doc->child((i32)index);
+    if (top->is_textblock()) {
+      f(top, offset, index);
+    } else {
+      top->descendants([&](const model::Node* n, i32 pos, const model::Node*, i32) {
+        if (!n->is_textblock()) return true;
+        f(n, offset + 1 + pos, index);
+        return false;
+      });
+    }
+    offset += top->node_size();
+  }
+}
 
 // Calls f(textblock, pos, top) for each textblock of doc in order: pos is the position before it
 // and top the index of the top-level block that holds it.
@@ -126,25 +195,48 @@ template<typename F> void each_textblock(const model::Node* doc, const F& f) {
   });
 }
 
-// One walk over doc for query (lowered, not empty): returns the number of matches, and in hit the
-// one to select from position at. Forward: the first match that starts at or after at, else the
-// first one. Backward: the last one that starts before at, else the last one.
-inline u64 find_walk(const model::Node* doc, Str query, i32 at, bool forward, String& text, FindHit* hit, CountWork* work) {
+// One walk over doc for query (prepared for opts.match_case, not empty): returns the number of
+// matches, and in hit the one to select from position at. Forward: the first match that starts at
+// or after at, else the first one. Backward: the last one that starts before at, else the last one.
+inline u64 find_walk(const model::Node* doc, Str query, i32 at, bool forward, String& text, FindHit* hit, CountWork* work,
+                     FindOptions opts = {}) {
   u64 n = 0;
   FindHit first, last, chosen;
   each_textblock(doc, [&](const model::Node* block, i32 pos, u32 top) {
     ++work->scanned;
-    find_text(block, text);
-    each_match(text.str(), query, [&](usize i) {
-      const i32 from = pos + 1 + (i32)i;
-      const FindHit h{from, from + (i32)query.len(), top, ++n};
-      if (h.number == 1) first = h;
-      last = h;
-      if (forward ? !chosen.number && from >= at : from < at) chosen = h;
-    });
+    find_text(block, text, opts.match_case);
+    each_match(
+        text.str(), query,
+        [&](usize i) {
+          const i32 from = pos + 1 + (i32)i;
+          const FindHit h{from, from + (i32)query.len(), top, ++n};
+          if (h.number == 1) first = h;
+          last = h;
+          if (forward ? !chosen.number && from >= at : from < at) chosen = h;
+        },
+        opts.whole_word);
   });
   *hit = chosen.number ? chosen : forward ? first : last;
   return n;
+}
+
+// Collects every match [from, to) of query in doc in document order into out.
+inline u64 find_collect(const model::Node* doc, Str query, FindOptions opts, String& text, Array<FindRange>* out,
+                        CountWork* work) {
+  out->clear();
+  if (!query.len()) return 0;
+  each_textblock(doc, [&](const model::Node* block, i32 pos, u32) {
+    if (work) ++work->scanned;
+    find_text(block, text, opts.match_case);
+    each_match(
+        text.str(), query,
+        [&](usize i) {
+          const i32 from = pos + 1 + (i32)i;
+          out->push({from, from + (i32)query.len()});
+        },
+        opts.whole_word);
+  });
+  return (u64)out->len;
 }
 
 // The bar's count into out: "3 of 12" when the selection is on match at (0: on none), else

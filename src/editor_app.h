@@ -98,6 +98,8 @@ inline constexpr MenuEntry kEditMenu[] = {
     {"Select all", "Mod-a", "", Act::SelectAll, 1, 0},
     {"Move block up", "Alt-Up", "moveBlockUp", Act::Named, 2, 0},
     {"Move block down", "Alt-Down", "moveBlockDown", Act::Named, 2, 0},
+    {"Find", "Mod-f", "find", Act::Named, 3, 0},
+    {"Find and replace", "Mod-h", "findReplace", Act::Named, 3, 0},
 };
 inline constexpr MenuEntry kFormatMenu[] = {
     {"Bold", "Mod-b", "strong", Act::Mark, 0, 0},
@@ -242,8 +244,9 @@ inline Node* MenuList(Ui& ui, const MenuListProps& p) {
     if (!entry_command(e, *state, &c)) continue;
     if (count && e.group != group) kids[count++] = MenubarSeparator(ui, {});
     group = e.group;
-    const bool can = (edits || p.menu == kFileMenuIndex || e.act == Act::SelectAll) &&
-                     model::run_command(c, *state, nullptr, app->ed.view());
+    const bool read_only_ok = p.menu == kFileMenuIndex || e.act == Act::SelectAll ||
+                              (e.act == Act::Named && cstr(e.name) == Str("find"));
+    const bool can = (edits || read_only_ok) && model::run_command(c, *state, nullptr, app->ed.view());
     Node* keys = nullptr;
     if (e.keys) {
       String text;
@@ -255,8 +258,10 @@ inline Node* MenuList(Ui& ui, const MenuListProps& p) {
                          MenuItemProps{.disabled = !can,
                                        .on_select =
                                            [app, entry](Event&) {
+                                             const u32 before_find = app->find_focus;
                                              app->picked = true;
                                              run_entry(app, *entry);
+                                             app->picked_keep_focus = app->find_focus != before_find;
                                            }},
                          cstr(e.label), keys);
   }
@@ -687,11 +692,150 @@ inline Node* SuggestMenu(Ui& ui, const SuggestMenuProps& p) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The find bar (Mod-f; find.h, document.h): a field at the top right over the text, the count,
-// and buttons for the previous and next match and to close it. Typing in the field selects the
-// first match at or after the selection; Enter selects the next one, Shift-Enter the previous one,
-// Escape closes the bar and gives the focus back to the document. The bar renders when its count
-// or match changes (find_bump), not for a key in the document away from the matches.
+// Document match highlights (find.h, document.h): translucent background rects over every visible
+// match in the viewport, with a stronger ring/fill on the active match. Pairs with find_deco_runs
+// (EditorDecorations) for high-contrast match text ink. Renders only on find_hl_bump, never on
+// unrelated edits.
+
+inline void compute_find_highlights(App* app, Array<App::FindHighlightRect>* out, bool* active_missing) {
+  out->clear();
+  *active_missing = false;
+  if (!app->find_open || !app->find_needle.len() || !app->ed.alive()) return;
+  const model::StateRef state = app->ed.state();
+  if (!state) return;
+  const Finds* f = finds_in(*state);
+  if (!f || !f->query.len()) return;
+  Element* col = app->column.get();
+  const f32 col_h = col ? col->rect.h() : 0.0f;
+  u32 first = 0, last = 0;
+  find_visible_blocks(app, state->doc.get(), 2, &first, &last);
+  const bool has_active = find_on_hit(app, *state);
+  const usize qlen = f->query.len();
+  const auto push_if_visible = [&](f32 x0, f32 y0, f32 x1, f32 y1, bool active) {
+    const f32 w = x1 - x0;
+    const f32 h = y1 - y0;
+    if (w <= 0.5f || h <= 0.5f) return;
+    if (y1 <= 0.0f || (col_h > 0.0f && y0 >= col_h)) return;
+    out->push({x0, y0, w, h, active});
+  };
+  each_textblock_in(state->doc.get(), first, last, [&](const model::Node* block, i32 pos, u32) {
+    find_text(block, app->find_hl_text, f->opts.match_case);
+    const Str text = app->find_hl_text.str();
+    each_match(
+        text, f->query.str(),
+        [&](usize i) {
+          const i32 from = pos + 1 + (i32)i;
+          const i32 to = from + (i32)qlen;
+          const bool active = has_active && from == app->find_hit.from && to == app->find_hit.to;
+          const Rect r0 = app->ed.coords_at_pos(from);
+          const Rect r1 = app->ed.coords_at_pos(to);
+          if (r0.y1 <= r0.y0 || r1.y1 <= r1.y0) {
+            if (active) *active_missing = true;
+            return;
+          }
+          if (fabsf(r0.y0 - r1.y0) <= 1.0f && r1.x0 > r0.x0) {
+            push_if_visible(r0.x0, r0.y0, r1.x0, max(r0.y1, r1.y1), active);
+            return;
+          }
+          // Wrapped match spanning multiple visual lines: step by UTF-8 codepoint boundaries.
+          f32 lx0 = r0.x0, lx1 = r0.x0, ly0 = r0.y0, ly1 = r0.y1;
+          for (usize off = i; off < i + qlen;) {
+            usize next_off = off + 1;
+            while (next_off < i + qlen && (((u8)text[next_off]) & 0xC0) == 0x80) ++next_off;
+            const Rect rn = app->ed.coords_at_pos(pos + 1 + (i32)next_off);
+            if (rn.y1 > rn.y0) {
+              if (fabsf(rn.y0 - ly0) <= 1.0f && rn.x0 >= lx1) {
+                lx1 = rn.x0;
+                ly1 = max(ly1, rn.y1);
+              } else {
+                push_if_visible(lx0, ly0, lx1, ly1, active);
+                const Rect rs = app->ed.coords_at_pos(pos + 1 + (i32)off);
+                if (rs.y1 > rs.y0 && fabsf(rs.y0 - rn.y0) <= 1.0f && rn.x0 >= rs.x0) {
+                  lx0 = rs.x0;
+                } else {
+                  lx0 = min(r0.x0, rn.x0);
+                }
+                lx1 = rn.x0;
+                ly0 = rn.y0;
+                ly1 = rn.y1;
+              }
+            }
+            off = next_off;
+          }
+          push_if_visible(lx0, ly0, lx1, ly1, active);
+        },
+        f->opts.whole_word);
+  });
+}
+
+struct FindHighlightsProps {
+  App* app = nullptr;
+  u32 outline = 0;
+  u32 reserved = 0;
+  bool operator==(const FindHighlightsProps&) const = default;
+};
+
+inline Node* FindHighlights(Ui& ui, const FindHighlightsProps& p) {
+  App* app = p.app;
+  app->find_hl_tick = ui.use_state<u32>(0);
+  const StateHandle<u32> drawn_rev = ui.use_state<u32>(0);
+  const Ref<u32> retried_tick = ui.use_ref<u32>(0);
+  const u32 tick = app->find_hl_tick.get();
+  ui.use_layout_effect(
+      [app, drawn_rev, retried_tick, tick] {
+        Array<App::FindHighlightRect> next;
+        bool active_missing = false;
+        compute_find_highlights(app, &next, &active_missing);
+        bool diff = next.len != app->find_hl_rects.len;
+        if (!diff) {
+          for (usize i = 0; i < next.len; ++i) {
+            if (!(next[i] == app->find_hl_rects[i])) {
+              diff = true;
+              break;
+            }
+          }
+        }
+        if (diff) {
+          app->find_hl_rects = move(next);
+          drawn_rev.set(drawn_rev.get() + 1);
+        }
+        if (active_missing && retried_tick.get() != tick) {
+          retried_tick.set(tick);
+          find_hl_bump(app);
+        }
+      },
+      tick, p.outline);
+  if (!app->find_open || !app->find_hl_rects.len) return nullptr;
+  const usize n = app->find_hl_rects.len;
+  Node** rects = ui.alloc<Node*>(n);
+  for (usize i = 0; i < n; ++i) {
+    const App::FindHighlightRect& r = app->find_hl_rects[i];
+    const Str cls =
+        r.active ? Str("absolute left-[var(--hl-x)] top-[var(--hl-y)] w-[var(--hl-w)] h-[var(--hl-h)] rounded-[2px] "
+                       "bg-amber-500/40 ring-1 ring-amber-600/80 dark:bg-amber-400/35 dark:ring-amber-300/90")
+                 : Str("absolute left-[var(--hl-x)] top-[var(--hl-y)] w-[var(--hl-w)] h-[var(--hl-h)] rounded-[2px] "
+                       "bg-amber-400/25 dark:bg-amber-300/20");
+    rects[i] = ui.div(cls)
+                   ->var("--hl-x", ui.fmt("%.1fpx", (f64)r.x))
+                   ->var("--hl-y", ui.fmt("%.1fpx", (f64)r.y))
+                   ->var("--hl-w", ui.fmt("%.1fpx", (f64)r.w))
+                   ->var("--hl-h", ui.fmt("%.1fpx", (f64)r.h))
+                   ->attr("data-active", r.active ? Str("true") : Str("false"))
+                   ->test_id(r.active ? Str("editor-find-match-active") : Str("editor-find-match"))
+                   ->key(i);
+  }
+  return ui.div("pointer-events-none absolute inset-0 z-[5] overflow-hidden", Slice<Node*>(rects, n))
+      ->aria("hidden", "true")
+      ->test_id("editor-find-highlights");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The find and replace bar (Mod-f / Mod-h; find.h, document.h): a field at the top right over the
+// text, Match Case and Whole Word toggles, the count, previous/next/close buttons, and an
+// expandable Replace row (Replace / Replace all). Typing in the field selects the first match at
+// or after the selection; Enter selects the next one, Shift-Enter the previous one, Escape closes
+// the bar and gives the focus back to the document. The bar renders when its count, options, or
+// match changes (find_bump), not for a key in the document away from the matches.
 
 struct FindBarProps {
   App* app = nullptr;
@@ -704,11 +848,13 @@ inline Node* FindBar(Ui& ui, const FindBarProps& p) {
   App* app = p.app;
   app->find_tick = ui.use_state<u32>(0);
   const Ref<Element*> input = ui.use_ref<Element*>(nullptr);
+  const Ref<Element*> replace_input = ui.use_ref<Element*>(nullptr);
   Document* doc = ui.document();
-  // Each Mod-f focuses the field and selects its text.
+  // Each Mod-f focuses the Find field; Mod-h focuses the Replace field when a query is set.
   ui.use_layout_effect(
-      [input, doc] {
-        Element* el = input.get();
+      [app, input, replace_input, doc] {
+        Element* el = (app->find_focus_replace && app->find_replace_open && replace_input.get()) ? replace_input.get()
+                                                                                                 : input.get();
         if (!el) return;
         focus(doc, el, true);
         if (doc->text_input) text_field_select(doc->text_input, el, 0, (u32)el->text.len());
@@ -718,17 +864,42 @@ inline Node* FindBar(Ui& ui, const FindBarProps& p) {
   const model::StateRef state = app->ed.state();
   const Finds* f = state ? finds_in(*state) : nullptr;
   const bool on = state && find_on_hit(app, *state);
+  const bool can_replace = find_can_replace(app);
+  const bool has_matches = f && f->query.len() && f->matches > 0;
+  const bool show_replace = app->find_replace_open && can_replace;
   app->find_shown_on = on;
   app->find_label.clear();
   if (f && f->query.len()) append_find_label(app->find_label, on ? app->find_hit.number : 0, f->matches);
-  const auto button = [&ui](Str label, Str id, IconId icon, Fn<void()> run) {
-    return Button(ui, ButtonProps{.variant = ButtonVariant::Ghost, .size = ButtonSize::IconXs, .on_click = move(run)},
+  const auto button = [&ui](Str label, Str id, IconId icon, Fn<void()> run, bool disabled = false) {
+    return Button(ui,
+                  ButtonProps{.variant = ButtonVariant::Ghost,
+                              .size = ButtonSize::IconXs,
+                              .disabled = disabled,
+                              .on_click = move(run)},
                   ui.icon("", icon))
         ->aria("label", label)
         ->test_id(id)
         // The focus stays in the field.
         ->on_pointer_down([](Event& e) { e.prevent_default(); });
   };
+  const auto toggle_btn = [&ui](Str label, Str id, bool active, Node* content, Fn<void()> run) {
+    const Str cls = active ? Str("bg-primary-text/15 text-primary-text hover:bg-primary-text/20 hover:text-primary-text")
+                           : Str("text-muted-foreground");
+    return Button(ui,
+                  ButtonProps{.variant = ButtonVariant::Ghost,
+                              .size = ButtonSize::IconXs,
+                              .classes = cls,
+                              .on_click = move(run)},
+                  content)
+        ->aria("label", label)
+        ->attr("aria-pressed", active ? Str("true") : Str("false"))
+        ->test_id(id)
+        ->on_pointer_down([](Event& e) { e.prevent_default(); });
+  };
+  Node* expand_btn = button("Toggle replace", "editor-find-replace-toggle",
+                            show_replace ? icons::ChevronDown : icons::ChevronRight,
+                            [app] { find_toggle_replace(app); }, !can_replace)
+                         ->attr("aria-expanded", show_replace ? Str("true") : Str("false"));
   Node* field = Input(ui, InputProps{.classes = "h-7 w-48 border-border",
                                      .placeholder = "Find",
                                      .default_value = ui.str(app->find_query.str()),
@@ -747,22 +918,77 @@ inline Node* FindBar(Ui& ui, const FindBarProps& p) {
                         focus_document(app, doc, true);
                       }
                     });
+  Node* case_btn = toggle_btn("Match case", "editor-find-case", app->find_opts.match_case,
+                              ui.icon("", icons::CaseSensitive), [app] {
+                                FindOptions o = app->find_opts;
+                                o.match_case = !o.match_case;
+                                find_set_options(app, o);
+                              });
+  Node* word_btn = toggle_btn("Whole word", "editor-find-word", app->find_opts.whole_word,
+                              ui.text("text-[11px] font-medium leading-none underline underline-offset-2", "ab"),
+                              [app] {
+                                FindOptions o = app->find_opts;
+                                o.whole_word = !o.whole_word;
+                                find_set_options(app, o);
+                              });
+  Node* find_row = ui.div(
+      "flex items-center gap-1", expand_btn, field, case_btn, word_btn,
+      ui.text("min-w-20 px-1 text-xs text-muted-foreground tabular-nums", ui.str(app->find_label.str()))
+          ->role("status")
+          ->test_id("editor-find-count"),
+      button("Previous match", "editor-find-previous", icons::ChevronUp, [app] { find_go(app, FindStep::Previous); }),
+      button("Next match", "editor-find-next", icons::ChevronDown, [app] { find_go(app, FindStep::Next); }),
+      button("Close find", "editor-find-close", icons::X, [app, doc] {
+        find_close(app);
+        focus_document(app, doc, last_input_keyboard(doc));
+      }));
+  Node* replace_row = nullptr;
+  if (show_replace) {
+    Node* rfield = Input(ui, InputProps{.classes = "h-7 w-48 border-border",
+                                        .placeholder = "Replace",
+                                        .default_value = ui.str(app->find_replace.str()),
+                                        .on_input = [app](Event& e) { find_set_replace(app, e.text); }})
+                       ->ref(replace_input)
+                       ->aria("label", "Replace")
+                       ->test_id("editor-replace-input")
+                       ->on_key_down([app, doc](Event& e) {
+                         if (e.prevented) return;
+                         if (e.key == platform::Key::Enter && !e.mods) {
+                           e.prevent_default();
+                           find_replace_one(app);
+                         } else if (e.key == platform::Key::Escape && !e.mods) {
+                           e.prevent_default();
+                           find_close(app);
+                           focus_document(app, doc, true);
+                         }
+                       });
+    Node* replace_one = Button(ui,
+                               ButtonProps{.variant = ButtonVariant::Outline,
+                                           .size = ButtonSize::Xs,
+                                           .classes = "h-7 px-2 text-xs",
+                                           .disabled = !has_matches,
+                                           .on_click = [app] { find_replace_one(app); }},
+                               "Replace")
+                            ->test_id("editor-replace-one")
+                            ->on_pointer_down([](Event& e) { e.prevent_default(); });
+    Node* replace_all = Button(ui,
+                               ButtonProps{.variant = ButtonVariant::Outline,
+                                           .size = ButtonSize::Xs,
+                                           .classes = "h-7 px-2 text-xs",
+                                           .disabled = !has_matches,
+                                           .on_click = [app] { find_replace_all(app); }},
+                               "Replace all")
+                            ->test_id("editor-replace-all")
+                            ->on_pointer_down([](Event& e) { e.prevent_default(); });
+    replace_row = ui.div("flex items-center gap-1", ui.div("size-6 shrink-0"), rfield, replace_one, replace_all)
+                      ->test_id("editor-replace-row");
+  }
   return ui
-      .div(p.outline ? Str("absolute top-2 right-10 z-20 flex items-center gap-1 rounded-none border border-border "
+      .div(p.outline ? Str("absolute top-2 right-10 z-20 flex flex-col gap-1 rounded-none border border-border "
                            "bg-popover p-1 text-popover-foreground shadow-lg min-[900px]:right-[264px]")
-                     : Str("absolute top-2 right-10 z-20 flex items-center gap-1 rounded-none border border-border "
+                     : Str("absolute top-2 right-10 z-20 flex flex-col gap-1 rounded-none border border-border "
                            "bg-popover p-1 text-popover-foreground shadow-lg"),
-           field,
-           ui.text("min-w-20 px-1 text-xs text-muted-foreground tabular-nums", ui.str(app->find_label.str()))
-               ->role("status")
-               ->test_id("editor-find-count"),
-           button("Previous match", "editor-find-previous", icons::ChevronUp, [app] { find_go(app, FindStep::Previous); }),
-           button("Next match", "editor-find-next", icons::ChevronDown, [app] { find_go(app, FindStep::Next); }),
-           button("Close find", "editor-find-close", icons::X,
-                  [app, doc] {
-                    find_close(app);
-                    focus_document(app, doc, last_input_keyboard(doc));
-                  }))
+           find_row, replace_row)
       ->role("search")
       ->test_id("editor-find");
 }
@@ -890,7 +1116,10 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
     if (!app->picked) return;
     app->picked = false;
     e.prevent_default();
-    if (app->ask == Then::None && !app->drop_open && !app->theme_open) focus_document(app, doc, last_input_keyboard(doc));
+    const bool keep = app->picked_keep_focus;
+    app->picked_keep_focus = false;
+    if (!keep && app->ask == Then::None && !app->drop_open && !app->theme_open)
+      focus_document(app, doc, last_input_keyboard(doc));
   };
   const model::StateRef state = app->ed.state();
   Node** menus = ui.alloc<Node*>(kMenuCount);
@@ -939,6 +1168,7 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
           [app] {
             outline_spy(app);
             place_suggest_menu(app);
+            if (app->find_open && app->find_needle.len()) find_hl_bump(app);
           },
       .editable = editable(app),
       .placeholder = {.text = "Start writing, or type '/' for commands...",
@@ -965,6 +1195,7 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
                 theme_btn),
            file_banner(ui, app),
            ui.div("relative flex min-h-0 flex-1 flex-col", editor::editor_view(ui, app->ed, view),
+                  ui.c(FindHighlights, FindHighlightsProps{.app = app, .outline = outline}),
                   ui.c(OutlineArea, OutlineAreaProps{.app = app}), ui.c(SuggestMenu, SuggestMenuProps{.app = app}),
                   ui.c(FindBar, FindBarProps{.app = app, .outline = outline}), ui.c(LinkBar, LinkBarProps{.app = app}))
                ->ref(app->column),
