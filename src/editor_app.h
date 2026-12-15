@@ -795,7 +795,12 @@ inline void compute_find_highlights(App* app, Array<App::FindHighlightRect>* out
   find_visible_blocks(app, state->doc.get(), 64.0f, &first, &last);
   const bool has_active = find_on_hit(app, *state);
   const usize qlen = f->query.len();
-  const auto push_if_visible = [&](f32 x0, f32 y0, f32 x1, f32 y1, bool active) {
+  const auto push_if_visible = [&](const Rect& clip, f32 x0, f32 y0, f32 x1, f32 y1, bool active) {
+    if (clip.x1 <= clip.x0 || clip.y1 <= clip.y0) return;
+    x0 = max(x0, clip.x0);
+    y0 = max(y0, clip.y0);
+    x1 = min(x1, clip.x1);
+    y1 = min(y1, clip.y1);
     const f32 w = x1 - x0;
     const f32 h = y1 - y0;
     if (w <= 0.5f || h <= 0.5f) return;
@@ -805,6 +810,7 @@ inline void compute_find_highlights(App* app, Array<App::FindHighlightRect>* out
   each_textblock_in(state->doc.get(), first, last, [&](const model::Node* block, i32 pos, u32) {
     find_text(block, app->find_hl_text, f->opts.match_case);
     const Str text = app->find_hl_text.str();
+    const Rect clip = app->ed.clip_at_pos(pos + 1);
     Rect r_block{};
     bool has_block_left = false;
     each_match(
@@ -820,7 +826,7 @@ inline void compute_find_highlights(App* app, Array<App::FindHighlightRect>* out
             return;
           }
           if (fabsf(r0.y0 - r1.y0) <= 1.0f && r1.x0 > r0.x0) {
-            push_if_visible(r0.x0, r0.y0, r1.x0, max(r0.y1, r1.y1), active);
+            push_if_visible(clip, r0.x0, r0.y0, r1.x0, max(r0.y1, r1.y1), active);
             return;
           }
           // Wrapped match spanning multiple visual lines: step by UTF-8 codepoint boundaries.
@@ -838,7 +844,7 @@ inline void compute_find_highlights(App* app, Array<App::FindHighlightRect>* out
                 lx1 = rn.x0;
                 ly1 = max(ly1, rn.y1);
               } else {
-                push_if_visible(lx0, ly0, lx1, ly1, active);
+                push_if_visible(clip, lx0, ly0, lx1, ly1, active);
                 const Rect rs = app->ed.coords_at_pos(pos + 1 + (i32)off);
                 if (rs.y1 > rs.y0 && fabsf(rs.y0 - rn.y0) <= 1.0f && rn.x0 >= rs.x0) {
                   lx0 = rs.x0;
@@ -854,7 +860,7 @@ inline void compute_find_highlights(App* app, Array<App::FindHighlightRect>* out
             }
             off = next_off;
           }
-          push_if_visible(lx0, ly0, lx1, ly1, active);
+          push_if_visible(clip, lx0, ly0, lx1, ly1, active);
         },
         f->opts.whole_word);
   });
@@ -1230,38 +1236,52 @@ struct LinkPopoverProps {
   bool operator==(const LinkPopoverProps&) const = default;
 };
 
+inline bool link_popover_rect_visible(const Rect& r, f32 col_h) {
+  if (r.y1 <= r.y0) return false;
+  if (col_h > 0.0f && (r.y1 <= 0.0f || r.y0 >= col_h)) return false;
+  return true;
+}
+
+inline bool link_popover_anchor(App* app, const LinkPreview& pv, Rect* out_rect, f32* out_col_w, f32* out_col_h) {
+  if (!app->ed.alive()) return false;
+  Element* col = app->column.get();
+  const f32 col_w = col ? col->rect.w() : 0.0f;
+  const f32 col_h = col ? col->rect.h() : 0.0f;
+  Rect r = pv.anchor;
+  const model::StateRef state = app->ed.state();
+  if (!link_popover_rect_visible(r, col_h) && state && pv.from >= 0 && pv.from <= state->doc->content_size())
+    r = app->ed.coords_at_pos(pv.from);
+  if (!pv.from_hover && !link_popover_rect_visible(r, col_h)) r = app->ed.caret_box();
+  if (!link_popover_rect_visible(r, col_h)) return false;
+  if (out_rect) *out_rect = r;
+  if (out_col_w) *out_col_w = col_w;
+  if (out_col_h) *out_col_h = col_h;
+  return true;
+}
+
 inline bool place_link_popover(App* app) {
   Element* el = app->link_pop_el.get();
   if (!el || !app->ed.alive()) return false;
   LinkPreview pv;
   if (!link_preview_target(app, &pv)) return false;
-  Rect r = pv.anchor;
-  const model::StateRef state = app->ed.state();
-  if (r.y1 <= r.y0 && state && pv.from >= 0 && pv.from <= state->doc->content_size())
-    r = app->ed.coords_at_pos(pv.from);
-  if (r.y1 <= r.y0) r = app->ed.caret_box();
-  Element* col = app->column.get();
-  const f32 col_w = col ? col->rect.w() : 0.0f;
-  const f32 col_h = col ? col->rect.h() : 0.0f;
+  Rect r{};
+  f32 col_w = 0.0f;
+  f32 col_h = 0.0f;
+  if (!link_popover_anchor(app, pv, &r, &col_w, &col_h)) return false;
   const f32 pop_w = el->rect.w() > 0.0f ? el->rect.w() : 280.0f;
   const f32 pop_h = el->rect.h() > 0.0f ? el->rect.h() : 34.0f;
   constexpr f32 kPad = 8.0f;
   constexpr f32 kGap = 4.0f;
-  f32 x = 40.0f;
-  f32 y = col_h > 0.0f ? max(kPad, col_h - pop_h - kPad) : 0.0f;
-  const bool anchored = r.y1 > r.y0;
-  if (anchored) {
-    const f32 max_x = col_w > 0.0f ? max(kPad, col_w - pop_w - kPad) : r.x0;
-    x = clamp(r.x0, kPad, max_x);
-    y = r.y1 + kGap;
-    if (col_h > 0.0f && y + pop_h > col_h - kPad) {
-      const f32 above = r.y0 - pop_h - kGap;
-      y = above >= kPad ? above : max(kPad, col_h - pop_h - kPad);
-    }
-    y = max(kPad, y);
+  const f32 max_x = col_w > 0.0f ? max(kPad, col_w - pop_w - kPad) : r.x0;
+  const f32 x = clamp(r.x0, kPad, max_x);
+  f32 y = r.y1 + kGap;
+  if (col_h > 0.0f && y + pop_h > col_h - kPad) {
+    const f32 above = r.y0 - pop_h - kGap;
+    y = above >= kPad ? above : max(kPad, col_h - pop_h - kPad);
   }
+  y = max(kPad, y);
   el->set_offset({x, y});
-  return anchored;
+  return true;
 }
 
 inline void link_popover_copy(App* app, Document* doc) {
@@ -1296,7 +1316,8 @@ inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
   });
   LinkPreview pv;
   const bool active = link_preview_target(app, &pv);
-  if (active) {
+  const bool visible = active && link_popover_anchor(app, pv, nullptr, nullptr, nullptr);
+  if (visible) {
     app->link_pop_shown.kind = pv.kind;
     app->link_pop_shown.from = pv.from;
     app->link_pop_shown.to = pv.to;
@@ -1311,8 +1332,16 @@ inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
   const Ref<i32> retried_from = ui.use_ref<i32>(-1);
   if (!active) retried_from.set(-1);
   ui.use_layout_effect(
-      [app, retried_from, active, from = pv.from] {
+      [app, retried_from, active, visible, from = pv.from] {
         if (!active) return;
+        if (!visible) {
+          if (LinkPreview cur;
+              link_preview_target(app, &cur) && link_popover_anchor(app, cur, nullptr, nullptr, nullptr)) {
+            retried_from.set(-1);
+            link_pop_bump(app);
+          }
+          return;
+        }
         Element* el = app->link_pop_el.get();
         if (!el) return;
         if (place_link_popover(app)) {
@@ -1322,8 +1351,8 @@ inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
           link_pop_bump(app);
         }
       },
-      active, (u32)pv.kind, pv.from, pv.to, app->link_pop_tick.get());
-  if (!active) return nullptr;
+      active, visible, (u32)pv.kind, pv.from, pv.to, app->link_pop_tick.get());
+  if (!visible) return nullptr;
 
   const bool can_edit = editable(app);
   const IconId copy_icon = app->link_pop_copied ? icons::Check : icons::Copy;
@@ -1567,8 +1596,13 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
           [app] {
             outline_spy(app);
             place_suggest_menu(app);
+            const bool had_pop =
+                app->link_pop_held || app->link_pop_inside || app->link_pop_el.get() != nullptr;
+            link_pop_clear_hold(app);
             app->ed.clear_hover();
-            place_link_popover(app);
+            link_pop_clear_hold(app);
+            if (app->link_pop_el.get()) place_link_popover(app);
+            if (had_pop || link_preview_target(app, nullptr)) link_pop_bump(app);
             if (app->find_open && app->find_needle.len()) find_hl_bump(app);
           },
       .on_hover_change = [app] { link_hover_changed(app); },
@@ -1604,7 +1638,7 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
                   ui.c(LinkPopover,
                        LinkPopoverProps{.app = app,
                                         .suppressed = app->ask != Then::None || app->drop_open || app->theme_open ||
-                                                      app->menu_kind != MenuKind::None}),
+                                                      (state && menu_is_visible(app, *state))}),
                   ui.c(LinkBar, LinkBarProps{.app = app}))
                ->ref(app->column),
            status_line(ui, app, dirty), ask_dialog(ui, app, doc), drop_dialog(ui, app, doc),

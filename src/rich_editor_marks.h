@@ -666,6 +666,18 @@ inline Rect editor_in_view(EditorCore* c, u32 slot, Rect r, bool outer) {
   return {r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy};
 }
 
+inline Rect editor_clip_in_view(EditorCore* c, u32 slot, bool outer) {
+  const ui::Document* doc = c->ui ? c->ui->document() : nullptr;
+  ui::Element* owner = nullptr;
+  if (slot < c->slots.len && c->slots[slot].live)
+    owner = outer ? c->slots[slot].element.get() : editor_text_owner(c->slots[slot]);
+  ui::Element* root = c->root.get();
+  if (!doc || !owner || !root) return {};
+  const Rect clip = ui::element_box(owner, doc).clip, v = ui::element_box(root, doc).border;
+  if (clip.x1 <= clip.x0 || clip.y1 <= clip.y0) return {};
+  return {clip.x0 - v.x0, clip.y0 - v.y0, clip.x1 - v.x0, clip.y1 - v.y0};
+}
+
 // The mark the state's selection puts in `block` while the placer has not run for that state: a
 // hidden caret at its cursor or gap cursor (the placer moves it into place after layout), a frame
 // on its selected node. False when it puts none there. Blocks compare by node: a node shown twice
@@ -1188,7 +1200,10 @@ inline void editor_place_marks(EditorCore* c) {
   if (const EditorPreedit& pe = c->preedit; pe.active) {
     i32 start = 0;
     const u32 owner = editor_owner_at(c, pe.from, &start);
-    if (owner != kEditorNoSlot && editor_caret_rect(c, owner, start, pe.from, false, &c->ime_mark)) c->ime_slot = owner;
+    if (owner != kEditorNoSlot && editor_caret_rect(c, owner, start, pe.from, false, &c->ime_mark)) {
+      c->ime_slot = owner;
+      if (c->hover_slot == owner) editor_hover_clear(c);
+    }
   }
   editor_sort_marks(c);
   const ui::Document* doc = c->ui ? c->ui->document() : nullptr;
@@ -1243,7 +1258,13 @@ inline void editor_place_marks(EditorCore* c) {
           const f32 pad = 16.0f;
           if (c->head_mark.x0 - pad < sx) sx = max(0.0f, c->head_mark.x0 - pad);
           else if (c->head_mark.x1 + pad > sx + sw) sx = min(max_sx, c->head_mark.x1 + pad - sw);
-          if (sx != sc->scroll().x) sc->set_scroll({sx, sc->scroll().y});
+          if (sx != sc->scroll().x) {
+            sc->set_scroll({sx, sc->scroll().y});
+            if (c->on_scroll) {
+              Fn<void()> fn = c->on_scroll;
+              fn();
+            }
+          }
         }
       }
     }

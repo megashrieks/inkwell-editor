@@ -306,6 +306,10 @@ inline bool is_yaml_const_or_num(Str s) {
   return true;
 }
 
+// Block scalar state packs bit 32 as the active flag and bits 0..31 as min_indent (indent + 1).
+constexpr u64 kYamlBlockFlag = 1ULL << 32;
+constexpr u64 kYamlIndentMask = 0xFFFFFFFFULL;
+
 inline u64 lex_yaml_values(Str line, u32 i, u32 indent, bool allow_block_scalar, Array<syntax::Span>* out) {
   const u32 n = (u32)line.len();
   while (i < n && is_space(line[i])) ++i;
@@ -319,7 +323,8 @@ inline u64 lex_yaml_values(Str line, u32 i, u32 indent, bool allow_block_scalar,
     if (sp == n || line[sp] == '#') {
       push_span(out, i, k, syntax::Tok::Keyword);
       if (sp < n && line[sp] == '#') push_span(out, sp, n, syntax::Tok::Comment);
-      return (1ULL << 16) | (u64)(indent + 1);
+      const u32 min_indent = indent < 0xFFFFFFFFu ? indent + 1u : 0xFFFFFFFFu;
+      return kYamlBlockFlag | (u64)min_indent;
     }
   }
 
@@ -413,8 +418,8 @@ inline u64 lex_yaml_line(u64 state, Str line, Array<syntax::Span>* out) {
   u32 indent = 0;
   while (indent < n && line[indent] == ' ') ++indent;
 
-  if (state & (1ULL << 16)) {
-    const u32 min_indent = (u32)(state & 0xFFFFu);
+  if (state & kYamlBlockFlag) {
+    const u32 min_indent = (u32)(state & kYamlIndentMask);
     u32 non_ws = indent;
     while (non_ws < n && is_space(line[non_ws])) ++non_ws;
     if (non_ws == n) return state;  // blank line stays inside block scalar

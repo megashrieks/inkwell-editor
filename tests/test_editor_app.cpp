@@ -7006,4 +7006,549 @@ TEST(editor_app_code_block_syntax_languages_and_incremental_retokenize) {
     EXPECT(hg.stats.lines_scanned >= 3u && hg.stats.lines_scanned <= 5u);
   }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Wave 3A review regression tests (9 findings)
+
+TEST(editor_app_review_wave3a_escape_dismisses_hovered_popover) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_esc");
+  const Str path = dir.at("doc.md");
+  REQUIRE(write_file(path, "Caret stays here.\n\nVisit [Docs](https://example.com/guide) and [[Notes]] today.\n"));
+  Fixture f(path);
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  const Rect view_box = ui::element_box(box, &f.s.doc).border;
+  const i32 p1 = f.app.ed.state()->doc->content().offset_at(1) + 1;
+
+  // Keep caret in paragraph 0 so any popover comes purely from hover.
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 1, 1));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  f.s.focus(box);
+
+  auto send_escape = [&]() {
+    platform::Event ev{.kind = platform::EventKind::KeyDown};
+    ev.key = Key::Escape;
+    ev.time = f.s.clock;
+    const ui::EventResult r = f.s.rt.input(ev);
+    f.s.act();
+    return r;
+  };
+
+  // 1. Hover external link: first Escape consumes the key and dismisses hovered LinkPopover;
+  //    second Escape while pointer still rests on the link is NOT swallowed.
+  const Rect r0 = f.app.ed.coords_at_pos(p1 + 6);
+  const Rect r1 = f.app.ed.coords_at_pos(p1 + 10);
+  const V2 on_link{view_box.x0 + (r0.x0 + r1.x0) * 0.5f, view_box.y0 + (r0.y0 + r0.y1) * 0.5f};
+  f.s.pointer_move(on_link);
+  REQUIRE(f.s.query_by_test_id("editor-link-preview") != nullptr);
+
+  const ui::EventResult esc1 = send_escape();
+  EXPECT(esc1.prevented);
+  EXPECT(f.s.query_by_test_id("editor-link-preview") == nullptr);
+  editor::EditorHover hov;
+  EXPECT(!f.app.ed.hover(&hov));
+  EXPECT(!f.app.link_pop_held);
+  f.s.advance(250);
+  EXPECT(f.s.query_by_test_id("editor-link-preview") == nullptr);
+
+  EXPECT(!editor_app::link_preview_target(&f.app, nullptr));
+  const ui::EventResult esc2 = send_escape();
+  EXPECT(!esc2.prevented);
+
+  // 2. Hover [[Notes]] page-link chip: first Escape dismisses it immediately and clears hover;
+  //    second Escape while pointer still rests on the chip is NOT swallowed.
+  Element* chip = find_slot_el(box, "page-link");
+  REQUIRE(chip);
+  const Rect cb = ui::element_box(chip, &f.s.doc).border;
+  f.s.pointer_move({(cb.x0 + cb.x1) * 0.5f, (cb.y0 + cb.y1) * 0.5f});
+  REQUIRE(f.s.query_by_test_id("editor-link-preview") != nullptr);
+
+  const ui::EventResult esc3 = send_escape();
+  EXPECT(esc3.prevented);
+  EXPECT(f.s.query_by_test_id("editor-link-preview") == nullptr);
+  EXPECT(!f.app.ed.hover(&hov));
+  EXPECT(!f.app.link_pop_held);
+
+  const ui::EventResult esc4 = send_escape();
+  EXPECT(!esc4.prevented);
+}
+
+TEST(editor_app_review_wave3a_scrolled_code_block_gutter_and_margin_click) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_cgut");
+  const Str path = dir.at("wide.md");
+  String line1, line2;
+  for (u32 i = 0; i < 200; ++i) {
+    line1.append((char)('a' + (i % 26)));
+    line2.append((char)('A' + (i % 26)));
+  }
+  String md("```cpp\n");
+  md.append(line1.str());
+  md.append('\n');
+  md.append(line2.str());
+  md.append("\n```\n");
+  REQUIRE(write_file(path, md.str()));
+  Fixture f(path);
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  Element* blk = find_slot_el(box, "code-block");
+  Element* gutter = find_slot_el(blk, "code-block-gutter");
+  Element* scroller = find_slot_el(blk, "code-block-scroll");
+  Element* content = find_slot_el(blk, "code-block-content");
+  REQUIRE(blk && gutter && scroller && content);
+
+  // Scroll code-block-scroll horizontally by placing caret at end of line 1.
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 1 + 200, 1 + 200));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  REQUIRE(scroller->scroll().x > 100.0f);
+
+  // Clicking the line-number gutter on line 1 while horizontally scrolled clamps to column 0 (pos 1).
+  const Rect gbox = ui::element_box(gutter, &f.s.doc).border;
+  const f32 line1_y = gbox.y0 + 12.0f + 10.0f;
+  f.s.click_at({(gbox.x0 + gbox.x1) * 0.5f, line1_y});
+  EXPECT_EQ(f.app.ed.state()->selection.from(), 1);
+
+  // Scroll horizontally again and click gutter on line 2 -> column 0 of line 2 (offset 201).
+  scroller->set_scroll({220.0f, 0.0f});
+  f.s.act();
+  REQUIRE(scroller->scroll().x > 100.0f);
+  const f32 line2_y = gbox.y0 + 12.0f + 20.0f + 10.0f;
+  f.s.click_at({(gbox.x0 + gbox.x1) * 0.5f, line2_y});
+  EXPECT_EQ(f.app.ed.state()->selection.from(), 1 + 201);
+
+  // With a modest scroll (more content remaining to the right), clicking past the right edge of
+  // code-block-scroll clamps to sbox.x1 instead of jumping to column 200.
+  scroller->set_scroll({60.0f, 0.0f});
+  f.s.act();
+  const Rect sbox = ui::element_box(scroller, &f.s.doc).padding;
+  f.s.click_at({sbox.x1 + 20.0f, line1_y});
+  const i32 right_pos = f.app.ed.state()->selection.from();
+  EXPECT(right_pos > 1 + 20 && right_pos < 1 + 195);
+}
+
+TEST(editor_app_review_wave3a_scroll_clears_hover_and_hides_offscreen_caret_popover) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_scr");
+  const Str path = dir.at("tall.md");
+  String md("Visit [Docs](https://example.com/guide) here.\n\n");
+  for (int i = 1; i <= 60; ++i) {
+    char buf[32];
+    const int n = snprintf(buf, sizeof(buf), "Filler paragraph %02d.\n\n", i);
+    md.append(Str(buf, (usize)n));
+  }
+  REQUIRE(write_file(path, md.str()));
+  Fixture f(path);
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  const Rect view_box = ui::element_box(box, &f.s.doc).border;
+
+  // Part A: Hover link, move pointer into the popover (link_pop_inside == true), then scroll.
+  {
+    const i32 p2 = f.app.ed.state()->doc->content().offset_at(2) + 1;
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), p2, p2));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  const Rect r0 = f.app.ed.coords_at_pos(1 + 6);
+  const Rect r1 = f.app.ed.coords_at_pos(1 + 10);
+  const V2 on_link{view_box.x0 + (r0.x0 + r1.x0) * 0.5f, view_box.y0 + (r0.y0 + r0.y1) * 0.5f};
+  f.s.pointer_move(on_link);
+  Element* pop = f.s.query_by_test_id("editor-link-preview");
+  REQUIRE(pop);
+  const Rect pbox = ui::element_box(pop, &f.s.doc).border;
+  f.s.pointer_move({(pbox.x0 + pbox.x1) * 0.5f, (pbox.y0 + pbox.y1) * 0.5f});
+  EXPECT(f.app.link_pop_inside);
+
+  f.s.wheel(box, {0, -4});
+  EXPECT(f.s.query_by_test_id("editor-link-preview") == nullptr);
+  EXPECT(!f.app.link_pop_held);
+  EXPECT(!f.app.link_pop_inside);
+  editor::EditorHover hov;
+  EXPECT(!f.app.ed.hover(&hov));
+
+  // Part B: Caret popover hides when scrolled off-screen (both overscan-mounted and unmounted),
+  // and reappears cleanly when scrolled back into view.
+  f.app.ed.scroll_to_block(0);
+  f.s.act();
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 1 + 8, 1 + 8));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  REQUIRE(f.s.query_by_test_id("editor-link-preview") != nullptr);
+
+  // Moderate wheel scroll: paragraph 0 is scrolled above y=0 (still in overscan) -> popover hidden.
+  for (int i = 0; i < 6; ++i) f.s.wheel(box, {0, -3});
+  EXPECT(f.s.query_by_test_id("editor-link-preview") == nullptr);
+
+  // Far scroll: paragraph 0 is unmounted -> popover stays hidden (no bottom-left fallback).
+  f.app.ed.scroll_to_block(50);
+  f.s.act();
+  EXPECT(f.s.query_by_test_id("editor-link-preview") == nullptr);
+
+  // Scroll back to block 0 -> caret popover reappears anchored near the link.
+  f.app.ed.scroll_to_block(0);
+  f.s.act();
+  Element* pop_back = f.s.query_by_test_id("editor-link-preview");
+  REQUIRE(pop_back);
+  const Rect back_box = ui::element_box(pop_back, &f.s.doc).border;
+  EXPECT(back_box.y0 >= view_box.y0 && back_box.y0 < view_box.y0 + 160.0f);
+}
+
+TEST(editor_app_review_wave3a_find_highlights_clip_and_track_code_block_scroll) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_fhl");
+  const Str path = dir.at("code_find.md");
+  String line("needle_a ");
+  for (u32 i = 0; i < 140; ++i) line.append('x');
+  line.append(" needle_b ");
+  for (u32 i = 0; i < 140; ++i) line.append('y');
+  line.append(" needle_c");
+  String md("```cpp\n");
+  md.append(line.str());
+  md.append("\n```\n");
+  REQUIRE(write_file(path, md.str()));
+  Fixture f(path);
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  Element* blk = find_slot_el(box, "code-block");
+  Element* scroller = find_slot_el(blk, "code-block-scroll");
+  REQUIRE(blk && scroller);
+
+  f.s.key(Key::F, kMod);
+  type_text(f.s, "needle");
+  REQUIRE(f.app.find_hl_rects.len >= 1u);
+
+  const auto check_all_clipped = [&]() {
+    const Rect v = ui::element_box(box, &f.s.doc).border;
+    const Rect sc = ui::element_box(scroller, &f.s.doc).padding;
+    const f32 clip_x0 = sc.x0 - v.x0;
+    const f32 clip_x1 = sc.x1 - v.x0;
+    for (const editor_app::App::FindHighlightRect& hr : f.app.find_hl_rects) {
+      EXPECT(hr.x >= clip_x0 - 0.5f);
+      EXPECT(hr.x + hr.w <= clip_x1 + 0.5f);
+    }
+  };
+  check_all_clipped();
+  // Initially at scroll.x == 0, only the left match (needle_a) fits in view; needle_c is clipped out.
+  EXPECT_EQ(f.app.find_hl_rects.len, 1u);
+  const f32 initial_x = f.app.find_hl_rects[0].x;
+
+  // Scrolling code-block-scroll horizontally via wheel refreshes FindHighlights and clips against gutter/right edge.
+  f.s.wheel(scroller, {-2, 0});
+  if (scroller->scroll().x < 1.0f) {
+    // Fallback if wheel delta is vertical-only on this element: jump to active match 3 (needle_c) which auto-scrolls.
+    f.s.key(Key::Enter);
+    f.s.key(Key::Enter);
+  }
+  REQUIRE(scroller->scroll().x > 0.0f);
+  check_all_clipped();
+  // Now jump to needle_c via Find Next so caret auto-scrolls to the right end of the code block.
+  while (f.app.find_hit.number != 3) f.s.key(Key::Enter);
+  REQUIRE(scroller->scroll().x > 200.0f);
+  REQUIRE(f.app.find_hl_rects.len >= 1u);
+  check_all_clipped();
+  // needle_a was scrolled completely behind the gutter and must be clipped out; needle_c is now active and visible.
+  bool found_active = false;
+  for (const editor_app::App::FindHighlightRect& hr : f.app.find_hl_rects) {
+    if (hr.active) found_active = true;
+  }
+  EXPECT(found_active);
+  EXPECT(fabsf(f.app.find_hl_rects[0].x - initial_x) > 1.0f || f.app.find_hl_rects[0].active);
+}
+
+TEST(editor_app_review_wave3a_page_link_chip_shift_click_and_drag) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_chip");
+  const Str main_path = dir.at("main.md");
+  const Str alpha_path = dir.at("Alpha.md");
+  REQUIRE(write_file(alpha_path, "Alpha page\n"));
+  REQUIRE(write_file(main_path, "Before [[Alpha]] and [[MissingPage]] after.\n"));
+  Fixture f(main_path);
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  Array<Element*> chips;
+  collect_slot_els(box, "page-link", &chips);
+  REQUIRE_EQ(chips.len, 2u);
+
+  const auto shift_click_at = [&](V2 pt) {
+    platform::Event down{.kind = platform::EventKind::MouseDown,
+                         .mods = platform::ModShift,
+                         .button = platform::MouseButton::Left,
+                         .pos = pt};
+    down.clicks = 1;
+    down.time = f.s.clock;
+    f.s.rt.input(down);
+    f.s.act();
+    platform::Event up = down;
+    up.kind = platform::EventKind::MouseUp;
+    f.s.rt.input(up);
+    f.s.act();
+  };
+
+  // Locate chip model positions.
+  i32 alpha_pos = -1, missing_pos = -1;
+  f.app.ed.state()->doc->child(0)->for_each([&](const model::Node* ch, i32 off, i32) {
+    if (ch->type->name == Str("page_link")) {
+      if (ch->attr("title").str() == Str("Alpha")) alpha_pos = 1 + off;
+      else if (ch->attr("title").str() == Str("MissingPage")) missing_pos = 1 + off;
+    }
+  });
+  REQUIRE(alpha_pos > 1 && missing_pos > alpha_pos);
+
+  // 1. Shift+Click on existing [[Alpha]] chip extends selection and does NOT navigate away.
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 1, 1));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  const Rect ab = ui::element_box(chips[0], &f.s.doc).border;
+  shift_click_at({(ab.x0 + ab.x1) * 0.5f, (ab.y0 + ab.y1) * 0.5f});
+  EXPECT_EQ(title(f.s).str(), "main.md");
+  EXPECT(f.app.ed.state()->selection.is_text());
+  EXPECT_EQ(f.app.ed.state()->selection.from(), 1);
+  EXPECT(f.app.ed.state()->selection.to() >= alpha_pos);
+
+  // 2. Shift+Click on missing [[MissingPage]] chip extends selection instead of collapsing to NodeSelection.
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 1, 1));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  const Rect mb = ui::element_box(chips[1], &f.s.doc).border;
+  shift_click_at({(mb.x0 + mb.x1) * 0.5f, (mb.y0 + mb.y1) * 0.5f});
+  EXPECT(f.app.ed.state()->selection.is_text());
+  EXPECT_EQ(f.app.ed.state()->selection.from(), 1);
+  EXPECT(f.app.ed.state()->selection.to() >= missing_pos);
+
+  // 3. Drag-selection starting on [[MissingPage]] chip extends across following text.
+  const V2 drag_start{(mb.x0 + mb.x1) * 0.5f, (mb.y0 + mb.y1) * 0.5f};
+  f.s.drag_at(drag_start, {120.0f, 0.0f});
+  EXPECT(f.app.ed.state()->selection.is_text());
+  EXPECT(f.app.ed.state()->selection.from() <= missing_pos);
+  EXPECT(f.app.ed.state()->selection.to() > missing_pos + 2);
+
+  // 4. Plain single-click on [[MissingPage]] node-selects it and opens the popover with Create button.
+  f.s.click_at(drag_start);
+  EXPECT(f.app.ed.state()->selection.is_node());
+  EXPECT(f.s.query_by_test_id("editor-page-link-create") != nullptr);
+}
+
+TEST(editor_app_review_wave3a_suggest_menu_toggles_link_popover) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_menu");
+  const Str path = dir.at("menu.md");
+  REQUIRE(write_file(path, "Visit [Docs](https://example.com/guide) today.\n\n/he rest\n"));
+  Fixture f(path);
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  const Rect view_box = ui::element_box(box, &f.s.doc).border;
+  const i32 p1 = f.app.ed.state()->doc->content().offset_at(1) + 1;
+
+  // Hover Docs while caret is at the end of paragraph 1 (no suggest menu open).
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    const i32 end1 = p1 + f.app.ed.state()->doc->child(1)->content_size();
+    tr.set_selection(model::text_selection(tr.doc.get(), end1, end1));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  const Rect r0 = f.app.ed.coords_at_pos(1 + 6);
+  const Rect r1 = f.app.ed.coords_at_pos(1 + 10);
+  const V2 on_link{view_box.x0 + (r0.x0 + r1.x0) * 0.5f, view_box.y0 + (r0.y0 + r0.y1) * 0.5f};
+  f.s.pointer_move(on_link);
+  REQUIRE(f.s.query_by_test_id("editor-link-preview") != nullptr);
+  EXPECT(f.s.query_by_test_id("editor-menu") == nullptr);
+
+  // Move selection onto "/he" (pure selection change opens SuggestMenu -> notifies & hides LinkPopover).
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), p1 + 3, p1 + 3));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  REQUIRE(f.s.query_by_test_id("editor-menu") != nullptr);
+  EXPECT(f.s.query_by_test_id("editor-link-preview") == nullptr);
+
+  // Move selection back out of "/he" (pure selection change closes SuggestMenu -> LinkPopover reappears).
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 1 + 8, 1 + 8));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  EXPECT(f.s.query_by_test_id("editor-menu") == nullptr);
+  EXPECT(f.s.query_by_test_id("editor-link-preview") != nullptr);
+}
+
+TEST(editor_app_review_wave3a_ime_skips_composing_hover_and_maps_commit) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_ime");
+  const Str path = dir.at("ime_links.md");
+  REQUIRE(write_file(
+      path,
+      "Prefix [LinkA](https://a.example) [[ChipA]] suffix.\n\nSecond [LinkB](https://b.example) end.\n"));
+  Fixture f(path);
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  const Rect view_box = ui::element_box(box, &f.s.doc).border;
+
+  auto start_ime = [&](i32 sel_from, i32 sel_to, Str preedit) {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), sel_from, sel_to));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+    f.s.focus(box);
+    platform::Event st{.kind = platform::EventKind::CompositionStart};
+    st.time = f.s.clock;
+    f.s.rt.input(st);
+    f.s.act();
+    platform::Event up{.kind = platform::EventKind::CompositionUpdate};
+    up.text = preedit;
+    up.caret = (u32)preedit.len();
+    up.time = f.s.clock;
+    f.s.rt.input(up);
+    f.s.act();
+  };
+
+  // Part A: Hovering LinkA works at rest, clears when IME starts in paragraph 0, and stays suppressed
+  // on both LinkA and [[ChipA]] while composing in paragraph 0 (while LinkB in paragraph 1 still hovers).
+  const Rect la0 = f.app.ed.coords_at_pos(1 + 7);
+  const Rect la1 = f.app.ed.coords_at_pos(1 + 12);
+  const V2 on_link_a{view_box.x0 + (la0.x0 + la1.x0) * 0.5f, view_box.y0 + (la0.y0 + la0.y1) * 0.5f};
+  f.s.pointer_move(on_link_a);
+  editor::EditorHover hov;
+  REQUIRE(f.app.ed.hover(&hov));
+
+  start_ime(1, 7, "IME_PREEDIT");
+  EXPECT(!f.app.ed.hover(&hov));
+
+  f.s.pointer_move(on_link_a);
+  EXPECT(!f.app.ed.hover(&hov));
+
+  Element* chip_a = find_slot_el(box, "page-link");
+  REQUIRE(chip_a);
+  const Rect ca = ui::element_box(chip_a, &f.s.doc).border;
+  f.s.pointer_move({(ca.x0 + ca.x1) * 0.5f, (ca.y0 + ca.y1) * 0.5f});
+  EXPECT(!f.app.ed.hover(&hov));
+
+  const i32 p1 = f.app.ed.state()->doc->content().offset_at(1) + 1;
+  const Rect lb0 = f.app.ed.coords_at_pos(p1 + 7);
+  const Rect lb1 = f.app.ed.coords_at_pos(p1 + 12);
+  const V2 on_link_b{view_box.x0 + (lb0.x0 + lb1.x0) * 0.5f, view_box.y0 + (lb0.y0 + lb0.y1) * 0.5f};
+  f.s.pointer_move(on_link_b);
+  EXPECT(f.app.ed.hover(&hov));
+  EXPECT_EQ(hov.value.str(), "https://b.example");
+
+  // Part B: link_commit_and_map maps a downstream position accurately via tr.mapping.
+  const i32 mapped_b = editor_app::link_commit_and_map(&f.app, p1 + 7);
+  const i32 p1_after = f.app.ed.state()->doc->content().offset_at(1) + 1;
+  EXPECT_EQ(mapped_b, p1_after + 7);
+  model::LinkRange lr;
+  EXPECT(model::link_range_at(*f.app.ed.state(), mapped_b, &lr));
+  EXPECT(lr.mark && lr.mark->attr("href").str() == Str("https://b.example"));
+
+  // Part C: link_commit_and_map returns -1 when the IME commit overwrites [before_from, before_to) containing pos.
+  const i32 link_a_pos = 1 + 11;  // start of "LinkA" after "IME_PREEDIT"
+  start_ime(link_a_pos - 2, link_a_pos + 5, "REPLACED");
+  const i32 overwritten = editor_app::link_commit_and_map(&f.app, link_a_pos);
+  EXPECT_EQ(overwritten, -1);
+}
+
+TEST(editor_app_review_wave3a_creating_page_guards_commands_and_close) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_cpg");
+  const Str path = dir.at("note.md");
+  REQUIRE(write_file(path, "Clean document.\n"));
+  Fixture f(path);
+
+  f.app.creating_page = true;
+  EXPECT(!editor_app::request_close(&f.app));
+  const model::StateRef st = f.app.ed.state();
+  const editor_app::FileAct acts[] = {
+      editor_app::FileAct::New,
+      editor_app::FileAct::Open,
+      editor_app::FileAct::Save,
+      editor_app::FileAct::SaveAs,
+  };
+  for (editor_app::FileAct act : acts) {
+    const model::Command cmd = editor_app::file_cmd(&f.app, act);
+    EXPECT(!cmd.run(cmd, *st, nullptr, nullptr));
+  }
+
+  f.app.creating_page = false;
+  EXPECT(editor_app::request_close(&f.app));
+  for (editor_app::FileAct act : acts) {
+    const model::Command cmd = editor_app::file_cmd(&f.app, act);
+    EXPECT(cmd.run(cmd, *st, nullptr, nullptr));
+  }
+}
+
+TEST(editor_app_review_wave3a_yaml_block_scalar_large_indent) {
+  ArenaScope scope(scratch());
+  Array<syntax::Span> spans;
+
+  // Exact 16-bit wrap boundary (65535 spaces -> min_indent = 65536).
+  {
+    String header;
+    for (u32 i = 0; i < 65535u; ++i) header.append(' ');
+    header.append("desc: |");
+    spans.clear();
+    const u64 s1 = editor_app::code_hl_detail::lex_yaml_line(0, header.str(), &spans);
+    EXPECT((s1 & editor_app::code_hl_detail::kYamlBlockFlag) != 0);
+    EXPECT_EQ((u32)(s1 & editor_app::code_hl_detail::kYamlIndentMask), 65536u);
+
+    // Line at indent 0 must dedent out of the block scalar (would falsely stay inside if min_indent wrapped to 0).
+    spans.clear();
+    const u64 s_dedent = editor_app::code_hl_detail::lex_yaml_line(s1, "next: 1", &spans);
+    EXPECT_EQ(s_dedent, 0ULL);
+  }
+
+  // Indent >= 65536 (min_indent = 65537): line at 65537 stays inside; line at 100 dedents cleanly.
+  {
+    String header;
+    for (u32 i = 0; i < 65536u; ++i) header.append(' ');
+    header.append("body: >");
+    spans.clear();
+    const u64 s1 = editor_app::code_hl_detail::lex_yaml_line(0, header.str(), &spans);
+    EXPECT((s1 & editor_app::code_hl_detail::kYamlBlockFlag) != 0);
+    EXPECT_EQ((u32)(s1 & editor_app::code_hl_detail::kYamlIndentMask), 65537u);
+
+    String indented_body;
+    for (u32 i = 0; i < 65537u; ++i) indented_body.append(' ');
+    indented_body.append("still scalar");
+    spans.clear();
+    const u64 s2 = editor_app::code_hl_detail::lex_yaml_line(s1, indented_body.str(), &spans);
+    EXPECT_EQ(s2, s1);
+    REQUIRE(spans.len >= 1u);
+    EXPECT(spans[0].tok == syntax::Tok::String);
+
+    String less_indented;
+    for (u32 i = 0; i < 100u; ++i) less_indented.append(' ');
+    less_indented.append("key: 42");
+    spans.clear();
+    const u64 s3 = editor_app::code_hl_detail::lex_yaml_line(s2, less_indented.str(), &spans);
+    EXPECT_EQ(s3, 0ULL);
+  }
+}
 }  // namespace iw::test_editor_app
