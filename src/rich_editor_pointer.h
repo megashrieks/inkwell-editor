@@ -110,8 +110,10 @@ inline bool editor_hit_row(EditorCore* c, u32 index, V2 p, EditorHit* out) {
   i32 before = d->content().offset_at((i32)index);  // the position before node
   while (!node->is_textblock() && !node->is_leaf()) {
     const EditorBlockSlot& b = c->slots[slot];
-    const u32 n = (u32)node->child_count();
-    if (!n || b.shown.keys.len != n) return false;
+    const u32 total = (u32)node->child_count();
+    if (!total || b.shown.keys.len != total) return false;
+    const bool closed_toggle = node->type->name == "toggle" && !node->attr("open").truthy();
+    const u32 n = closed_toggle ? 1u : total;
     // A binary search over the children's tops: above, the last child whose box starts above the
     // point; below, the one after it.
     u32 lo = 0, hi = n, i = 0, s = 0, above_slot = 0, below_slot = 0;

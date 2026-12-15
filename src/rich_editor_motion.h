@@ -311,9 +311,17 @@ inline model::Selection editor_vertical_move(model::ViewLike* view, const model:
     if (dir > 0 ? group < last : group > 0) {
       target = editor_stop_near(c, dir > 0 ? group + 1 : group - 1, goal - editor_in_view(c, slot, {}).x0, &target_up);
     } else {
-      // The next textblock's first (last) visual line, or a block atom on the way.
-      const model::Selection next =
+      // The next textblock's first (last) visual line, or a block atom on the way, skipping hidden
+      // bodies of collapsed toggles cleanly without trapping the caret.
+      model::Selection next =
           model::block_stop(model::resolve(doc, dir > 0 ? pos.after(depth) : pos.before(depth)), dir, false, extend);
+      while (next) {
+        const model::ResolvedPos hp = next.is_node() ? next.from_pos() : next.head_pos();
+        const i32 hd = model::hidden_toggle_depth(hp);
+        if (hd < 0) break;
+        const i32 edge = dir > 0 ? hp.after(hd) : hp.before(hd) + 1 + hp.node(hd)->first_child()->node_size();
+        next = model::block_stop(model::resolve(doc, edge), dir, false, extend);
+      }
       if (!next) {
         target = dir > 0 ? pos.end(depth) : pos.start(depth);
       } else if (!next.is_text()) {

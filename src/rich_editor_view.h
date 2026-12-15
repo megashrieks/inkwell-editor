@@ -1369,6 +1369,13 @@ inline bool editor_run_control(EditorCore* c, const model::Command& cmd, bool al
   return ran;
 }
 
+inline bool editor_toggle_open(EditorCore* c, u32 slot) {
+  if (!c || !c->view.state) return false;
+  const i32 pos = editor_slot_pos(c, slot);
+  if (pos < 0) return false;
+  return editor_run_control(c, model::toggle_open(pos));
+}
+
 inline bool editor_cycle_callout(EditorCore* c, u32 slot) {
   if (!c || !c->view.state) return false;
   const i32 pos = editor_slot_pos(c, slot);
@@ -1985,6 +1992,7 @@ inline Str editor_row_spacing(const model::Node* block) {
   if (block->type->name == "horizontal_rule") return "py-4";
   if (block->type->name == "blockquote") return "py-4";
   if (block->type->name == "callout") return "py-3";
+  if (block->type->name == "toggle") return "py-1.5";
   if (block->type->name == "heading") {
     const i32 level = block->attr("level").int_or(1);
     if (level <= 1) return "pb-4";
@@ -2056,6 +2064,9 @@ inline Str editor_textblock_classes(const model::Node* block, bool marked, bool 
     return marked ? Str("relative isolate min-h-6 text-xs font-semibold uppercase tracking-wide text-muted-foreground")
                   : Str("min-h-6 text-xs font-semibold uppercase tracking-wide text-muted-foreground");
   }
+  if (block->type->name == "toggle_summary")
+    return marked ? Str("relative isolate min-h-6 text-sm font-medium leading-relaxed text-foreground")
+                  : Str("min-h-6 text-sm font-medium leading-relaxed text-foreground");
   if (nested)
     return marked ? Str("relative isolate min-h-6 text-sm leading-relaxed")
                   : Str("min-h-6 text-sm leading-relaxed");
@@ -2183,6 +2194,8 @@ inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
     const i32 level = clamp(block->attr("level").int_or(1), 1, 6);
     static constexpr Str kLevels[] = {"1", "2", "3", "4", "5", "6"};
     out->data("slot", "heading")->data("level", kLevels[level - 1]);
+  } else if (block->type->name == "toggle_summary") {
+    out->data("slot", "toggle-summary");
   } else if (is_code_block) {
     out->data("slot", "code-block");
   }
@@ -2261,10 +2274,13 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
   editor_child_keys(c, shown, block);
   const EditorPreedit& pe = c->preedit;
   const bool is_callout = block->type->name == "callout";
+  const bool is_toggle = block->type->name == "toggle";
+  const bool toggle_open = !is_toggle || block->attr("open").truthy();
   const u8 child_flags = is_callout ? kChildInCallout : 0;
   ui::Node** kids = ui.alloc<ui::Node*>((u32)block->child_count() + marks);
   u32 k = 0;
   block->for_each([&](const model::Node* child, i32 offset, i32 index) {
+    if (is_toggle && !toggle_open && index > 0) return;
     const i32 at = pos < 0 ? -1 : pos + 1 + offset;
     const bool shows = at >= 0 && pe.active && pe.from > at && pe.from < at + child->node_size();
     const u64 key = shown->keys[(u32)index];
@@ -2277,6 +2293,45 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                                  .flags = child_flags};
     kids[k++] = ui.c(editor_block_child, props)->key(key);
   });
+  if (is_toggle) {
+    ui::Node* chevron = ui.el(ui::Tag::Button,
+                              "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
+                              "text-muted-foreground hover:bg-muted hover:text-foreground",
+                              ui.icon("size-4", toggle_open ? ui::icons::ChevronDown : ui::icons::ChevronRight))
+                            ->tab_index(-1)
+                            ->data("slot", "toggle-chevron")
+                            ->aria("label", toggle_open ? Str("Collapse toggle") : Str("Expand toggle"))
+                            ->aria("expanded", toggle_open ? Str("true") : Str("false"))
+                            ->on(ui::EventType::PointerDown,
+                                 [](ui::Event& e) {
+                                   e.stop_propagation();
+                                   e.prevent_default();
+                                 })
+                            ->on_click([core, slot](ui::Event& e) {
+                              e.stop_propagation();
+                              if (EditorCore* ec = core.ptr()) editor_toggle_open(ec, slot);
+                            });
+    ui::Node* summary_wrap = ui.div("min-w-0 flex-1", k > 0 ? kids[0] : nullptr);
+    ui::Node* header = ui.div("flex items-start gap-1.5", chevron, summary_wrap)->data("slot", "toggle-header");
+    ui::Node** t_kids = ui.alloc<ui::Node*>(2 + marks);
+    u32 tk = 0;
+    t_kids[tk++] = header;
+    if (toggle_open && k > 1) {
+      t_kids[tk++] = ui.div("mt-1 ml-2.5 flex flex-col gap-1 border-l border-border/60 pl-4 text-foreground/90",
+                            Slice<ui::Node*>(kids + 1, k - 1))
+                         ->data("slot", "toggle-body");
+    }
+    const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, t_kids, &tk);
+    Str cls;
+    if (nested) {
+      cls = marked ? Str("relative isolate my-1.5 min-h-6") : Str("my-1.5 min-h-6");
+    } else {
+      cls = marked ? Str("relative isolate min-h-6") : Str("min-h-6");
+    }
+    return ui.div(cls, Slice<ui::Node*>(t_kids, tk))
+        ->data("slot", "toggle")
+        ->data("open", toggle_open ? Str("true") : Str("false"));
+  }
   if (is_callout) {
     const EditorCalloutLook look = editor_callout_look(block);
     const Str custom_icon = block->attr("icon").str();
