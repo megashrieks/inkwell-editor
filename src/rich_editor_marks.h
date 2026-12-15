@@ -52,7 +52,7 @@ namespace iw::editor::detail {
 // A slot for key's owner: its own when it renders again, else a fresh or reused one. A new slot
 // ticks the placer: the marks of a block that scrolled in or was rebuilt follow.
 inline u32 editor_register(EditorCore* c, u64 key, u32 parent, u32 index, const ui::StateHandle<u32>& tick,
-                           const ui::Ref<ui::Element*>& element) {
+                           const ui::Ref<ui::Element*>& element, const ui::Ref<ui::Element*>& text_element) {
   if (const u32* found = c->slot_of_key.find(key)) {
     if (editor_same(c->slots[*found].tick, tick)) return *found;
   }
@@ -75,6 +75,7 @@ inline u32 editor_register(EditorCore* c, u64 key, u32 parent, u32 index, const 
   b.mark_count = 0;
   b.tick = tick;
   b.element = element;
+  b.text_element = text_element;
   b.placed = 0;
   editor_drop_drawn(c, b);
   b.rendered_frame = 0;
@@ -243,6 +244,7 @@ inline void editor_free_slot(EditorCore* c, u32 s) {
   b.mark_count = 0;
   b.tick = {};
   b.element = {};
+  b.text_element = {};
   b.placed = 0;
   b.rendered_frame = 0;
   b.rendered_change = 0;
@@ -400,11 +402,25 @@ inline void editor_unplace(EditorMark* m, const ui::Element* owner) {
   m->h = p.y1 - p.y0;
 }
 
+inline ui::Element* editor_text_owner(const EditorBlockSlot& b) {
+  if (!b.live) return nullptr;
+  if (b.shown.node && b.shown.node->type->code) {
+    if (ui::Element* inner = b.text_element.get()) return inner;
+  }
+  return b.element.get();
+}
+
+inline ui::Element* editor_mark_owner(const EditorBlockSlot& b, const EditorMark& m) {
+  if (!b.live) return nullptr;
+  const bool inner = m.kind == EditorMarkKind::partial || (m.kind == EditorMarkKind::caret && !m.gap);
+  return inner ? editor_text_owner(b) : b.element.get();
+}
+
 inline bool editor_caret_rect(EditorCore* c, u32 slot, i32 start, i32 pos, bool upstream, EditorMark* out) {
   ui::Document* doc = c->ui ? c->ui->document() : nullptr;
   if (!doc || !doc->runtime || slot >= c->slots.len) return false;
   const EditorBlockSlot& b = c->slots[slot];
-  ui::Element* owner = b.live ? b.element.get() : nullptr;
+  ui::Element* owner = editor_text_owner(b);
   const model::Node* block = b.shown.node.get();
   if (!owner || !block || !block->is_textblock()) return false;
   // The preedit shows in place of [from, to): a caret from its start to its end shows at the input
@@ -488,6 +504,7 @@ inline bool editor_gap_rect(EditorCore* c, u32 slot, bool bottom, EditorMark* ou
   const f32 x0 = editor_snap(at.x0 + p.x0, s) - at.x0;
   const f32 y0 = editor_snap(at.y0 + p.y0 + (bottom ? h - bh : 0), s) - at.y0;
   *out = EditorMark{.kind = EditorMarkKind::caret,
+                    .gap = true,
                     .x0 = x0,
                     .y0 = y0,
                     .x1 = x0 + bw,
@@ -503,7 +520,7 @@ inline bool editor_gap_rect(EditorCore* c, u32 slot, bool bottom, EditorMark* ou
 // False while the block or the chip is not laid out.
 inline bool editor_frame_rect(EditorCore* c, u32 slot, i32 at, EditorMark* out) {
   const EditorBlockSlot& b = c->slots[slot];
-  const ui::Element* owner = b.live ? b.element.get() : nullptr;
+  const ui::Element* owner = at >= 0 ? editor_text_owner(b) : (b.live ? b.element.get() : nullptr);
   const model::Node* block = b.shown.node.get();
   if (!owner || !block) return false;
   Rect r{0, 0, owner->rect.w(), owner->rect.h()};
@@ -637,9 +654,11 @@ inline void editor_focus(EditorCore* c, bool focused) {
   editor_extras_show(c);
 }
 
-inline Rect editor_in_view(EditorCore* c, u32 slot, Rect r) {
+inline Rect editor_in_view(EditorCore* c, u32 slot, Rect r, bool outer) {
   const ui::Document* doc = c->ui ? c->ui->document() : nullptr;
-  ui::Element* owner = slot < c->slots.len && c->slots[slot].live ? c->slots[slot].element.get() : nullptr;
+  ui::Element* owner = nullptr;
+  if (slot < c->slots.len && c->slots[slot].live)
+    owner = outer ? c->slots[slot].element.get() : editor_text_owner(c->slots[slot]);
   ui::Element* root = c->root.get();
   if (!doc || !owner || !root) return {};
   const Rect o = ui::element_box(owner, doc).border, v = ui::element_box(root, doc).border;
@@ -658,6 +677,7 @@ inline bool editor_predict_mark(const model::Selection& sel, const model::Node* 
     const model::ResolvedPos& h = sel.head_pos();
     const model::Node* after = h.child_after();
     if ((after ? after : h.child_before()) != block) return false;
+    m->gap = true;
   } else if (const model::Node* node = sel.node()) {
     const model::ResolvedPos& from = sel.from_pos();
     m->kind = EditorMarkKind::frame;
@@ -759,7 +779,7 @@ inline void editor_mark_bind(EditorCore* c, const ui::detail::PaintRef& box, con
   m.box = box;
   m.fill = fill;
   m.bound = true;
-  if (m.w == 0) editor_unplace(&m, b.element.get());
+  if (m.w == 0) editor_unplace(&m, editor_mark_owner(b, m));
   editor_mark_apply(c, m, true);
 }
 
@@ -861,7 +881,10 @@ inline void editor_place_gap(EditorCore* c, const model::Selection& sel, bool ma
   } else if (!placed) {
     return;
   }
-  if (!placed) editor_unplace(&m, c->slots[owner].element.get());
+  if (!placed) {
+    editor_unplace(&m, c->slots[owner].element.get());
+    m.gap = true;
+  }
   editor_caret_mark(c, &m, main, placed);
   editor_push_mark(c, owner, m, run);
 }
@@ -893,7 +916,7 @@ inline void editor_place_head(EditorCore* c, const model::Selection& sel, bool m
     }
   }
   if (!cursor || (!main && !placed)) return;
-  if (!placed) editor_unplace(&m, c->slots[owner].element.get());
+  if (!placed) editor_unplace(&m, editor_text_owner(c->slots[owner]));
   editor_caret_mark(c, &m, main, placed);
   editor_push_mark(c, owner, m, run);
 }
@@ -935,7 +958,7 @@ inline void editor_place_partial(EditorCore* c, u32 slot, const model::Node* blo
   const bool after = to > ce;
   if (a > z || (a == z && !after)) return;
   ui::Document* doc = c->ui ? c->ui->document() : nullptr;
-  ui::Element* owner = c->slots[slot].element.get();
+  ui::Element* owner = editor_text_owner(c->slots[slot]);
   // The lines of the range's ends; without chips, the ones between are not read (see below).
   const EditorLineWant ends[] = {{.pos = a}, {.pos = z, .upstream = true}};
   if (!doc || !owner || !editor_line_items(c, slot, cs, {ends, 2})) {
@@ -1145,7 +1168,8 @@ inline void editor_place_part(EditorCore* c, const model::Selection& sel, bool m
 inline void editor_place_marks(EditorCore* c) {
   const u64 run = ++c->placer_runs;
   c->placed_changes = c->changes;
-  if (c->changes != c->blink_changes || c->preedit.serial != c->blink_preedit) {
+  const bool head_changed = c->changes != c->blink_changes || c->preedit.serial != c->blink_preedit;
+  if (head_changed) {
     c->blink_changes = c->changes;
     c->blink_preedit = c->preedit.serial;
     editor_blink_restart(c);
@@ -1203,6 +1227,27 @@ inline void editor_place_marks(EditorCore* c) {
     if (b.drawn.len) editor_redraw(c, b, frame);
   }
   swap(c->marked, c->marked_next);
+  // Keep typing caret horizontally visible inside a horizontally scrollable code block.
+  if (head_changed && c->head_slot != kEditorNoSlot && !c->head_mark.gap && c->head_slot < c->slots.len) {
+    const EditorBlockSlot& hb = c->slots[c->head_slot];
+    if (hb.live && hb.shown.node && hb.shown.node->type->code) {
+      ui::Element* text_el = hb.text_element.get();
+      ui::Element* sc = text_el ? text_el->parent : nullptr;
+      if (sc) {
+        const Rect sp = editor_padding_box(sc);
+        const f32 sw = sp.x1 - sp.x0;
+        const f32 cw = text_el->rect.w();
+        if (sw > 0 && cw > sw) {
+          const f32 max_sx = cw - sw;
+          f32 sx = clamp(sc->scroll().x, 0.0f, max_sx);
+          const f32 pad = 16.0f;
+          if (c->head_mark.x0 - pad < sx) sx = max(0.0f, c->head_mark.x0 - pad);
+          else if (c->head_mark.x1 + pad > sx + sw) sx = min(max_sx, c->head_mark.x1 + pad - sw);
+          if (sx != sc->scroll().x) sc->set_scroll({sx, sc->scroll().y});
+        }
+      }
+    }
+  }
 }
 
 // The owners of the positions waiting since a change (editor_deco_changed) have built the current
