@@ -1390,9 +1390,9 @@ inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
       [app, retried_from, active, visible, from = pv.from] {
         if (!active) return;
         if (!visible) {
+          retried_from.set(-1);
           if (LinkPreview cur;
               link_preview_target(app, &cur) && link_popover_anchor(app, cur, nullptr, nullptr, nullptr)) {
-            retried_from.set(-1);
             link_pop_bump(app);
           }
           return;
@@ -1651,6 +1651,7 @@ inline bool run_mark_editor_cmd(App* app, const char* mark_name) {
 
 struct FloatingFormatBarProps {
   App* app = nullptr;
+  bool suppressed = false;
   bool operator==(const FloatingFormatBarProps&) const = default;
 };
 
@@ -1683,7 +1684,7 @@ inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
   app->fmt_bar_tick = ui.use_state<u32>(0);
   app->fmt_bar_el = ui.use_ref<Element*>(nullptr);
   Document* doc = ui.document();
-  const bool want = fmt_bar_should_show(app);
+  const bool want = !p.suppressed && fmt_bar_should_show(app);
   Element* col = app->column.get();
   const f32 col_h = col ? col->rect.h() : 0.0f;
   const Rect sel_r = want ? app->ed.selection_bounds() : Rect{};
@@ -1699,10 +1700,8 @@ inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
         if (!visible) {
           Element* c = app->column.get();
           const f32 ch = c ? c->rect.h() : 0.0f;
-          if (link_popover_rect_visible(app->ed.selection_bounds(), ch) && retried_from.get() != sel_from) {
-            retried_from.set(sel_from);
-            fmt_bar_bump(app);
-          }
+          retried_from.set(-1);
+          if (link_popover_rect_visible(app->ed.selection_bounds(), ch)) fmt_bar_bump(app);
           return;
         }
         if (place_fmt_bar(app)) {
@@ -1845,6 +1844,8 @@ inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
 
 struct DocContextMenuProps {
   App* app = nullptr;
+  bool suppressed = false;
+  bool read_only = false;
   bool operator==(const DocContextMenuProps&) const = default;
 };
 
@@ -1905,7 +1906,7 @@ inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
   app->ctx_tick = ui.use_state<u32>(0);
   app->ctx_el = ui.use_ref<Element*>(nullptr);
   Document* doc = ui.document();
-  const bool open = app->ctx_open && app->ed.alive();
+  const bool open = !p.suppressed && app->ctx_open && app->ed.alive();
   ui.use_layout_effect(
       [app, open] {
         if (open) place_ctx_menu(app);
@@ -1915,7 +1916,7 @@ inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
   const model::StateRef state = app->ed.state();
   if (!state) return nullptr;
 
-  const bool can_edit = editable(app);
+  const bool can_edit = !p.read_only && editable(app);
   const bool has_sel = !state->selection.empty();
   const bool in_code = state->selection.from_pos().parent() && state->selection.from_pos().parent()->type->code &&
                        state->selection.to_pos().parent() && state->selection.to_pos().parent()->type->code;
@@ -2114,13 +2115,36 @@ inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
       ->test_id("editor-context-menu");
 }
 
-inline void place_all_overlays(App* app) {
+inline void overlays_on_placed(App* app) {
   if (!app || app->stopped || !app->ed.alive()) return;
   if (app->menu_el.get()) place_suggest_menu(app);
   if (app->link_el.get()) place_link_bar(app);
-  if (app->link_pop_el.get()) place_link_popover(app);
-  if (app->fmt_bar_el.get()) place_fmt_bar(app);
   if (app->ctx_el.get()) place_ctx_menu(app);
+  const bool had_pop = app->link_pop_el.get() != nullptr;
+  if (had_pop) {
+    if (!place_link_popover(app)) link_pop_bump(app);
+  } else if (LinkPreview cur;
+             link_preview_target(app, &cur) && link_popover_anchor(app, cur, nullptr, nullptr, nullptr)) {
+    link_pop_bump(app);
+  }
+  const bool had_fmt = app->fmt_bar_el.get() != nullptr;
+  if (had_fmt) {
+    if (!place_fmt_bar(app)) fmt_bar_bump(app);
+  } else if (fmt_bar_should_show(app)) {
+    Element* col = app->column.get();
+    const f32 col_h = col ? col->rect.h() : 0.0f;
+    if (link_popover_rect_visible(app->ed.selection_bounds(), col_h)) fmt_bar_bump(app);
+  }
+}
+
+inline void bump_overlays_on_resize(App* app) {
+  if (!app || app->stopped || !app->ed.alive()) return;
+  const model::StateRef state = app->ed.state();
+  if (app->menu_el.get() || (state && menu_is_visible(app, *state))) menu_bump(app);
+  if (app->link_el.get() || link_editing(app)) link_bump(app);
+  if (app->link_pop_el.get() || link_preview_target(app, nullptr)) link_pop_bump(app);
+  if (app->fmt_bar_el.get() || fmt_bar_should_show(app)) fmt_bar_bump(app);
+  if (app->ctx_open || app->ctx_el.get()) ctx_bump(app);
 }
 
 // Insert Image / Insert Attachment modal dialog: native file picker plus direct path/URL entry.
@@ -2345,7 +2369,7 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
               if (fabsf(w - app->col_obs_w) < 0.5f && fabsf(h - app->col_obs_h) < 0.5f) return;
               app->col_obs_w = w;
               app->col_obs_h = h;
-              place_all_overlays(app);
+              bump_overlays_on_resize(app);
             });
           }
         }
@@ -2381,6 +2405,7 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
       .on_hover_change = [app] { link_hover_changed(app); },
       .on_doc_change = [app](bool replaced) { overlays_on_doc_change(app, replaced); },
       .on_interaction_change = [app] { overlays_on_interaction_change(app); },
+      .on_placed = [app] { overlays_on_placed(app); },
       .on_context_menu = [app](Event& e) { open_doc_context_menu(app, e); },
       .on_copy_code = [app, doc](Str text) { return copy_plain_text(app, doc, text); },
       .doc_dir = doc_dir(app),
@@ -2407,6 +2432,10 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
                                  ->on_click([app] { theme_open(app); })),
               TooltipContent(ui, TooltipContentProps{.side = SideBottom}, ui.el(Tag::P, "", "Theme"))))
                         ->ref(app->theme_button);
+  const bool modal_open =
+      app->ask != Then::None || app->drop_open || app->theme_open || app->media_open != MediaKind::None;
+  const bool menu_open = state && menu_is_visible(app, *state);
+  const bool can_edit_doc = editable(app);
   return ui
       .div("flex h-screen flex-col overflow-hidden bg-background text-sm text-foreground",
            TitleBar(ui, TitleBarProps{.classes = "h-10 gap-1 ps-2"}, bar, ui.div("flex-1"), title, ui.div("flex-1"),
@@ -2417,13 +2446,14 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
                   ui.c(OutlineArea, OutlineAreaProps{.app = app}), ui.c(SuggestMenu, SuggestMenuProps{.app = app}),
                   ui.c(FindBar, FindBarProps{.app = app, .outline = outline}),
                   ui.c(LinkPopover,
-                       LinkPopoverProps{.app = app,
-                                        .suppressed = app->ask != Then::None || app->drop_open || app->theme_open ||
-                                                      app->media_open != MediaKind::None || app->ctx_open ||
-                                                      (state && menu_is_visible(app, *state))}),
+                       LinkPopoverProps{.app = app, .suppressed = modal_open || app->ctx_open || menu_open}),
                   ui.c(LinkBar, LinkBarProps{.app = app}),
-                  ui.c(FloatingFormatBar, FloatingFormatBarProps{.app = app}),
-                  ui.c(DocContextMenu, DocContextMenuProps{.app = app}))
+                  ui.c(FloatingFormatBar,
+                       FloatingFormatBarProps{.app = app,
+                                              .suppressed = modal_open || !can_edit_doc || app->find_open ||
+                                                            app->ctx_open || menu_open}),
+                  ui.c(DocContextMenu,
+                       DocContextMenuProps{.app = app, .suppressed = modal_open, .read_only = !can_edit_doc}))
                ->ref(app->column)
                ->on(EventType::FocusOut,
                     [app](Event& e) {

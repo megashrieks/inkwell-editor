@@ -1215,7 +1215,9 @@ inline bool menu_is_visible(App* app, const model::EditorState& state) {
 
 // Active link or [[Title]] page-link preview target (hover takes precedence over caret).
 inline bool link_preview_target(App* app, LinkPreview* out) {
-  if (!app->ed.alive() || app->ask != Then::None || app->drop_open || app->theme_open || app->ctx_open) return false;
+  if (!app->ed.alive() || app->ask != Then::None || app->drop_open || app->theme_open ||
+      app->media_open != MediaKind::None || app->ctx_open)
+    return false;
   const model::StateRef state = app->ed.state();
   if (!state) return false;
   if (menu_is_visible(app, *state)) return false;
@@ -2537,6 +2539,7 @@ inline void start_save(App* app, Str path, const model::Node* asked = nullptr) {
     app->drop_path.append(path);
     app->drop_doc = state->doc;
     app->drop_open = true;
+    ctx_menu_close(app);
     bump(app);
     return;
   }
@@ -2778,6 +2781,7 @@ inline void proceed(App* app, Then then) {
 inline void request(App* app, Then then) {
   if (!is_dirty(app)) return proceed(app, then);
   app->ask = then;
+  ctx_menu_close(app);
   bump(app);
 }
 
@@ -3305,6 +3309,7 @@ inline bool request_close(App* app) {
   }
   if (!is_dirty(app)) return true;
   app->ask = Then::Close;
+  ctx_menu_close(app);
   bump(app);
   return false;
 }

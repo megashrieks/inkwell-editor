@@ -257,6 +257,8 @@ struct EditorViewProps {
   Fn<void(bool)> on_doc_change{};
   // Called when pointer drag, table/image resize, or IME composition starts or ends.
   Fn<void()> on_interaction_change{};
+  // Called after editor_placer finishes updating caret and selection mark geometry.
+  Fn<void()> on_placed{};
   // Called on ContextMenu events on the document surface.
   Fn<void(ui::Event&)> on_context_menu{};
   // Called by a code block's Copy button to copy plain code text to the clipboard.
@@ -558,6 +560,7 @@ struct EditorCore {
   Fn<void()> on_hover_change;
   Fn<void(bool)> on_doc_change;
   Fn<void()> on_interaction_change;
+  Fn<void()> on_placed;
   Fn<void(ui::Event&)> on_context_menu;
   Fn<bool(Str)> on_copy_code;
   String doc_dir;
@@ -4615,6 +4618,7 @@ struct EditorViewComponentProps {
   Fn<void()> on_hover_change;
   Fn<void(bool)> on_doc_change;
   Fn<void()> on_interaction_change;
+  Fn<void()> on_placed;
   Fn<void(ui::Event&)> on_context_menu;
   Fn<bool(Str)> on_copy_code;
   Str doc_dir;
@@ -4732,6 +4736,7 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
       c->on_hover_change = {};
       c->on_doc_change = {};
       c->on_interaction_change = {};
+      c->on_placed = {};
       c->on_context_menu = {};
       c->on_copy_code = {};
       c->on_open_attachment = {};
@@ -4813,6 +4818,7 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
   c->on_hover_change = p.on_hover_change;
   c->on_doc_change = p.on_doc_change;
   c->on_interaction_change = p.on_interaction_change;
+  c->on_placed = p.on_placed;
   c->on_context_menu = p.on_context_menu;
   c->on_copy_code = p.on_copy_code;
   c->on_open_attachment = p.on_open_attachment;
@@ -5314,6 +5320,7 @@ inline ui::Node* editor_view(ui::Ui& ui, const EditorHandle& editor, const Edito
                                               .on_hover_change = props.on_hover_change,
                                               .on_doc_change = props.on_doc_change,
                                               .on_interaction_change = props.on_interaction_change,
+                                              .on_placed = props.on_placed,
                                               .on_context_menu = props.on_context_menu,
                                               .on_copy_code = props.on_copy_code,
                                               .doc_dir = props.doc_dir,

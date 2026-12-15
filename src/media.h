@@ -161,8 +161,10 @@ inline int media_hex_val(char c) {
   return -1;
 }
 
-// Decodes %XX escapes into out; returns true when at least one escape was decoded without NUL/control bytes.
-inline bool media_percent_decode(Str raw, String* out) {
+// Decodes %XX escapes into out; returns true when at least one escape was decoded without
+// NUL/control bytes. Sets *had_control_out to true when any %00..%1F or %7F escape is present.
+inline bool media_percent_decode(Str raw, String* out, bool* had_control_out = nullptr) {
+  if (had_control_out) *had_control_out = false;
   if (!out) return false;
   out->clear();
   bool changed = false;
@@ -172,7 +174,10 @@ inline bool media_percent_decode(Str raw, String* out) {
       const int lo = media_hex_val(raw[i + 2]);
       if (hi >= 0 && lo >= 0) {
         const unsigned char b = (unsigned char)((hi << 4) | lo);
-        if (b <= 0x1F || b == 0x7F) return false;
+        if (b <= 0x1F || b == 0x7F) {
+          if (had_control_out) *had_control_out = true;
+          return false;
+        }
         out->append((char)b);
         i += 2;
         changed = true;
@@ -232,12 +237,26 @@ inline bool media_utf8_to_wide(Str s, Array<wchar_t>* out) {
 }
 #endif
 
+// Returns true when raw is a UNC/protocol-relative path (or decodes to one after up to 4
+// percent-decoding passes with ASCII whitespace trimming), or contains percent-encoded ASCII
+// control bytes (%00..%1F, %7F) so URL/path validators fail closed.
 inline bool media_is_unc_or_decoded(Str raw) {
   const Str s = media_trim_ascii(raw);
   if (media_is_unc(s)) return true;
-  if (find(s, '%') >= 0) {
-    String decoded;
-    if (media_percent_decode(s, &decoded) && media_is_unc(decoded.str())) return true;
+  if (find(s, '%') < 0) return false;
+  String cur;
+  cur.append(s);
+  String next;
+  for (int pass = 0; pass < 4; ++pass) {
+    if (find(cur.str(), '%') < 0) break;
+    bool had_ctrl = false;
+    const bool changed = media_percent_decode(cur.str(), &next, &had_ctrl);
+    if (had_ctrl) return true;
+    if (!changed) break;
+    const Str trimmed = media_trim_ascii(next.str());
+    if (media_is_unc(trimmed)) return true;
+    cur.clear();
+    cur.append(trimmed);
   }
   return false;
 }
