@@ -141,9 +141,15 @@ struct EditorThemeModel {
 
   void retarget() {
     cursor = ordinal_of(shown_row);
-    if (cursor < 0 && matches) {
-      preview_row(0, true);
-      return;
+    if (cursor < 0) {
+      if (matches) {
+        preview_row(0, true);
+        return;
+      }
+      if (committed_row) {
+        shown_row = committed_row;
+        if (theme && &theme->row() != committed_row) theme->set_row(*committed_row);
+      }
     }
     reveal = cursor >= 0;
     ++stamp;
@@ -391,13 +397,17 @@ inline Node* ThemeDialogBody(Ui& ui, const ThemeDialogProps& p) {
     };
   });
 
+  const bool apply_disabled = m.cursor < 0 && m.shown_mode == m.committed_mode;
   Node* footer = ui.div(kDialogFooter,
                         Button(ui,
                                {.variant = ButtonVariant::Outline,
                                 .on_click = [app, model, tick] { detail::theme_dialog_cancel(app, model, tick, false); }},
                                "Cancel")
                             ->test_id("editor-theme-cancel"),
-                        Button(ui, {.on_click = [app, model, tick] { detail::theme_dialog_confirm(app, model, tick); }}, "Apply")
+                        Button(ui,
+                               {.disabled = apply_disabled,
+                                .on_click = [app, model, tick] { detail::theme_dialog_confirm(app, model, tick); }},
+                               "Apply")
                             ->test_id("editor-theme-apply"))
                      ->data("slot", "dialog-footer");
 

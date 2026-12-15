@@ -458,7 +458,8 @@ int main(int argc, char** argv) {
     pf::file_dialog(desc, done);
   };
   if (settings_file.len()) {
-    app->host.save_settings = [path = settings_file.str()](const EditorSettings& s) { settings_save(path, s); };
+    app->settings_file = move(settings_file);
+    app->host.save_settings = [app](const EditorSettings& s) { settings_save(app->settings_file.str(), s); };
   }
   // Close button asks the app first (unsaved changes, save in flight); OS file drops open .md/.txt files.
   win->on_event_first = [app, win](const pf::Event& e) {

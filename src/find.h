@@ -16,6 +16,7 @@
 // and the transaction that selects the match carries the new field. Without a query (the bar is
 // closed) a transaction reads nothing.
 #include "counts.h"
+#include "text/boundaries.h"
 
 namespace editor_app {
 
@@ -44,10 +45,25 @@ inline model::RcRef finds_make(Str query, u64 matches, FindOptions opts = {}) {
 
 inline char find_lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c; }
 
-// ASCII word byte (letter, digit, underscore) or non-ASCII UTF-8 byte; inline leaf sentinels (0x01)
-// and punctuation/whitespace are non-word boundaries for whole-word matching.
-inline bool find_is_word_byte(u8 b) {
-  return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80;
+// Decodes the UTF-8 codepoint immediately before pos and reports whether it is a word character.
+// Inline-leaf sentinels (0x01) and invalid or truncated UTF-8 sequences are treated as non-word.
+inline bool find_word_before(Str text, usize pos) {
+  if (pos == 0 || (u8)text[pos - 1] == 0x01) return false;
+  usize start = pos - 1;
+  const usize floor = pos >= 4 ? pos - 4 : 0;
+  while (start > floor && (((u8)text[start]) & 0xC0) == 0x80) --start;
+  u32 cp = 0;
+  const u32 used = utf8_decode(text.ptr + start, pos - start, &cp);
+  if (!used || start + used != pos || cp == 0x01) return false;
+  return text::word_class(cp) == text::WordClass::Word;
+}
+
+inline bool find_word_at(Str text, usize pos) {
+  if (pos >= text.len() || (u8)text[pos] == 0x01) return false;
+  u32 cp = 0;
+  const u32 used = utf8_decode(text.ptr + pos, text.len() - pos, &cp);
+  if (!used || cp == 0x01) return false;
+  return text::word_class(cp) == text::WordClass::Word;
 }
 
 // query prepared for matching, into out: ASCII letters lowered unless match_case is set.
@@ -90,9 +106,7 @@ template<typename F> u64 each_match(Str text, Str query, const F& f, bool whole_
     if (i < 0) break;
     const usize pos = (usize)i;
     if (whole_word) {
-      const bool left_ok = pos == 0 || !find_is_word_byte((u8)text[pos - 1]);
-      const bool right_ok = pos + qlen == text.len() || !find_is_word_byte((u8)text[pos + qlen]);
-      if (!left_ok || !right_ok) {
+      if (find_word_before(text, pos) || find_word_at(text, pos + qlen)) {
         at = pos + 1;
         continue;
       }

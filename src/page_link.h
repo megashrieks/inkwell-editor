@@ -65,7 +65,7 @@ inline bool page_link_attrs_from_dom(const format::DomNode* el, Str, Array<model
   return true;
 }
 
-inline const model::ParseRule kPageLinkParse[] = {{.tag = "span", .get_attrs = page_link_attrs_from_dom}};
+inline const model::ParseRule kPageLinkParse[] = {{.tag = "span[data-page-link]", .get_attrs = page_link_attrs_from_dom}};
 
 // The title as is: the parser takes everything between [[ and ]], so nothing is escaped.
 inline bool page_link_md_write(const model::Node* node, format::MdWriter&, const model::Node*, i32, String& out) {
