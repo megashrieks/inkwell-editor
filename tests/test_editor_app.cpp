@@ -4678,4 +4678,110 @@ TEST(editor_app_aesthetics_link_hover_underline) {
   f.s.pointer_move({10.0f, 10.0f});
   EXPECT(!link_underlined());
 }
+
+// Issue #4: Divider (horizontal_rule) visual rendering, selection, move, and delete.
+TEST(editor_app_divider_rendering_and_spacing) {
+  ArenaScope scope(scratch());
+  TempDir dir("edhr04a");
+  const Str path = dir.at("hr.md");
+  REQUIRE(write_file(path, "Above\n\n---\n\nBelow\n\n> Quoted\n>\n> ---\n"));
+  Fixture f(path);
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  Array<Element*> rules;
+  collect_slot_els(box, "horizontal-rule", &rules);
+  REQUIRE_EQ(rules.len, 2u);
+
+  // Accessible role is separator; no literal "horizontal_rule" or "---" text chip in DOM.
+  EXPECT_EQ(ui::role_of(rules[0]), Role::Separator);
+  EXPECT_EQ(ui::testing::text_content(rules[0]).str(), "");
+  EXPECT(!f.s.query_by_text("horizontal_rule", ui::testing::Match::Substring));
+  EXPECT(!f.s.query_by_text("---", ui::testing::Match::Exact));
+
+  // Full-width 1px border-border rule line centered vertically with 24px (my-6) rhythm.
+  Element* line0 = find_slot_el(rules[0], "horizontal-rule-line");
+  REQUIRE(line0 && line0->style);
+  EXPECT(fabsf(line0->rect.h() - 1.0f) < 0.1f);
+  EXPECT(fabsf(line0->style->layout.border[ui::SideTop] - 1.0f) < 0.01f);
+  EXPECT(fabsf(line0->rect.w() - rules[0]->rect.w()) < 1.0f);
+  EXPECT(line0->rect.w() > 300.0f);
+
+  // Top-level row wrapper provides py-4 (16px) + inner py-2 (8px) = 24px above and below the 1px line.
+  Element* row0 = rules[0]->parent;
+  REQUIRE(row0 && row0->style);
+  EXPECT(fabsf(row0->style->layout.padding[ui::SideTop].px - 16.0f) < 0.1f);
+  EXPECT(fabsf(row0->style->layout.padding[ui::SideBottom].px - 16.0f) < 0.1f);
+  EXPECT(fabsf(rules[0]->style->layout.padding[ui::SideTop].px - 8.0f) < 0.1f);
+  EXPECT(fabsf(rules[0]->style->layout.padding[ui::SideBottom].px - 8.0f) < 0.1f);
+  EXPECT(fabsf(row0->rect.h() - 49.0f) < 0.5f);
+
+  // Nested divider uses my-4 (16px margin) + py-2 (8px padding) = 24px rhythm too.
+  REQUIRE(rules[1]->style);
+  EXPECT(fabsf(rules[1]->style->layout.margin[ui::SideTop].px - 16.0f) < 0.1f);
+  EXPECT(fabsf(rules[1]->style->layout.margin[ui::SideBottom].px - 16.0f) < 0.1f);
+}
+
+TEST(editor_app_divider_select_move_and_delete) {
+  ArenaScope scope(scratch());
+  TempDir dir("edhr04b");
+  const Str path = dir.at("hr_ops.md");
+  REQUIRE(write_file(path, "Alpha\n\n---\n\nBeta\n"));
+  Fixture f(path);
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  Element* rule = find_slot_el(box, "horizontal-rule");
+  REQUIRE(rule);
+  EXPECT(!ui::find_attr(rule, "data-selected"));
+
+  // Clicking the divider node-selects it and shows a visible selection ring + highlight.
+  const Rect rb = ui::element_box(rule, &f.s.doc).border;
+  f.s.click_at({(rb.x0 + rb.x1) * 0.5f, (rb.y0 + rb.y1) * 0.5f});
+  EXPECT(f.app.ed.state()->selection.is_node());
+  EXPECT_EQ(f.app.ed.state()->selection.node()->type->name, "horizontal_rule");
+  rule = find_slot_el(box, "horizontal-rule");
+  REQUIRE(rule);
+  const ui::Attr* sel_attr = ui::find_attr(rule, "data-selected");
+  EXPECT(sel_attr && sel_attr->value == "true");
+  EXPECT(rule->child_count >= 2u);  // line + selection frame ring overlay
+
+  // Arrow Down enters "Beta"; Arrow Up from "Beta" node-selects the divider again.
+  f.s.key(Key::Down);
+  EXPECT(f.app.ed.state()->selection.is_text());
+  rule = find_slot_el(box, "horizontal-rule");
+  REQUIRE(rule);
+  EXPECT(!ui::find_attr(rule, "data-selected"));
+
+  f.s.key(Key::Up);
+  EXPECT(f.app.ed.state()->selection.is_node());
+  EXPECT_EQ(f.app.ed.state()->selection.node()->type->name, "horizontal_rule");
+  rule = find_slot_el(box, "horizontal-rule");
+  REQUIRE(rule && ui::find_attr(rule, "data-selected"));
+
+  // Alt+Up moves the divider above "Alpha"; Alt+Down moves it back between "Alpha" and "Beta".
+  f.s.key(Key::Up, platform::ModAlt);
+  EXPECT(f.app.ed.state()->selection.is_node());
+  EXPECT_EQ(f.app.ed.state()->doc->child(0)->type->name, "horizontal_rule");
+  EXPECT_EQ(f.app.ed.state()->doc->child(1)->text_content().str(), "Alpha");
+
+  f.s.key(Key::Down, platform::ModAlt);
+  EXPECT(f.app.ed.state()->selection.is_node());
+  EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "Alpha");
+  EXPECT_EQ(f.app.ed.state()->doc->child(1)->type->name, "horizontal_rule");
+
+  // Delete removes the selected divider; Mod+Z restores it; Backspace also removes it.
+  f.s.key(Key::Delete);
+  EXPECT_EQ(f.app.ed.state()->doc->child_count(), 2);
+  EXPECT(!find_slot_el(box, "horizontal-rule"));
+
+  f.s.key(Key::Z, kMod);
+  EXPECT_EQ(f.app.ed.state()->doc->child_count(), 3);
+  EXPECT(f.app.ed.state()->selection.is_node());
+  EXPECT(find_slot_el(box, "horizontal-rule"));
+
+  f.s.key(Key::Backspace);
+  EXPECT_EQ(f.app.ed.state()->doc->child_count(), 2);
+  EXPECT(!find_slot_el(box, "horizontal-rule"));
+}
 }  // namespace iw::test_editor_app
