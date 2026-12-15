@@ -55,8 +55,10 @@
 #include "ui/components/menubar.h"
 #include "ui/components/popover.h"
 #include "ui/components/titlebar.h"
+#include "ui/components/tooltip.h"
 #include "ui/text_input.h"
 #include "document.h"
+#include "theme_dialog.h"
 
 namespace editor_app {
 
@@ -888,7 +890,7 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
     if (!app->picked) return;
     app->picked = false;
     e.prevent_default();
-    if (app->ask == Then::None && !app->drop_open) focus_document(app, doc, last_input_keyboard(doc));
+    if (app->ask == Then::None && !app->drop_open && !app->theme_open) focus_document(app, doc, last_input_keyboard(doc));
   };
   const model::StateRef state = app->ed.state();
   Node** menus = ui.alloc<Node*>(kMenuCount);
@@ -942,15 +944,32 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
       .placeholder = {.text = "Start writing, or type '/' for commands...",
                       .block_text = block_placeholder,
                       .only_current = false}};
+  app->theme_button = ui.use_ref<Element*>(nullptr);
+  Node* theme_btn = ui.div(
+      "flex shrink-0 items-center",
+      ui.c(Tooltip, TooltipProps{},
+           ui.c(TooltipTrigger, TooltipTriggerProps{},
+                ui.el(Tag::Button,
+                      "me-1 inline-flex size-8 shrink-0 items-center justify-center rounded-none text-muted-foreground "
+                      "transition-colors outline-none hover:bg-primary-text/10 hover:text-primary-text "
+                      "active:bg-primary-text/15 focus-visible:ring-1 focus-visible:ring-ring [&_svg]:size-4",
+                      ui.icon("", icons::Palette))
+                    ->aria("label", "Theme")
+                    ->test_id("editor-theme-button")
+                    ->on_click([app] { theme_open(app); })),
+           ui.c(TooltipContent, TooltipContentProps{.side = SideBottom}, ui.el(Tag::P, "", "Theme"))))
+                        ->ref(app->theme_button);
   return ui
       .div("flex h-screen flex-col overflow-hidden bg-background text-sm text-foreground",
-           ui.c(TitleBar, TitleBarProps{.classes = "h-10 gap-1 ps-2"}, bar, ui.div("flex-1"), title, ui.div("flex-1")),
+           ui.c(TitleBar, TitleBarProps{.classes = "h-10 gap-1 ps-2"}, bar, ui.div("flex-1"), title, ui.div("flex-1"),
+                theme_btn),
            file_banner(ui, app),
            ui.div("relative flex min-h-0 flex-1 flex-col", editor::editor_view(ui, app->ed, view),
                   ui.c(OutlineArea, OutlineAreaProps{.app = app}), ui.c(SuggestMenu, SuggestMenuProps{.app = app}),
                   ui.c(FindBar, FindBarProps{.app = app, .outline = outline}), ui.c(LinkBar, LinkBarProps{.app = app}))
                ->ref(app->column),
-           status_line(ui, app, dirty), ask_dialog(ui, app, doc), drop_dialog(ui, app, doc))
+           status_line(ui, app, dirty), ask_dialog(ui, app, doc), drop_dialog(ui, app, doc),
+           ui.c(ThemeDialog, ThemeDialogProps{.app = app}))
       // The file keys where the document does not have the focus (the menu bar, a banner's button).
       ->on(EventType::KeyDown,
            [app](Event& e) {

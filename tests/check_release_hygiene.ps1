@@ -1,7 +1,7 @@
 # Verifies that the shipping Release binary (build\release\editor.exe) is strictly lean:
 # - exists, non-empty, no .pdb and no test executable in build\release\
 # - raw binary bytes contain zero debug/dev/bench/capture/test strings
-# - rejects --screenshot, --bench, --plugins with exit code 2 and clean user diagnostics
+# - rejects --screenshot, --bench, --plugins, --theme with exit code 2 and clean user diagnostics
 # - accepts --version and --help with exit code 0 and clean user output
 param(
     [string]$Exe = ''
@@ -38,6 +38,7 @@ $forbidden = @(
     '--scenario',
     '--blocks',
     '--plugins',
+    '--theme',
     'IW_EDITOR_CAPTURE_ONLY_V1',
     'capture-only',
     'build\debug\',
@@ -125,6 +126,12 @@ try {
         throw "--plugins stderr missing clean unknown option message: $($r.Stderr)"
     }
 
+    $r = Invoke-Release @('--theme', 'dark')
+    if ($r.ExitCode -ne 2) { throw "--theme returned $($r.ExitCode), expected 2" }
+    if ($r.Stderr -notmatch 'unknown option: --theme') {
+        throw "--theme stderr missing clean unknown option message: $($r.Stderr)"
+    }
+
     # --version must exit 0 and print version
     $r = Invoke-Release @('--version')
     if ($r.ExitCode -ne 0) { throw "--version returned $($r.ExitCode), expected 0 (stderr: $($r.Stderr))" }
@@ -132,13 +139,10 @@ try {
         throw "--version output did not contain version: $($r.Stdout)"
     }
 
-    # --help must exit 0, mention --theme, and never mention --screenshot, --bench, or --plugins
+    # --help must exit 0 and never mention --screenshot, --bench, --plugins, or --theme
     $r = Invoke-Release @('--help')
     if ($r.ExitCode -ne 0) { throw "--help returned $($r.ExitCode), expected 0 (stderr: $($r.Stderr))" }
-    if ($r.Stdout -notlike '*--theme*') {
-        throw "--help output did not mention --theme: $($r.Stdout)"
-    }
-    foreach ($bad in '--screenshot', '--bench', '--plugins', 'capture-only') {
+    foreach ($bad in '--screenshot', '--bench', '--plugins', '--theme', 'capture-only') {
         if ($r.Stdout -like "*$bad*") {
             throw "--help output leaked forbidden flag $bad"
         }

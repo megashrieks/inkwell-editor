@@ -4,7 +4,6 @@
 //   editor [path]              Opens a window with the file (a missing file opens empty, and the
 //                              first save creates it). Ctrl+S saves, Ctrl+Shift+S saves as,
 //                              Ctrl+O opens another file, Ctrl+N starts a new document.
-//   --theme light|dark         Override the system color theme.
 //   --help, -h                 Print usage and exit.
 //   --version, -v              Print version and exit.
 //
@@ -74,18 +73,6 @@ static void attach_console_if_needed() {
 static void attach_console_if_needed() {}
 #endif
 
-// The window's color before its first frame: the theme's background token, so the window does
-// not flash another color while the GPU starts.
-static Color window_background(bool dark) {
-  Color c = pf::WindowDesc{}.background;
-  for (const ui::ThemeToken& t : ui::ui_tokens()) {
-    if (strcmp(t.name, "background") != 0) continue;
-    Color parsed;
-    if (ui::parse_color(cstr(dark && t.dark ? t.dark : t.light), &parsed)) c = parsed;
-  }
-  return c;
-}
-
 // The arguments after the program's name, in UTF-8 (in scratch()). On Windows main's argv is in
 // the code page, which cannot hold every name (a Greek file name in a Western code page): the
 // arguments come from the wide command line instead.
@@ -102,10 +89,11 @@ static bool utf8_args(int argc, char** argv, Array<const char*>& out) {
 
 struct Options {
   String path;
-  ui::ThemeMode theme = ui::ThemeMode::System;
   bool show_help = false;
   bool show_version = false;
 #if IW_DEV
+  ui::ThemeMode theme = ui::ThemeMode::System;
+  bool has_theme = false;
   PluginSet plugins = PluginSet::All;
   bench::Options bench;
 #endif
@@ -120,7 +108,7 @@ static void print_usage(FILE* out) {
 #endif
   fprintf(out, "       editor --help | -h | --version | -v\n");
 #else
-  fprintf(out, "usage: editor [path] [--theme light|dark]\n");
+  fprintf(out, "usage: editor [path]\n");
   fprintf(out, "       editor --help | -h | --version | -v\n");
 #endif
 }
@@ -129,11 +117,18 @@ static int print_help() {
   attach_console_if_needed();
   fprintf(stdout, "Inkwell Editor %s\n\n", IW_APP_VERSION);
   print_usage(stdout);
+#if IW_DEV
   fprintf(stdout,
           "\noptions:\n"
-          "  --theme light|dark   Override the system color theme\n"
+          "  --theme light|dark   Override the color theme mode (dev/debug only)\n"
           "  -h, --help           Show this help message and exit\n"
           "  -v, --version        Show version information and exit\n");
+#else
+  fprintf(stdout,
+          "\noptions:\n"
+          "  -h, --help           Show this help message and exit\n"
+          "  -v, --version        Show version information and exit\n");
+#endif
   fflush(stdout);
   return 0;
 }
@@ -157,7 +152,9 @@ static int cli_error(Str msg) {
 static bool parse_args(Slice<const char*> args, Options& o, String& err) {
   for (usize i = 0; i < args.len; i++) {
     const char* a = args[i];
+#if IW_DEV
     const bool value = i + 1 < args.len;
+#endif
     if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
       o.show_help = true;
       continue;
@@ -181,7 +178,6 @@ static bool parse_args(Slice<const char*> args, Options& o, String& err) {
       }
       continue;
     }
-#endif
     if (strcmp(a, "--theme") == 0) {
       if (!value) {
         err.append("missing value for --theme (expected light or dark)");
@@ -194,7 +190,11 @@ static bool parse_args(Slice<const char*> args, Options& o, String& err) {
         err.appendf("invalid value for --theme: %s (expected light or dark)", v);
         return false;
       }
-    } else if (a[0] && a[0] != '-' && !o.path.len()) {
+      o.has_theme = true;
+      continue;
+    }
+#endif
+    if (a[0] && a[0] != '-' && !o.path.len()) {
       o.path.append(cstr(a));
     } else if (a[0] == '-') {
       err.appendf("unknown option: %s", a);
@@ -405,13 +405,23 @@ int main(int argc, char** argv) {
   run.startup.process = pf::process_start_time_ns();
   run.startup.main = main_ns;
 #endif
-  const bool dark = o.theme == ui::ThemeMode::Dark || (o.theme == ui::ThemeMode::System && pf::system_theme().dark);
   App* app = heap_new<App>();
+  String settings_file;
 #if IW_DEV
+  if (!bench) {
+    ArenaScope scope(scratch());
+    settings_file.append(settings_path(scratch()));
+    if (settings_file.len()) settings_load(settings_file.str(), &app->settings);
+  }
   if (bench && run.scenario == bench::Scenario::Memory) run.path = file.str();
   else app->path.append(file.str());
   app->plugins = o.plugins;
 #else
+  {
+    ArenaScope scope(scratch());
+    settings_file.append(settings_path(scratch()));
+    if (settings_file.len()) settings_load(settings_file.str(), &app->settings);
+  }
   app->path.append(file.str());
 #endif
   String title;
@@ -419,8 +429,14 @@ int main(int argc, char** argv) {
   title.append(" - Editor");
 
   ui::AppWindow* win = heap_new<ui::AppWindow>();
+  win->rt.set_system_theme(pf::system_theme());
+  if (app->settings.theme) win->rt.theme.set_row(*app->settings.theme);
+  win->rt.theme.set_mode(app->settings.mode);
+#if IW_DEV
+  if (o.has_theme) win->rt.theme.set_mode(o.theme);
+#endif
   const pf::WindowDesc desc = {.title = title.str(), .width = 1280, .height = 800, .min_width = 480, .min_height = 320,
-                               .background = window_background(dark), .title_bar = pf::TitleBar::Auto};
+                               .background = window_background(win->rt.theme), .title_bar = pf::TitleBar::Auto};
   gpu::SurfaceOptions so;
 #if IW_DEV
   so.auto_attach = !bench;
@@ -440,9 +456,11 @@ int main(int argc, char** argv) {
     desc.parent = win->window;
     pf::file_dialog(desc, done);
   };
+  if (settings_file.len()) {
+    app->host.save_settings = [path = settings_file.str()](const EditorSettings& s) { settings_save(path, s); };
+  }
   // The close button (or the system) asks the app first: unsaved changes, a save in flight.
   win->on_event_first = [app](const pf::Event& e) { return e.kind == pf::EventKind::Close && !request_close(app); };
-  win->rt.theme.set_mode(o.theme);
   win->rt.mount(EditorApp, EditorAppProps{app});
   start(app);
   // The first frame shows the document: wait for the read a little (a slow volume does not hold the
