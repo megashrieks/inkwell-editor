@@ -96,11 +96,15 @@ inline constexpr MenuEntry kFileMenu[] = {
 inline constexpr MenuEntry kEditMenu[] = {
     {"Undo", "Mod-z", "undo", Act::Named, 0, 0},
     {"Redo", model::kMacKeys ? "Mod-Shift-z" : "Mod-y", "redo", Act::Named, 0, 0},
-    {"Select all", "Mod-a", "", Act::SelectAll, 1, 0},
-    {"Move block up", "Alt-Up", "moveBlockUp", Act::Named, 2, 0},
-    {"Move block down", "Alt-Down", "moveBlockDown", Act::Named, 2, 0},
-    {"Find", "Mod-f", "find", Act::Named, 3, 0},
-    {"Find and replace", "Mod-h", "findReplace", Act::Named, 3, 0},
+    {"Cut", "Mod-x", "cut", Act::Named, 1, 0},
+    {"Copy", "Mod-c", "copy", Act::Named, 1, 0},
+    {"Paste", "Mod-v", "paste", Act::Named, 1, 0},
+    {"Paste Without Formatting", "Mod-Shift-v", "pastePlainText", Act::Named, 1, 0},
+    {"Select all", "Mod-a", "", Act::SelectAll, 2, 0},
+    {"Move block up", "Alt-Up", "moveBlockUp", Act::Named, 3, 0},
+    {"Move block down", "Alt-Down", "moveBlockDown", Act::Named, 3, 0},
+    {"Find", "Mod-f", "find", Act::Named, 4, 0},
+    {"Find and replace", "Mod-h", "findReplace", Act::Named, 4, 0},
 };
 inline constexpr MenuEntry kFormatMenu[] = {
     {"Bold", "Mod-b", "strong", Act::Mark, 0, 0},
@@ -309,7 +313,7 @@ inline Node* MenuList(Ui& ui, const MenuListProps& p) {
     }
     group = e.group;
     const bool read_only_ok = p.menu == kFileMenuIndex || e.act == Act::SelectAll ||
-                              (e.act == Act::Named && cstr(e.name) == Str("find"));
+                              (e.act == Act::Named && (cstr(e.name) == Str("find") || cstr(e.name) == Str("copy")));
     const bool can = (edits || read_only_ok) && model::run_command(c, *state, nullptr, app->ed.view());
     Node* keys = nullptr;
     if (e.keys) {

@@ -377,6 +377,20 @@ inline bool media_is_blocked_executable(Str path) {
   return false;
 }
 
+// True when raw is a safe raster data:image/* URI (excludes SVG and non-image data URIs).
+inline bool media_is_safe_data_image_uri(Str raw) {
+  const Str s = media_trim_ascii(raw);
+  if (!s.len() || media_has_control_chars(s)) return false;
+  static const Str kSafeDataImages[] = {
+      "data:image/png;", "data:image/jpeg;", "data:image/jpg;",  "data:image/gif;",
+      "data:image/webp;", "data:image/bmp;", "data:image/avif;",
+  };
+  for (usize i = 0; i < IW_COUNT(kSafeDataImages); ++i) {
+    if (media_starts_with_ci(s, kSafeDataImages[i])) return true;
+  }
+  return false;
+}
+
 // True when a URL or local path is safe to emit in standalone HTML export for image[src] or
 // attachment[href]. Rejects javascript:, vbscript:, file:, UNC/protocol-relative paths, control
 // characters, and unsafe data: URIs (allowing only raster data:image/* for images).
@@ -386,15 +400,7 @@ inline bool media_is_safe_export_url(Str raw, bool allow_data_image) {
   if (media_has_control_chars(s) || media_is_unc_or_decoded(s)) return false;
   if (media_has_scheme_prefix(s) || media_has_url_scheme(s)) {
     if (media_is_remote_http_url(s)) return true;
-    if (allow_data_image) {
-      static const Str kSafeDataImages[] = {
-          "data:image/png;", "data:image/jpeg;", "data:image/jpg;",  "data:image/gif;",
-          "data:image/webp;", "data:image/bmp;", "data:image/avif;",
-      };
-      for (usize i = 0; i < IW_COUNT(kSafeDataImages); ++i) {
-        if (media_starts_with_ci(s, kSafeDataImages[i])) return true;
-      }
-    }
+    if (allow_data_image && media_is_safe_data_image_uri(s)) return true;
     return false;
   }
   return true;

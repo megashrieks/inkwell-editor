@@ -39,8 +39,145 @@ static Element* entry(Screen& s, Str label) {
 }
 static String title(Screen& s) { return ui::testing::text_content(s.get_by_test_id("editor-title")); }
 
+struct MockClipboard {
+  struct CustomEntry {
+    String mime;
+    Array<u8> bytes;
+  };
+  String text;
+  String html;
+  Array<u8> png;
+  Array<String> files;
+  Array<CustomEntry> custom;
+  u32 writes = 0;
+  u32 reads = 0;
+
+  void clear() {
+    text.clear();
+    html.clear();
+    png.clear();
+    files.clear();
+    custom.clear();
+  }
+
+  void set_text(Str t) {
+    clear();
+    text.append(t);
+  }
+
+  void set_html(Str h, Str t = {}) {
+    clear();
+    html.append(h);
+    text.append(t);
+  }
+
+  void set_png(Slice<const u8> bytes) {
+    clear();
+    png.reserve((u32)bytes.len);
+    for (u8 b : bytes) png.push(b);
+  }
+
+  void set_custom(Str mime, Str payload, Str t = {}, Str h = {}) {
+    clear();
+    text.append(t);
+    html.append(h);
+    CustomEntry& e = custom.emplace();
+    e.mime.append(mime);
+    e.bytes.reserve((u32)payload.len());
+    for (usize i = 0; i < payload.len(); ++i) e.bytes.push((u8)payload[i]);
+  }
+
+  bool write(const platform::TransferData& data) {
+    clear();
+    ++writes;
+    text.append(data.text);
+    html.append(data.html);
+    if (data.png.len) {
+      png.reserve((u32)data.png.len);
+      for (u8 b : data.png) png.push(b);
+    }
+    for (Str f : data.files) files.push(String(f));
+    for (const platform::CustomData& c : data.custom) {
+      CustomEntry& e = custom.emplace();
+      e.mime.append(c.type);
+      e.bytes.reserve((u32)c.bytes.len);
+      for (u8 b : c.bytes) e.bytes.push(b);
+    }
+    return true;
+  }
+
+  u32 formats() const {
+    u32 f = 0;
+    if (text.len()) f |= platform::FormatText;
+    if (html.len()) f |= platform::FormatHtml;
+    if (png.len) f |= platform::FormatPng;
+    if (files.len) f |= platform::FormatFiles;
+    return f;
+  }
+
+  bool has(Str mime) const {
+    for (const CustomEntry& e : custom)
+      if (e.mime.str() == mime) return true;
+    return false;
+  }
+
+  static Str copy_str_to_arena(Arena& a, Str s) {
+    if (!s.len()) return {};
+    char* p = arena_array<char>(a, s.len());
+    memcpy(p, s.ptr, s.len());
+    return {p, s.len()};
+  }
+
+  bool read(Arena& a, u32 want_formats, Slice<const Str> want_custom, platform::TransferData* out) {
+    if (!out) return false;
+    *out = {};
+    ++reads;
+    bool any = false;
+    if ((want_formats & platform::FormatText) && text.len()) {
+      out->text = copy_str_to_arena(a, text.str());
+      any = true;
+    }
+    if ((want_formats & platform::FormatHtml) && html.len()) {
+      out->html = copy_str_to_arena(a, html.str());
+      any = true;
+    }
+    if ((want_formats & platform::FormatPng) && png.len) {
+      u8* buf = arena_array<u8>(a, png.len);
+      memcpy(buf, png.data, png.len);
+      out->png = {buf, png.len};
+      any = true;
+    }
+    if ((want_formats & platform::FormatFiles) && files.len) {
+      Str* arr = arena_array<Str>(a, files.len);
+      for (u32 i = 0; i < files.len; ++i) arr[i] = copy_str_to_arena(a, files[i].str());
+      out->files = {arr, files.len};
+      any = true;
+    }
+    if (want_custom.len && custom.len) {
+      Array<platform::CustomData> matched;
+      for (Str req : want_custom) {
+        for (const CustomEntry& e : custom) {
+          if (e.mime.str() == req) {
+            u8* buf = e.bytes.len ? arena_array<u8>(a, e.bytes.len) : nullptr;
+            if (e.bytes.len) memcpy(buf, e.bytes.data, e.bytes.len);
+            matched.push({copy_str_to_arena(a, e.mime.str()), {buf, e.bytes.len}});
+            any = true;
+            break;
+          }
+        }
+      }
+      if (matched.len) {
+        platform::CustomData* arr = arena_array<platform::CustomData>(a, matched.len);
+        for (u32 i = 0; i < matched.len; ++i) arr[i] = matched[i];
+        out->custom = {arr, matched.len};
+      }
+    }
+    return any;
+  }
+};
+
 // The window the app runs in, as a test sees it: the OS titles it got, the closes it was asked
-// for, and the file dialog open now, which the test answers.
+// for, the file dialog open now, and a private in-memory clipboard (never touches OS clipboard).
 struct FakeHost {
   Array<String> titles;
   u32 closes = 0;
@@ -48,6 +185,7 @@ struct FakeHost {
   platform::FileDialogKind kind = platform::FileDialogKind::Open;
   String name;  // the Save dialog's suggested file name
   Fn<void(const platform::FileDialogResult&)> done;  // the open dialog's; null: none is open
+  MockClipboard clip;
 
   // Closes the open dialog, path chosen (empty: cancelled).
   void answer(Str path) {
@@ -71,6 +209,17 @@ static editor_app::Host host_of(FakeHost* h) {
     h->name.append(d.name);
     h->done = done;
   };
+  host.copy_text = [h](Str t) {
+    h->clip.set_text(t);
+    ++h->clip.writes;
+    return true;
+  };
+  host.clipboard_write = [h](const platform::TransferData& data) { return h->clip.write(data); };
+  host.clipboard_read = [h](Arena& a, u32 formats, Slice<const Str> custom, platform::TransferData* out) {
+    return h->clip.read(a, formats, custom, out);
+  };
+  host.clipboard_formats = [h] { return h->clip.formats(); };
+  host.clipboard_has = [h](Str mime) { return h->clip.has(mime); };
   return host;
 }
 
@@ -9315,5 +9464,716 @@ TEST(editor_app_media_image_formats_route_unsupported_to_attachments) {
   EXPECT_EQ(a2->attr("mime").str(), "image/webp");
   EXPECT_EQ(a3->attr("href").str(), "g.bmp");
   EXPECT_EQ(a3->attr("mime").str(), "image/bmp");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Issue #3: Rich clipboard (Cut, Copy, Paste, Paste Without Formatting, security sanitization,
+// URL-over-selection link wrapping, tabular table paste, clipboard image paste, focus isolation).
+
+static bool doc_has_mark(const model::Node* doc, Str mark_name, Str expected_text = {}, Str expected_href = {}) {
+  bool found = false;
+  doc->descendants([&](const model::Node* n, i32, const model::Node*, i32) {
+    if (found || !n->is_text()) return !found;
+    const model::MarkSet* ms = n->marks;
+    if (!ms) return true;
+    for (u32 i = 0; i < ms->count; ++i) {
+      if (ms->items()[i]->type->name == mark_name) {
+        if (expected_text.len() && n->text() != expected_text) continue;
+        if (expected_href.len() && (!ms->items()[i]->attr("href").is_string() ||
+                                    ms->items()[i]->attr("href").str() != expected_href))
+          continue;
+        found = true;
+        return false;
+      }
+    }
+    return true;
+  });
+  return found;
+}
+
+TEST(editor_app_clipboard_rich_copy_cut_paste_roundtrip) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3c_rt");
+  const Str path = dir.at("rich.md");
+  REQUIRE(write_file(path,
+                     "Alpha **bold** *italic* [Docs](https://example.com/docs)\n\n"
+                     "- [x] Checked task\n"
+                     "- [ ] Open task\n\n"
+                     "> [!warning]\n"
+                     "> Heads up\n\n"
+                     "<details open>\n"
+                     "<summary>Toggle head</summary>\n\n"
+                     "Toggle body\n\n"
+                     "</details>\n\n"
+                     "```cpp\n"
+                     "int x = 1;\n"
+                     "```\n\n"
+                     "Target:\n"));
+  String saved_text;
+  String saved_html;
+  Array<u8> saved_slice;
+  {
+    Fixture f(path);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+
+    // Append a mention and a page_link to paragraph 0, plus an image and attachment block.
+    {
+      const model::StateRef st = f.app.ed.state();
+      const model::Schema* sc = st->schema();
+      const i32 p0_end = st->doc->child(0)->node_size() - 1;
+      model::Transaction tr = st->tr();
+      const model::NodeType* mention_t = sc->node_type("mention");
+      const model::NodeType* pl_t = sc->node_type("page_link");
+      REQUIRE(mention_t && pl_t);
+      model::AttrInit m_init[] = {{"id", model::Value::string("u1")}, {"label", model::Value::string("Ada")}};
+      model::NodeRef m_node = mention_t->create(mention_t->compute_attrs({m_init, 2}).get());
+      model::AttrInit p_init[] = {{"title", model::Value::string("Roadmap")}};
+      model::NodeRef p_node = pl_t->create(pl_t->compute_attrs({p_init, 1}).get());
+      tr.insert(p0_end, p_node.get());
+      tr.insert(p0_end, m_node.get());
+      const i32 before_target = tr.doc->content().offset_at(tr.doc->child_count() - 1);
+      model::NodeRef img = editor_app::make_image_node(sc, "https://example.com/pic.png", "Diagram", "Fig 1");
+      model::NodeRef att = editor_app::make_attachment_node(sc, "notes/spec.pdf", "spec.pdf", 2048, "application/pdf");
+      REQUIRE(img && att);
+      tr.insert(before_target, att.get());
+      tr.insert(before_target, img.get());
+      model::close_history(tr);
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+
+    // Select from start of paragraph 0 through the end of the attachment block and press Mod+C.
+    const i32 target_off = f.app.ed.state()->doc->content().offset_at(f.app.ed.state()->doc->child_count() - 1);
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 1, target_off));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    f.s.focus(box);
+    f.s.key(Key::C, kMod);
+
+    EXPECT_EQ(f.host.clip.writes, 1u);
+    EXPECT(f.host.clip.text.len() > 0);
+    EXPECT(f.host.clip.html.len() > 0);
+    EXPECT(f.host.clip.has(editor_app::kInkwellSliceMime));
+
+    {
+      ArenaScope copy_scope(scratch());
+      platform::TransferData copied{};
+      const Str want[] = {editor_app::kInkwellSliceMime};
+      REQUIRE(f.host.clip.read(scratch(), platform::FormatAll, {want, 1}, &copied));
+      saved_text.append(copied.text);
+      saved_html.append(copied.html);
+      REQUIRE(copied.custom.len == 1);
+      saved_slice.reserve((u32)copied.custom[0].bytes.len);
+      for (u8 b : copied.custom[0].bytes) saved_slice.push(b);
+    }
+
+    // Cut removes the selected inline word in one undo step and places it on the clipboard.
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 7, 11));  // "bold"
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    f.s.focus(box);
+    f.s.key(Key::X, kMod);
+    EXPECT_EQ(f.host.clip.text.str(), "bold");
+    EXPECT(!doc_has_mark(f.app.ed.state()->doc.get(), "strong", "bold"));
+    f.s.key(Key::Z, kMod);
+    EXPECT(doc_has_mark(f.app.ed.state()->doc.get(), "strong", "bold"));
+
+    // Pasting rich content inside a code block inserts plain text without marks.
+    {
+      const model::Node* doc = f.app.ed.state()->doc.get();
+      i32 code_pos = -1;
+      doc->descendants([&](const model::Node* n, i32 pos, const model::Node*, i32) {
+        if (code_pos < 0 && n->type->name == "code_block") code_pos = pos + 1 + n->content_size();
+        return code_pos < 0;
+      });
+      REQUIRE(code_pos > 0);
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), code_pos, code_pos));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    f.s.focus(box);
+    f.s.key(Key::V, kMod);
+    const model::Node* cb_after = nth_node_of_type(f.app.ed.state()->doc.get(), "code_block", 0);
+    REQUIRE(cb_after);
+    EXPECT_EQ(cb_after->text_content().str(), "int x = 1;bold");
+  }
+
+  // Paste into a fresh document (single active Fixture) to verify complete lossless round-trip.
+  Fixture dst;
+  platform::CustomData custom = {editor_app::kInkwellSliceMime, {saved_slice.data, saved_slice.len}};
+  dst.host.clip.write(platform::TransferData{
+      .text = saved_text.str(),
+      .html = saved_html.str(),
+      .custom = {&custom, 1},
+  });
+  dst.s.focus(document_box(dst.s));
+  dst.s.key(Key::V, kMod);
+
+  const model::Node* ddoc = dst.app.ed.state()->doc.get();
+  EXPECT(doc_has_mark(ddoc, "strong", "bold"));
+  EXPECT(doc_has_mark(ddoc, "em", "italic"));
+  EXPECT(doc_has_mark(ddoc, "link", "Docs", "https://example.com/docs"));
+  const model::Node* dm = nth_node_of_type(ddoc, "mention", 0);
+  const model::Node* dp = nth_node_of_type(ddoc, "page_link", 0);
+  const model::Node* dt0 = nth_node_of_type(ddoc, "task_item", 0);
+  const model::Node* dt1 = nth_node_of_type(ddoc, "task_item", 1);
+  const model::Node* dco = nth_node_of_type(ddoc, "callout", 0);
+  const model::Node* dtog = nth_node_of_type(ddoc, "toggle", 0);
+  const model::Node* dcb = nth_node_of_type(ddoc, "code_block", 0);
+  const model::Node* dimg = nth_node_of_type(ddoc, "image", 0);
+  const model::Node* datt = nth_node_of_type(ddoc, "attachment", 0);
+  REQUIRE(dm && dp && dt0 && dt1 && dco && dtog && dcb && dimg && datt);
+  EXPECT_EQ(dm->attr("label").str(), "Ada");
+  EXPECT_EQ(dp->attr("title").str(), "Roadmap");
+  EXPECT(dt0->attr("checked").truthy());
+  EXPECT(!dt1->attr("checked").truthy());
+  EXPECT_EQ(dco->attr("variant").str(), "warning");
+  EXPECT(dtog->attr("open").truthy());
+  EXPECT_EQ(dcb->attr("language").str(), "cpp");
+  EXPECT_EQ(dcb->text_content().str(), "int x = 1;");
+  EXPECT_EQ(dimg->attr("src").str(), "https://example.com/pic.png");
+  EXPECT_EQ(dimg->attr("alt").str(), "Diagram");
+  EXPECT_EQ(datt->attr("href").str(), "notes/spec.pdf");
+  EXPECT_EQ(datt->attr("name").str(), "spec.pdf");
+
+  // Single undo reverts the entire pasted slice; redo restores it.
+  dst.s.key(Key::Z, kMod);
+  EXPECT_EQ(dst.blocks().str(), "");
+  if (model::kMacKeys) dst.s.key(Key::Z, kMod | platform::ModShift);
+  else dst.s.key(Key::Y, kMod);
+  EXPECT(doc_has_mark(dst.app.ed.state()->doc.get(), "strong", "bold"));
+}
+
+TEST(editor_app_clipboard_plain_text_html_and_markdown_paste) {
+  ArenaScope scope(scratch());
+  Fixture f;
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  f.s.focus(box);
+
+  // External HTML paste parses rich marks and structure.
+  f.host.clip.set_html("<p>Hello <strong>world</strong> and <a href=\"https://example.com\">link</a></p>",
+                       "Hello world and link");
+  f.s.key(Key::V, kMod);
+  EXPECT_EQ(f.blocks().str(), "Hello world and link");
+  EXPECT(doc_has_mark(f.app.ed.state()->doc.get(), "strong", "world"));
+  EXPECT(doc_has_mark(f.app.ed.state()->doc.get(), "link", "link", "https://example.com"));
+
+  // Mod+Shift+V (Paste Without Formatting) strips all marks and HTML.
+  f.s.key(Key::A, kMod);
+  f.host.clip.set_html("<p><strong>Bold</strong> and <em>italic</em></p>", "Plain line 1\r\nPlain line 2");
+  f.s.key(Key::V, kMod | platform::ModShift);
+  EXPECT_EQ(f.blocks().str(), "Plain line 1|Plain line 2");
+  EXPECT(!doc_has_mark(f.app.ed.state()->doc.get(), "strong"));
+  EXPECT(!doc_has_mark(f.app.ed.state()->doc.get(), "em"));
+
+  // Mod+Shift+V falls back to HTML text extraction when only HTML is present on clipboard.
+  f.s.key(Key::A, kMod);
+  f.host.clip.set_html("<p><em>Only</em> <strong>HTML</strong></p>", "");
+  f.s.key(Key::V, kMod | platform::ModShift);
+  EXPECT_EQ(f.blocks().str(), "Only HTML");
+  EXPECT(!doc_has_mark(f.app.ed.state()->doc.get(), "strong"));
+  EXPECT(!doc_has_mark(f.app.ed.state()->doc.get(), "em"));
+
+  // External Markdown plain text parses heading, bullet list, bold, and link cleanly.
+  f.s.key(Key::A, kMod);
+  f.host.clip.set_text("# Spec\n\n- **Fast** [Site](https://example.org)\n");
+  f.s.key(Key::V, kMod);
+  const model::Node* doc = f.app.ed.state()->doc.get();
+  const model::Node* h = nth_node_of_type(doc, "heading", 0);
+  const model::Node* li = nth_node_of_type(doc, "list_item", 0);
+  REQUIRE(h && li);
+  EXPECT_EQ(h->text_content().str(), "Spec");
+  EXPECT(doc_has_mark(doc, "strong", "Fast"));
+  EXPECT(doc_has_mark(doc, "link", "Site", "https://example.org"));
+}
+
+TEST(editor_app_clipboard_sanitizes_malicious_urls_and_unc) {
+  ArenaScope scope(scratch());
+  Fixture f;
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  f.s.focus(box);
+
+  // External HTML with malicious links and unsafe images (javascript:, vbscript:, file:, SVG data:, UNC).
+  f.host.clip.set_html(
+      "<p>"
+      "<a href=\"javascript:alert(1)\"><strong>JS</strong></a> "
+      "<a href=\"vbscript:msgbox(1)\">VBS</a> "
+      "<a href=\"file:///etc/passwd\">FILE</a> "
+      "<a href=\"data:text/html,&lt;script&gt;alert(1)&lt;/script&gt;\">DATA</a> "
+      "<a href=\"\\\\evil\\share\\doc.pdf\">UNC1</a> "
+      "<a href=\"//evil/share/doc.pdf\">UNC2</a> "
+      "<a href=\"%5c%5cevil%5cshare%5cdoc.pdf\">UNC3</a> "
+      "<a href=\"%2f%2fevil%2fshare%2fdoc.pdf\">UNC4</a> "
+      "<a href=\"https://safe.example.com/ok\">SAFE</a>"
+      "</p>"
+      "<img src=\"javascript:alert(1)\" alt=\"bad1\">"
+      "<img src=\"file:///C:/secret.png\" alt=\"bad2\">"
+      "<img src=\"data:image/svg+xml;base64,PHN2Zy8+\" alt=\"bad3\">"
+      "<img src=\"\\\\evil\\share\\leak.png\" alt=\"bad4\">"
+      "<img src=\"%5c%5cevil%5cshare%5cleak.png\" alt=\"bad5\">"
+      "<img src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"good_data\">"
+      "<img src=\"https://safe.example.com/ok.png\" alt=\"good_http\">",
+      "fallback");
+  f.s.key(Key::V, kMod);
+
+  const model::Node* doc = f.app.ed.state()->doc.get();
+  // Text and sibling marks survive, while every unsafe link mark is stripped.
+  EXPECT(doc_has_mark(doc, "strong", "JS"));
+  EXPECT(!doc_has_mark(doc, "link", "JS"));
+  EXPECT(!doc_has_mark(doc, "link", "VBS"));
+  EXPECT(!doc_has_mark(doc, "link", "FILE"));
+  EXPECT(!doc_has_mark(doc, "link", "DATA"));
+  EXPECT(!doc_has_mark(doc, "link", "UNC1"));
+  EXPECT(!doc_has_mark(doc, "link", "UNC2"));
+  EXPECT(!doc_has_mark(doc, "link", "UNC3"));
+  EXPECT(!doc_has_mark(doc, "link", "UNC4"));
+  EXPECT(doc_has_mark(doc, "link", "SAFE", "https://safe.example.com/ok"));
+
+  // Only the two safe images (raster PNG data URI and https URL) survive.
+  const model::Node* img0 = nth_node_of_type(doc, "image", 0);
+  const model::Node* img1 = nth_node_of_type(doc, "image", 1);
+  REQUIRE(img0 && img1);
+  EXPECT(nth_node_of_type(doc, "image", 2) == nullptr);
+  EXPECT_EQ(img0->attr("alt").str(), "good_data");
+  EXPECT_EQ(img1->attr("src").str(), "https://safe.example.com/ok.png");
+
+  // Crafted internal JSON slice with unsafe attachment hrefs (data:, file:, javascript:, UNC)
+  // and unsafe image src (SVG data URI) is sanitized identically.
+  f.s.key(Key::A, kMod);
+  f.host.clip.set_custom(
+      editor_app::kInkwellSliceMime,
+      "{\"content\":["
+      "{\"type\":\"attachment\",\"attrs\":{\"id\":\"\",\"href\":\"data:image/png;base64,AAAA\",\"name\":\"a\",\"size\":1,\"mime\":\"\"}},"
+      "{\"type\":\"attachment\",\"attrs\":{\"id\":\"\",\"href\":\"file:///etc/passwd\",\"name\":\"b\",\"size\":1,\"mime\":\"\"}},"
+      "{\"type\":\"attachment\",\"attrs\":{\"id\":\"\",\"href\":\"%5c%5chost%5cshare%5cx.pdf\",\"name\":\"c\",\"size\":1,\"mime\":\"\"}},"
+      "{\"type\":\"attachment\",\"attrs\":{\"id\":\"\",\"href\":\"javascript:alert(1)\",\"name\":\"d\",\"size\":1,\"mime\":\"\"}},"
+      "{\"type\":\"attachment\",\"attrs\":{\"id\":\"\",\"href\":\"docs/ok.pdf\",\"name\":\"ok.pdf\",\"size\":42,\"mime\":\"application/pdf\"}},"
+      "{\"type\":\"image\",\"attrs\":{\"id\":\"\",\"src\":\"data:image/svg+xml;base64,PHN2Zz4=\",\"alt\":\"svg\",\"title\":\"\",\"width\":null,\"align\":\"center\"}}"
+      "],\"open_start\":0,\"open_end\":0}");
+  f.s.key(Key::V, kMod);
+  const model::Node* doc2 = f.app.ed.state()->doc.get();
+  const model::Node* att0 = nth_node_of_type(doc2, "attachment", 0);
+  REQUIRE(att0);
+  EXPECT(nth_node_of_type(doc2, "attachment", 1) == nullptr);
+  EXPECT_EQ(att0->attr("href").str(), "docs/ok.pdf");
+  EXPECT(nth_node_of_type(doc2, "image", 0) == nullptr);
+
+  // Malicious Markdown paste strips unsafe links and drops unsafe images.
+  f.s.key(Key::A, kMod);
+  f.host.clip.set_text("[Click](javascript:alert(1)) and [UNC](//evil/share/file)\n\n![svg](data:image/svg+xml;base64,PHN2Zy8+)\n");
+  f.s.key(Key::V, kMod);
+  const model::Node* doc3 = f.app.ed.state()->doc.get();
+  EXPECT(!doc_has_mark(doc3, "link", "Click"));
+  EXPECT(!doc_has_mark(doc3, "link", "UNC"));
+  EXPECT(nth_node_of_type(doc3, "image", 0) == nullptr);
+}
+
+TEST(editor_app_clipboard_url_paste_over_selection) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3c_url");
+  const Str path = dir.at("url.md");
+  REQUIRE(write_file(path, "Read the guide now\n\n```\ncode word\n```\n\n---\n"));
+  Fixture f(path);
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  // Select "guide" (positions 10..15 in paragraph 0) and paste an https URL -> wraps in link mark.
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 10, 15));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  f.host.clip.set_text("https://example.com/guide");
+  f.s.focus(box);
+  f.s.key(Key::V, kMod);
+  EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "Read the guide now");
+  EXPECT(doc_has_mark(f.app.ed.state()->doc.get(), "link", "guide", "https://example.com/guide"));
+
+  // Single undo removes the link mark cleanly.
+  f.s.key(Key::Z, kMod);
+  EXPECT(!doc_has_mark(f.app.ed.state()->doc.get(), "link", "guide"));
+
+  // mailto: URL also wraps selected text cleanly.
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 10, 15));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  f.host.clip.set_text("mailto:ada@example.com");
+  f.s.key(Key::V, kMod);
+  EXPECT(doc_has_mark(f.app.ed.state()->doc.get(), "link", "guide", "mailto:ada@example.com"));
+
+  // Unsafe URL pasted over selected text NEVER creates a link mark.
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 1, 5));  // "Read"
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  f.host.clip.set_text("javascript:alert(1)");
+  f.s.key(Key::V, kMod);
+  EXPECT(!doc_has_mark(f.app.ed.state()->doc.get(), "link", "Read"));
+  EXPECT(!doc_has_mark(f.app.ed.state()->doc.get(), "link", "javascript:alert(1)"));
+
+  // Inside a code block, pasting a valid URL over selected text replaces with literal text (no link).
+  {
+    const i32 cb_start = f.app.ed.state()->doc->content().offset_at(1) + 1;
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), cb_start + 5, cb_start + 9));  // "word"
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  f.host.clip.set_text("https://example.com/in-code");
+  f.s.key(Key::V, kMod);
+  EXPECT_EQ(f.app.ed.state()->doc->child(1)->text_content().str(), "code https://example.com/in-code");
+  EXPECT(!doc_has_mark(f.app.ed.state()->doc.get(), "link", "word"));
+
+  // NodeSelection on horizontal_rule is not treated as an inline text selection for URL wrapping.
+  {
+    const i32 hr_pos = f.app.ed.state()->doc->content().offset_at(2);
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::node_selection(tr.doc.get(), hr_pos));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  f.host.clip.set_text("https://example.com/hr");
+  f.s.key(Key::V, kMod);
+  EXPECT(!doc_has_mark(f.app.ed.state()->doc.get(), "link", "https://example.com/hr"));
+}
+
+TEST(editor_app_clipboard_tabular_table_copy_and_paste) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3c_tbl");
+  const Str path = dir.at("tbl.md");
+  REQUIRE(write_file(path,
+                     "| A | B |\n"
+                     "| --- | --- |\n"
+                     "| 1 | 2 |\n"
+                     "| 3 | 4 |\n"));
+  Fixture f(path);
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  auto cell_text = [&](i32 row, i32 col) -> String {
+    const model::Node* tbl = nth_node_of_type(f.app.ed.state()->doc.get(), "table", 0);
+    IW_CHECK(tbl);
+    return tbl->child(row)->child(col)->text_content();
+  };
+
+  // Paste external TSV inside cell (1, 0) -> populates a 2x2 grid starting at (1, 0).
+  {
+    const model::Node* doc = f.app.ed.state()->doc.get();
+    const model::Node* tbl = doc->child(0);
+    const i32 r1_off = 1 + tbl->content().offset_at(1);
+    const i32 c0_text = r1_off + 1 + 1 + 1;  // row -> cell -> paragraph -> text
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), c0_text, c0_text));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  f.host.clip.set_text("X1\tY1\nX2\tY2");
+  f.s.focus(box);
+  f.s.key(Key::V, kMod);
+  EXPECT_EQ(cell_text(1, 0).str(), "X1");
+  EXPECT_EQ(cell_text(1, 1).str(), "Y1");
+  EXPECT_EQ(cell_text(2, 0).str(), "X2");
+  EXPECT_EQ(cell_text(2, 1).str(), "Y2");
+
+  // Multi-cell CellSelection Copy writes TSV + rich slice, and Cut clears those cells in one undo step.
+  {
+    const model::Node* doc = f.app.ed.state()->doc.get();
+    const model::Node* tbl = doc->child(0);
+    const i32 r1 = 1 + tbl->content().offset_at(1);
+    const i32 r2 = 1 + tbl->content().offset_at(2);
+    const i32 cell_a = r1 + 1;
+    const i32 cell_b = r2 + 1 + tbl->child(2)->content().offset_at(1);
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::cell_selection(tr.doc.get(), cell_a, cell_b));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  f.s.key(Key::C, kMod);
+  EXPECT_EQ(f.host.clip.text.str(), "X1\tY1\nX2\tY2");
+  EXPECT(f.host.clip.has(editor_app::kInkwellSliceMime));
+
+  f.s.key(Key::X, kMod);
+  EXPECT_EQ(cell_text(1, 0).str(), "");
+  EXPECT_EQ(cell_text(1, 1).str(), "");
+  EXPECT_EQ(cell_text(2, 0).str(), "");
+  EXPECT_EQ(cell_text(2, 1).str(), "");
+
+  // Paste external HTML table into (1, 0).
+  {
+    const model::Node* doc = f.app.ed.state()->doc.get();
+    const model::Node* tbl = doc->child(0);
+    const i32 r1 = 1 + tbl->content().offset_at(1);
+    const i32 c0_text = r1 + 1 + 1 + 1;
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), c0_text, c0_text));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  f.host.clip.set_html("<table><tr><td>P</td><td>Q</td></tr><tr><td>R</td><td>S</td></tr></table>",
+                       "P\tQ\nR\tS");
+  f.s.key(Key::V, kMod);
+  EXPECT_EQ(cell_text(1, 0).str(), "P");
+  EXPECT_EQ(cell_text(1, 1).str(), "Q");
+  EXPECT_EQ(cell_text(2, 0).str(), "R");
+  EXPECT_EQ(cell_text(2, 1).str(), "S");
+}
+
+TEST(editor_app_clipboard_image_paste) {
+  ArenaScope scope(scratch());
+  // Complete valid 1x1 transparent PNG (67 bytes).
+  static constexpr u8 kMiniPng[] = {
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00,
+      0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00,
+      0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+      0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+  };
+
+  // Saved document: clipboard PNG saves to <doc_dir>/assets/pasted-<hash>.png and inserts relative image src.
+  {
+    TempDir dir("edw3c_img");
+    const Str path = dir.at("doc.md");
+    REQUIRE(write_file(path, "Before\n"));
+    Fixture f(path);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    f.s.focus(box);
+    f.host.clip.set_png({kMiniPng, IW_COUNT(kMiniPng)});
+    f.s.key(Key::V, kMod);
+
+    const model::Node* img = nth_node_of_type(f.app.ed.state()->doc.get(), "image", 0);
+    REQUIRE(img);
+    const Str src = img->attr("src").str();
+    EXPECT(starts_with(src, "assets/pasted-"));
+    EXPECT(editor_app::media_ends_with_ci(src, ".png"));
+    String resolved;
+    REQUIRE(editor_app::media_resolve_path(fs::path_parent(path), src, &resolved));
+    i64 sz = -1;
+    bool is_dir = false;
+    EXPECT(editor_app::media_stat_file(resolved.str(), &sz, &is_dir));
+    EXPECT(!is_dir && sz == (i64)IW_COUNT(kMiniPng));
+
+    // Invalid (non-PNG/JPEG) bytes on clipboard are rejected cleanly.
+    static constexpr u8 kBadBytes[] = {'<', 's', 'v', 'g', '>', 'x', 'x', 'x'};
+    f.host.clip.set_png({kBadBytes, IW_COUNT(kBadBytes)});
+    f.s.key(Key::V, kMod);
+    EXPECT(nth_node_of_type(f.app.ed.state()->doc.get(), "image", 1) == nullptr);
+  }
+
+  // Unsaved document: clipboard PNG falls back to safe raster data:image/png;base64,... and is NOT marked blocked.
+  {
+    Fixture f;
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    f.s.focus(box);
+    f.host.clip.set_png({kMiniPng, IW_COUNT(kMiniPng)});
+    f.s.key(Key::V, kMod);
+
+    const model::Node* img = nth_node_of_type(f.app.ed.state()->doc.get(), "image", 0);
+    REQUIRE(img);
+    EXPECT(starts_with(img->attr("src").str(), "data:image/png;base64,"));
+    EXPECT(f.s.query_by_text("Blocked unsafe image source") == nullptr);
+  }
+
+  // Custom host.save_pasted_image seam overrides default storage.
+  {
+    Fixture f;
+    f.app.host.save_pasted_image = [](Slice<const u8> bytes, String* out) -> bool {
+      if (!bytes.len || !out) return false;
+      out->clear();
+      out->append("assets/custom-shot.png");
+      return true;
+    };
+    f.s.focus(document_box(f.s));
+    f.host.clip.set_png({kMiniPng, IW_COUNT(kMiniPng)});
+    f.s.key(Key::V, kMod);
+    const model::Node* img = nth_node_of_type(f.app.ed.state()->doc.get(), "image", 0);
+    REQUIRE(img);
+    EXPECT_EQ(img->attr("src").str(), "assets/custom-shot.png");
+  }
+
+  // Clipboard file list inserts safe local images while rejecting UNC share paths.
+  {
+    TempDir dir("edw3c_files");
+    const Str doc_path = dir.at("note.md");
+    const Str pic_path = dir.at("clip.png");
+    REQUIRE(write_file(doc_path, "Start\n"));
+    REQUIRE(write_file(pic_path, Str{(const char*)kMiniPng, IW_COUNT(kMiniPng)}));
+    Fixture f(doc_path);
+    f.host.clip.clear();
+    f.host.clip.files.push(String("\\\\evil\\share\\bad.png"));
+    f.host.clip.files.push(String(pic_path));
+    f.s.focus(document_box(f.s));
+    f.s.key(Key::V, kMod);
+    const model::Node* img = nth_node_of_type(f.app.ed.state()->doc.get(), "image", 0);
+    REQUIRE(img);
+    EXPECT(nth_node_of_type(f.app.ed.state()->doc.get(), "image", 1) == nullptr);
+    EXPECT_EQ(img->attr("src").str(), "clip.png");
+  }
+}
+
+TEST(editor_app_clipboard_edit_menu_readonly_and_focus_isolation) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3c_menu");
+
+  // Part A: Edit menu disabled states and dispatch for Cut, Copy, Paste, Paste Without Formatting.
+  {
+    const Str path = dir.at("menu.md");
+    REQUIRE(write_file(path, "Hello **world**\n"));
+    Fixture f(path);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+
+    // Empty selection + empty clipboard: Cut, Copy, Paste, Paste Without Formatting are all disabled.
+    f.s.click(trigger(f.s, "Edit"));
+    EXPECT(ui::testing::is_disabled(entry(f.s, "Cut")));
+    EXPECT(ui::testing::is_disabled(entry(f.s, "Copy")));
+    EXPECT(ui::testing::is_disabled(entry(f.s, "Paste")));
+    EXPECT(ui::testing::is_disabled(entry(f.s, "Paste Without Formatting")));
+    f.s.key(Key::Escape);
+
+    // Select "world" -> Edit > Copy copies rich selection, then Paste and Paste Without Formatting enable.
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 7, 12));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    f.s.click(trigger(f.s, "Edit"));
+    EXPECT(!ui::testing::is_disabled(entry(f.s, "Cut")));
+    EXPECT(!ui::testing::is_disabled(entry(f.s, "Copy")));
+    f.s.click(entry(f.s, "Copy"));
+    EXPECT_EQ(f.host.clip.text.str(), "world");
+
+    // Collapse caret to start and click Edit > Paste Without Formatting -> inserts unmarked "world".
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 1, 1));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    f.s.click(trigger(f.s, "Edit"));
+    EXPECT(!ui::testing::is_disabled(entry(f.s, "Paste")));
+    EXPECT(!ui::testing::is_disabled(entry(f.s, "Paste Without Formatting")));
+    f.s.click(entry(f.s, "Paste Without Formatting"));
+    EXPECT_EQ(f.blocks().str(), "worldHello world");
+    EXPECT(!doc_has_mark(f.app.ed.state()->doc.get(), "strong", "worldHello "));
+  }
+
+  // Part B: Read-only mode allows Copy (menu + Mod+C) and blocks Cut/Paste/Paste Without Formatting.
+  {
+    const Str ro_path = dir.at("ro_clip.md");
+    const char raw[] = "ReadOnly \xFF **Secret** text\n";
+    REQUIRE(write_file(ro_path, Str{raw, sizeof(raw) - 1}));
+    Fixture f(ro_path);
+    REQUIRE(f.app.read_only.len() > 0);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+
+    f.host.clip.set_text("injected");
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 1, 9));  // "ReadOnly"
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    f.s.click(trigger(f.s, "Edit"));
+    EXPECT(ui::testing::is_disabled(entry(f.s, "Cut")));
+    EXPECT(!ui::testing::is_disabled(entry(f.s, "Copy")));
+    EXPECT(ui::testing::is_disabled(entry(f.s, "Paste")));
+    EXPECT(ui::testing::is_disabled(entry(f.s, "Paste Without Formatting")));
+    f.s.key(Key::Escape);
+
+    const String before = f.blocks();
+    f.s.focus(box);
+    f.s.key(Key::C, kMod);
+    EXPECT_EQ(f.host.clip.text.str(), "ReadOnly");
+    f.s.key(Key::X, kMod);
+    f.s.key(Key::V, kMod);
+    f.s.key(Key::V, kMod | platform::ModShift);
+    EXPECT_EQ(f.blocks().str(), before.str());
+  }
+
+  // Part C: Focus isolation - Mod+C/X/V inside FindBar, LinkBar, MediaDialog, and inline image Alt
+  // input must NOT cut, copy, or paste the document.
+  {
+    const Str iso_path = dir.at("iso.md");
+    REQUIRE(write_file(iso_path, "Keep document intact\n\n![OldAlt](https://example.com/a.png)\n"));
+    Fixture f(iso_path);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    f.host.clip.set_text("DOC_MUTATION");
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 1, 5));  // "Keep"
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    const String doc_before = f.blocks();
+    const u32 writes_before = f.host.clip.writes;
+
+    // 1. FindBar input
+    f.s.focus(box);
+    f.s.key(Key::F, kMod);
+    f.s.key(Key::X, kMod);
+    f.s.key(Key::C, kMod);
+    f.s.key(Key::V, kMod);
+    EXPECT_EQ(f.blocks().str(), doc_before.str());
+    EXPECT_EQ(f.host.clip.writes, writes_before);
+    f.s.key(Key::Escape);
+
+    // 2. LinkBar input
+    f.s.focus(box);
+    f.s.key(Key::K, kMod);
+    REQUIRE(link_field(f.s) != nullptr);
+    f.s.key(Key::X, kMod);
+    f.s.key(Key::C, kMod);
+    f.s.key(Key::V, kMod);
+    EXPECT_EQ(f.blocks().str(), doc_before.str());
+    EXPECT_EQ(f.host.clip.writes, writes_before);
+    f.s.key(Key::Escape);
+
+    // 3. MediaDialog input
+    editor_app::media_open_dialog(&f.app, editor_app::MediaKind::Image);
+    f.s.act();
+    Element* media_src = f.s.query_by_test_id("editor-media-src");
+    REQUIRE(media_src);
+    f.s.focus(media_src);
+    f.s.key(Key::X, kMod);
+    f.s.key(Key::C, kMod);
+    f.s.key(Key::V, kMod);
+    EXPECT_EQ(f.blocks().str(), doc_before.str());
+    EXPECT_EQ(f.host.clip.writes, writes_before);
+    editor_app::media_close(&f.app);
+    f.s.act();
+
+    // 4. Inline image Alt input (descendant of the editor root!)
+    Element* edit_btn = find_slot_el(box, "image-edit-meta");
+    REQUIRE(edit_btn);
+    f.s.click(edit_btn);
+    Element* alt_in = f.s.get_by_test_id("image-alt-input");
+    REQUIRE(alt_in);
+    f.s.focus(alt_in);
+    f.s.key(Key::X, kMod);
+    f.s.key(Key::C, kMod);
+    f.s.key(Key::V, kMod);
+    EXPECT_EQ(f.blocks().str(), doc_before.str());
+    EXPECT_EQ(f.host.clip.writes, writes_before);
+  }
 }
 }  // namespace iw::test_editor_app

@@ -3457,14 +3457,16 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
       bool fdir = false;
       exists_file = editor_app::media_stat_file(resolved.str(), &fsz, &fdir) && !fdir;
     }
+    const bool is_data_img = editor_app::media_is_safe_data_image_uri(src);
     const bool is_blocked =
-        !src.empty() && !is_remote &&
+        !src.empty() && !is_remote && !is_data_img &&
         (editor_app::media_is_unc_or_decoded(src) || editor_app::media_has_scheme_prefix(src));
     Str headline;
     Str detail;
     if (!alt.empty()) {
       headline = ui.str(alt);
       if (is_remote) detail = ui.fmt("Remote image: %.*s", (int)src.len(), src.ptr);
+      else if (is_data_img) detail = "Embedded raster image";
       else if (src.empty()) detail = "Empty image source";
       else if (is_blocked) detail = "Blocked unsafe image source";
       else if (!can_decode) detail = ui.fmt("Save document to resolve %.*s", (int)src.len(), src.ptr);
@@ -3473,6 +3475,8 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
     } else if (is_remote) {
       headline = "Remote image preview unavailable";
       detail = ui.str(src);
+    } else if (is_data_img) {
+      headline = "Embedded raster image";
     } else if (src.empty()) {
       headline = "Image missing source";
     } else if (is_blocked) {

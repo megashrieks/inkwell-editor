@@ -57,6 +57,11 @@ struct Host {
   Fn<bool(Str path)> open_file;     // opens a resolved local attachment with the OS default handler
   Fn<bool(Str path)> reveal_file;   // reveals a resolved local attachment in the OS file manager
   Fn<bool(Str text)> copy_text;     // copies plain text to the clipboard
+  Fn<bool(const pf::TransferData&)> clipboard_write;
+  Fn<bool(Arena&, u32 formats, Slice<const Str> custom, pf::TransferData*)> clipboard_read;
+  Fn<u32()> clipboard_formats;
+  Fn<bool(Str mime)> clipboard_has;
+  Fn<bool(Slice<const u8> bytes, String* stored_src_out)> save_pasted_image;
 };
 
 // What runs once the document is saved or dropped.
@@ -1661,6 +1666,8 @@ inline void pages_start(App* app) {
                                  .order = {.by = fs::SortBy::Name}});
 }
 
+inline model::PluginRef clipboard_plugin(App* app);
+
 // A state with an empty document and the editor's plugins: the set's, the file, outline, count, find,
 // link and menu plugins, and the file keys.
 inline model::StateRef empty_state(App* app) {
@@ -1676,6 +1683,7 @@ inline model::StateRef empty_state(App* app) {
   };
   const Slice<const model::KeyBinding> bindings = {keys, IW_COUNT(keys)};
   app->plugin_list.push(file_plugin(app));
+  app->plugin_list.push(clipboard_plugin(app));
   if (app->plugins == PluginSet::All) app->plugin_list.push(media_plugin(app));
   app->plugin_list.push(outline_plugin(app));
   app->plugin_list.push(count_plugin(app));
@@ -2957,3 +2965,5 @@ inline bool file_command(const model::Command& self, const model::EditorState&, 
 }
 
 }  // namespace editor_app
+
+#include "clipboard.h"
