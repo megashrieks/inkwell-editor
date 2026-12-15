@@ -14,6 +14,7 @@
 // and Pages shows. A choice is its own undo step (close_history), so Mod-z after "/ta" and Table
 // brings back "/ta", not the text before it.
 #include "model/history.h"
+#include "model/plugins/toggle.h"
 #include "page_link.h"
 #include "ui/icons.h"
 
@@ -45,7 +46,11 @@ inline const SlashEntry kSlashEntries[] = {
     {"Table", "grid", ui::icons::Table, "insertTable"},
     {"Divider", "hr rule line", ui::icons::SeparatorHorizontal, "insertHorizontalRule"},
     {"Toggle", "details collapse", ui::icons::ChevronRight, "insertToggle"},
-    {"Callout", "note info", ui::icons::Info, "setCallout"},
+    {"Callout", "info", ui::icons::Info, "setCallout"},
+    {"Warning callout", "warning warn alert caution", ui::icons::TriangleAlert, "", model::set_callout("warning")},
+    {"Tip callout", "tip success hint", ui::icons::Lightbulb, "", model::set_callout("success")},
+    {"Danger callout", "danger error bug", ui::icons::CircleX, "", model::set_callout("error")},
+    {"Note callout", "note", ui::icons::Info, "", model::set_callout("note")},
     {"Paragraph", "text plain", ui::icons::Pilcrow, "", model::set_paragraph()},
     {"Heading 1", "h1 title", ui::icons::Heading1, "", model::set_heading(1)},
     {"Heading 2", "h2", ui::icons::Heading2, "", model::set_heading(2)},

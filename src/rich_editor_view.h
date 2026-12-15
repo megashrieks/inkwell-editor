@@ -143,10 +143,13 @@
 #include "editor/block_viewport.h"
 #include "editor/editor_hooks.h"
 #include "model/commands.h"
+#include "model/history.h"
 #include "model/model.h"
+#include "model/plugins/toggle.h"
 #include "model/state.h"
 #include "text/color_run.h"
 #include "text/text_layout.h"
+#include "ui/icons.h"
 #include "ui/paint.h"
 #include "ui/runtime.h"
 #include "ui/text_input.h"
@@ -1339,6 +1342,67 @@ inline void editor_view_dispatch(model::ViewLike* view, model::Transaction& tr) 
   editor_dispatch(c, tr, c ? c->site : ui::Site());
 }
 
+inline void editor_keep_focus(EditorCore* c) {
+  if (!c || !c->ui || c->focused) return;
+  ui::Document* doc = c->ui->document();
+  ui::Element* root = c->root.get();
+  if (doc && root) ui::focus(doc, root, false);
+}
+
+// Runs a model command from an in-block UI control as its own undoable event while keeping editor
+// focus so Mod+Z works right after clicking the control.
+inline bool editor_run_control(EditorCore* c, const model::Command& cmd, bool allow_readonly = false) {
+  if (!c || !c->view.state) return false;
+  if (!allow_readonly && !c->view.editable) return false;
+  c->ime.commit();
+  const model::StateRef keep = c->view.state;
+  const model::DispatchFn dispatch = [c](model::Transaction& tr) {
+    model::close_history(tr);
+    editor_dispatch(c, tr, c->site);
+  };
+  bool ran = false;
+  {
+    EditorModelScope scope(c);
+    ran = model::run_command(cmd, *keep, &dispatch, &c->view);
+  }
+  if (ran) editor_keep_focus(c);
+  return ran;
+}
+
+inline bool editor_cycle_callout(EditorCore* c, u32 slot) {
+  if (!c || !c->view.state) return false;
+  const i32 pos = editor_slot_pos(c, slot);
+  if (pos < 0) return false;
+  return editor_run_control(c, model::cycle_callout(pos, 1));
+}
+
+// Unwraps the callout at `slot` into its inner blocks, even when the selection is outside it, in
+// one undoable transaction.
+inline bool editor_unwrap_callout(EditorCore* c, u32 slot) {
+  if (!c || !c->view.state || !c->view.editable) return false;
+  const i32 pos = editor_slot_pos(c, slot);
+  if (pos < 0) return false;
+  const model::Node* doc = c->view.state->doc.get();
+  if (pos >= doc->content_size()) return false;
+  const model::Node* node = doc->node_at(pos);
+  if (!node || node->type->name != "callout") return false;
+  c->ime.commit();
+  const model::StateRef keep = c->view.state;
+  const model::Selection sel = model::selection_near(model::resolve(keep->doc.get(), pos + 1), 1);
+  const model::StateRef scoped = keep->scoped(keep->doc.get(), sel, nullptr, false);
+  const model::DispatchFn dispatch = [c](model::Transaction& tr) {
+    model::close_history(tr);
+    editor_dispatch(c, tr, c->site);
+  };
+  bool ran = false;
+  {
+    EditorModelScope scope(c);
+    ran = model::run_command(model::unset_callout(), *scoped, &dispatch, &c->view);
+  }
+  if (ran) editor_keep_focus(c);
+  return ran;
+}
+
 // A key press: the plugins' handle_key_down hooks in priority order, then the view's own keys
 // (PageUp and PageDown). 1: handled; 2: a space that types (the Text event follows); 0: neither.
 inline u32 editor_key(EditorCore* c, platform::Key key, u8 mods, u64 time_ns) {
@@ -1920,6 +1984,7 @@ inline Str editor_row_spacing(const model::Node* block) {
   if (block->type->code) return "py-2";
   if (block->type->name == "horizontal_rule") return "py-4";
   if (block->type->name == "blockquote") return "py-4";
+  if (block->type->name == "callout") return "py-3";
   if (block->type->name == "heading") {
     const i32 level = block->attr("level").int_or(1);
     if (level <= 1) return "pb-4";
@@ -1931,15 +1996,20 @@ inline Str editor_row_spacing(const model::Node* block) {
   return Str();
 }
 
+constexpr u8 kChildInCallout = 1 << 0;
+
 // marked: the block shows marks, absolutely positioned in its own stacking context.
 // nested: the block is inside a container (blockquote/callout/toggle/list) where normal margins apply.
-inline Str editor_textblock_classes(const model::Node* block, bool marked, bool nested) {
+inline Str editor_textblock_classes(const model::Node* block, bool marked, bool nested, u8 child_flags = 0) {
   if (block->type->code)
     return marked ? Str("relative isolate flex min-h-[22px] flex-col overflow-clip rounded-none border border-border bg-code "
                         "pr-4 pl-3 font-mono text-[13px] leading-5 wrap-anywhere")
                   : Str("flex min-h-[22px] flex-col overflow-clip rounded-none border border-border bg-code pr-4 pl-3 "
                         "font-mono text-[13px] leading-5 wrap-anywhere");
   if (block->type->name == "heading") {
+    if (child_flags & kChildInCallout)
+      return marked ? Str("relative isolate mb-1 min-h-5 text-sm font-semibold leading-5 text-foreground")
+                    : Str("mb-1 min-h-5 text-sm font-semibold leading-5 text-foreground");
     const i32 level = block->attr("level").int_or(1);
     if (level <= 1) {
       if (nested)
@@ -1995,9 +2065,10 @@ inline Str editor_textblock_classes(const model::Node* block, bool marked, bool 
 
 // A block that paints its own background, over the overlay that a range covering its container
 // whole paints under the container's content, so it gets a full mark of its own
-// (editor_place_opaque). The one test for it: today a code block (bg-code,
-// editor_textblock_classes); another block with a background joins here.
-inline bool editor_opaque(const model::Node* block) { return block->type->code; }
+// (editor_place_opaque).
+inline bool editor_opaque(const model::Node* block) {
+  return block->type->code || block->type->name == "callout";
+}
 
 // The placeholder textblock `block` shows (EditorPlaceholder), or none: only while it is empty,
 // with only_current only while it shows the main caret (drawn: its marks as it renders them).
@@ -2023,7 +2094,7 @@ inline Str editor_hint_classes(const model::Node* block) {
 // slot's drawn marks, shown after the content (a frame on a chip shows on the chip). An empty
 // textblock without a preedit shows its placeholder over its first line, under the marks.
 inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
-                                  const model::Node* block, i32 start, u32 marks, bool nested) {
+                                  const model::Node* block, i32 start, u32 marks, bool nested, u8 child_flags) {
   EditorPreedit& pe = c->preedit;
   if (start >= 0 && (!pe.active || pe.from < start || pe.from > start + block->content_size())) start = -1;
   if (start >= 0) {
@@ -2106,7 +2177,8 @@ inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
   if (!hint.empty())
     kids[k++] = ui.text(editor_hint_classes(block), ui.str(hint))->aria("hidden", "true");
   const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
-  ui::Node* out = ui.div(editor_textblock_classes(block, marked || !hint.empty() || pills > 0, nested), Slice<ui::Node*>(kids, k));
+  ui::Node* out = ui.div(editor_textblock_classes(block, marked || !hint.empty() || pills > 0, nested, child_flags),
+                         Slice<ui::Node*>(kids, k));
   if (block->type->name == "heading") {
     const i32 level = clamp(block->attr("level").int_or(1), 1, 6);
     static constexpr Str kLevels[] = {"1", "2", "3", "4", "5", "6"};
@@ -2126,10 +2198,46 @@ struct EditorChildProps {
   u32 serial = 0;   // the preedit's serial when it shows in node, else 0
   u64 key = 0;      // the child's key: its registry slot's
   u32 parent = kEditorNoSlot;  // the registry slot of the owner showing the parent block
-  u32 reserved = 0;
+  u8 flags = 0;
+  u8 pad_[3] = {};
 };
 
 inline ui::Node* editor_block_child(ui::Ui& ui, const EditorChildProps& p);
+
+struct EditorCalloutLook {
+  Str variant;
+  Str accent_cls;
+  Str icon_cls;
+  ui::IconId icon;
+};
+
+inline EditorCalloutLook editor_callout_look(const model::Node* block) {
+  const Str raw = block->attr("variant").str();
+  if (raw == "warning")
+    return {"warning",
+            "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#F59E0B]",
+            "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#F59E0B] hover:bg-muted",
+            ui::icons::TriangleAlert};
+  if (raw == "success" || raw == "tip")
+    return {"success",
+            "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#10B981]",
+            "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#10B981] hover:bg-muted",
+            ui::icons::Lightbulb};
+  if (raw == "error" || raw == "danger")
+    return {"error",
+            "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#EF4444]",
+            "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#EF4444] hover:bg-muted",
+            ui::icons::CircleX};
+  if (raw == "note")
+    return {"note",
+            "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#3B82F6]",
+            "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#3B82F6] hover:bg-muted",
+            ui::icons::Info};
+  return {"info",
+          "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#3B82F6]",
+          "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#3B82F6] hover:bg-muted",
+          ui::icons::Info};
+}
 
 // Keys of a container's children follow them as row keys follow the top-level blocks.
 inline void editor_child_keys(EditorCore* c, EditorShown* shown, const model::Node* block) {
@@ -2152,6 +2260,8 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
   EditorShown* shown = &c->slots[slot].shown;  // children render later: no slot is added meanwhile
   editor_child_keys(c, shown, block);
   const EditorPreedit& pe = c->preedit;
+  const bool is_callout = block->type->name == "callout";
+  const u8 child_flags = is_callout ? kChildInCallout : 0;
   ui::Node** kids = ui.alloc<ui::Node*>((u32)block->child_count() + marks);
   u32 k = 0;
   block->for_each([&](const model::Node* child, i32 offset, i32 index) {
@@ -2164,9 +2274,62 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                                  .serial = shows ? pe.serial : 0,
                                  .key = key,
                                  .parent = slot,
-                                 .reserved = 0};
+                                 .flags = child_flags};
     kids[k++] = ui.c(editor_block_child, props)->key(key);
   });
+  if (is_callout) {
+    const EditorCalloutLook look = editor_callout_look(block);
+    const Str custom_icon = block->attr("icon").str();
+    ui::Node* glyph = custom_icon.len() ? ui.text("text-sm leading-none", ui.str(custom_icon))
+                                        : ui.icon("size-5", look.icon);
+    ui::Node* switcher = ui.el(ui::Tag::Button, look.icon_cls, glyph)
+                             ->tab_index(-1)
+                             ->data("slot", "callout-variant")
+                             ->aria("label", "Switch callout variant")
+                             ->on(ui::EventType::PointerDown,
+                                  [](ui::Event& e) {
+                                    e.stop_propagation();
+                                    e.prevent_default();
+                                  })
+                             ->on_click([core, slot](ui::Event& e) {
+                               e.stop_propagation();
+                               if (EditorCore* ec = core.ptr()) editor_cycle_callout(ec, slot);
+                             });
+    ui::Node* unwrap = ui.el(ui::Tag::Button,
+                             "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
+                             "text-muted-foreground/60 hover:bg-muted hover:text-foreground",
+                             ui.icon("size-3.5", ui::icons::X))
+                           ->tab_index(-1)
+                           ->data("slot", "callout-unwrap")
+                           ->aria("label", "Unwrap callout")
+                           ->on(ui::EventType::PointerDown,
+                                [](ui::Event& e) {
+                                  e.stop_propagation();
+                                  e.prevent_default();
+                                })
+                           ->on_click([core, slot](ui::Event& e) {
+                             e.stop_propagation();
+                             if (EditorCore* ec = core.ptr()) editor_unwrap_callout(ec, slot);
+                           });
+    ui::Node* accent = ui.div(look.accent_cls)->data("slot", "callout-accent")->aria("hidden", "true");
+    ui::Node* body = ui.div("min-w-0 flex-1 flex flex-col gap-1", Slice<ui::Node*>(kids, k))->data("slot", "callout-body");
+    ui::Node** card_kids = ui.alloc<ui::Node*>(4 + marks);
+    u32 ck = 0;
+    card_kids[ck++] = accent;
+    card_kids[ck++] = switcher;
+    card_kids[ck++] = body;
+    card_kids[ck++] = unwrap;
+    editor_mark_kids(ui, core, c, slot, block, marks, card_kids, &ck);
+    const Str cls = nested
+                        ? Str("relative isolate my-3 flex w-full items-start gap-3 rounded-none border border-dashed "
+                              "border-border bg-card p-4 text-sm text-muted-foreground shadow-sm")
+                        : Str("relative isolate flex w-full items-start gap-3 rounded-none border border-dashed "
+                              "border-border bg-card p-4 text-sm text-muted-foreground shadow-sm");
+    return ui.el(ui::Tag::Aside, cls, Slice<ui::Node*>(card_kids, ck))
+        ->role("note")
+        ->data("slot", "callout")
+        ->data("variant", look.variant);
+  }
   const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
   if (block->type->name == "blockquote") {
     Str cls;
@@ -2186,7 +2349,7 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
 
 // Builds block (a top-level block or a nested one) and records it in its owner's slot.
 inline ui::Node* editor_block_body(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
-                                   const model::Node* block, i32 pos, bool nested = false) {
+                                   const model::Node* block, i32 pos, bool nested = false, u8 child_flags = 0) {
   ++c->stats.blocks_rendered;
   if (const ui::Document* d = ui.document()) c->slots[slot].rendered_frame = d->frame;
   c->slots[slot].rendered_change = c->changes;
@@ -2194,7 +2357,7 @@ inline ui::Node* editor_block_body(ui::Ui& ui, ui::Ref<EditorCore> core, EditorC
   ui::Node* n = nullptr;
   const u32 marks = editor_draw(c, slot, block);
   if (block->is_textblock()) {
-    n = editor_textblock(ui, core, c, slot, block, pos < 0 ? -1 : pos + 1, marks, nested);
+    n = editor_textblock(ui, core, c, slot, block, pos < 0 ? -1 : pos + 1, marks, nested, child_flags);
     c->slots[slot].shown.keys.clear();
   } else if (block->is_leaf()) {
     editor_set_has_code(c, slot, false);
@@ -2262,7 +2425,7 @@ inline ui::Node* editor_block_child(ui::Ui& ui, const EditorChildProps& p) {
   if (!c || !p.node) return ui.div("min-h-6");
   EditorViewScope scope(c);
   const u32 slot = editor_register(c, key, p.parent, kEditorNoRow, tick, element);
-  return editor_block_body(ui, core, c, slot, p.node, p.pos, true)->ref(element);
+  return editor_block_body(ui, core, c, slot, p.node, p.pos, true, p.flags)->ref(element);
 }
 
 struct EditorRowProps {
