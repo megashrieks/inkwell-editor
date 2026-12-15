@@ -225,6 +225,17 @@ struct EditorPlaceholder {
   bool only_editable = true;  // none while the view is read-only
 };
 
+enum class EditorHoverKind : u8 { None, Link, PageLink };
+
+// The hovered external link or page-link chip under the pointer, in view coordinates.
+struct EditorHover {
+  EditorHoverKind kind = EditorHoverKind::None;
+  i32 from = -1;
+  i32 to = -1;
+  Rect rect{};
+  String value;  // href for Link, title for PageLink
+};
+
 struct EditorViewProps {
   Str classes;           // the view's box; give it a definite height ("h-64", "flex-1 min-h-0")
   Str label = "Editor";  // accessible name of the textbox
@@ -233,6 +244,8 @@ struct EditorViewProps {
   // of the next frame, once for all the moves of a frame, never for a scroll that moves nothing.
   // Read EditorHandle::scroll_offset in it (see Scrolling at the top).
   Fn<void()> on_scroll{};
+  // Called whenever the hovered link or page-link chip changes (or clears).
+  Fn<void()> on_hover_change{};
   // false: keys only move the selection (keymaps marked edit_only are skipped, any other document
   // change from a key or typed text is dropped) and typing inserts nothing
   bool editable = true;
@@ -353,6 +366,7 @@ struct EditorBlockSlot {
   EditorShown shown;              // what the owner built last
   Array<EditorMark> drawn;        // the marks the owner rendered components for, as last moved
   Array<Rect> code_rects;         // measured inline-code pill rects in the owner's padding box
+  Array<Rect> hl_rects;           // measured highlight background rects in the owner's padding box
   u64 placed = 0;                 // the placer run that set the marks
   u64 rendered_frame = 0;         // the frame the owner last rendered in
   u64 rendered_change = 0;        // EditorCore::changes when the owner last rendered (editor_deco_resolve)
@@ -508,11 +522,15 @@ struct EditorCore {
   Array<u32> marked, marked_next;
   Array<EditorPlacing> placing;
   Array<Rect> sel_rects;  // a textblock's selection rects as the placer builds them
-  Array<u32> code_slots;  // mounted textblock slots containing inline code marks
+  Array<u32> code_slots;  // mounted textblock slots containing inline code or highlight marks
   Array<Rect> code_scratch;  // scratch rects while measuring inline-code pills
+  Array<Rect> hl_scratch;    // scratch rects while measuring highlight fills
   u32 hover_link_slot = kEditorNoSlot;  // slot of the currently hovered link mark
+  u32 hover_slot = kEditorNoSlot;       // slot of the currently hovered link or page-link chip
   i32 hover_link_from = -1, hover_link_to = -1;  // content offsets of the hovered link in its textblock
   i32 render_hover_from = -1, render_hover_to = -1;  // active hovered link range during editor_textblock
+  EditorHover hover;
+  Fn<void()> on_hover_change;
   // Drawn-mark buffers of owners that hold no marks: an owner drawing its first mark takes one, so
   // carets moving between blocks and rows scrolling in and out allocate nothing after warm-up.
   Array<Array<EditorMark>> spare_drawn;
@@ -687,6 +705,7 @@ inline void editor_set_has_code(EditorCore* c, u32 s, bool has_code);
 inline i32 editor_slot_pos(const EditorCore* c, u32 slot);
 inline void editor_hover_move(EditorCore* c, ui::Event& e);
 inline void editor_hover_clear(EditorCore* c);
+inline bool editor_link_at_local(EditorCore* c, i32 pos, V2 local, i32* out_from, i32* out_to, String* out_href);
 struct EditorPlacerProps {
   ui::Ref<EditorCore> core;
   f32 caret_width = 1;  // a change places the caret again
@@ -825,8 +844,7 @@ inline void editor_install(EditorCore* c, model::StateRef state) {
   c->doc_empty = editor_doc_empty(c->view.state->doc.get());
   ++c->changes;
   ++c->doc_changes;
-  c->hover_link_slot = kEditorNoSlot;
-  c->hover_link_from = c->hover_link_to = -1;
+  editor_hover_clear(c);
   c->head_upstream = c->goal_set = c->pred_set = c->goal_next_set = false;
   if (c->layout.alive()) c->layout.splice(0, old, n);
   if (c->structure.alive()) c->structure.update([](u64& v) { ++v; });
@@ -1241,8 +1259,7 @@ inline void editor_adopt(EditorCore* c, const model::EditorState& old, const mod
   const bool same_doc = old.doc.get() == now.doc.get();
   if (!same_doc) {
     ++c->doc_changes;
-    c->hover_link_slot = kEditorNoSlot;
-    c->hover_link_from = c->hover_link_to = -1;
+    editor_hover_clear(c);
   }
   const bool same = same_doc && old.selection.eq(now.selection);
   const model::Selection& main = now.selection.main();
@@ -1644,23 +1661,23 @@ inline void editor_palette_watch(ui::Ui& ui, u32 uses) {
   (void)ui.use_context(g_editor_palette.uses != uses ? kEditorPaletteRows : kEditorNoPaletteRows);
 }
 
-// Sets a mark's fields in run: strong one weight step bolder, em slanted, code in the theme's mono
-// face, sub and superscript off the baseline, underline and strike as lines, a link underlined.
-// A link and a highlight also take their palette slot into *ink (the lower slot wins: a highlighted
-// link keeps the link color). False for a mark that does not show.
+// Sets a mark's fields in run: strong one weight step bolder, em in the true italic face (with
+// synthetic oblique fallback), code in the theme's mono face, sub and superscript off the baseline,
+// underline and strike as lines, a link in primary-text (underlined on hover), and highlight
+// recognized as view-styled (painted via translucent background fill rects behind the text).
 inline bool editor_mark_style(const model::MarkType* type, text::ColorRun* run, u32* ink) {
   const Str name = type->name;
   if (type->code || name == "code") {
     run->family = text::RunFamily::Mono;
     *ink = min(*ink, kEditorInkCode);
   } else if (name == "strong") run->weight = text::kRunBolder;
-  else if (name == "em") run->oblique = 1;
+  else if (name == "em") run->italic = 1;
   else if (name == "underline") run->underline = 1;
   else if (name == "strike") run->strike = 1;
   else if (name == "subscript") run->position = text::RunPosition::Sub;
   else if (name == "superscript") run->position = text::RunPosition::Super;
   else if (name == "link") *ink = min(*ink, kEditorInkLink);
-  else if (name == "highlight") *ink = min(*ink, kEditorInkHighlight);
+  else if (name == "highlight") return true;
   else return false;
   return true;
 }
@@ -1722,6 +1739,7 @@ inline void editor_append(EditorCore* c, Str text, const model::MarkSet* marks, 
     run.light = pal.light[ink];
     run.dark = pal.dark[ink];
   }
+  if (!text::detail::run_font(run) && !text::detail::run_paints(run)) return;
   editor_push_run(c, run);
 }
 
@@ -1950,13 +1968,18 @@ inline ui::Node* editor_chip(ui::Ui& ui, EditorCore* c, const model::Node* node,
       "inline-block max-w-full rounded-none bg-(--iw-chip) px-1 text-accent-foreground whitespace-nowrap",
   };
   const bool nowrap = node->is_inline() && !node->type->wrappable;
+  const bool is_page_link = node->type->name == "page_link";
   ui::Node* text = ui.text(nowrap ? Str("max-w-full text-ellipsis") : Str(), ui.str(label.str()));
   Str chip = classes[(nowrap ? 3 : 0) + (framed ? 2 : covered ? 1 : 0)];
   if (!look.empty() && (framed || covered)) {
     const Str base = bases[(nowrap ? 2 : 0) + (framed ? 1 : 0)];
     chip = ui.fmt("%.*s %.*s", (int)base.len(), base.ptr, (int)look.len(), look.ptr);
+  } else if (is_page_link) {
+    chip = ui.fmt("%.*s cursor-pointer text-primary-text hover:underline", (int)chip.len(), chip.ptr);
   }
-  return ui.el(ui::Tag::Span, chip, text);
+  ui::Node* out = ui.el(ui::Tag::Span, chip, text);
+  if (is_page_link) out->data("slot", "page-link");
+  return out;
 }
 
 // The drawn mark framing the node at offset `at` of the block (-1: the block itself), or null.
@@ -2025,6 +2048,7 @@ inline Str editor_row_spacing(const model::Node* block) {
     if (level == 2) return "pt-10 pb-3";
     if (level == 3) return "pt-8 pb-2";
     if (level == 4) return "pt-6 pb-1.5";
+    if (level == 5) return "pt-5 pb-1";
     return "pt-4 pb-1";
   }
   return Str();
@@ -2056,34 +2080,34 @@ inline Str editor_textblock_classes(const model::Node* block, bool marked, bool 
     }
     if (level == 2) {
       if (nested)
-        return marked ? Str("relative isolate mt-10 mb-3 min-h-6 border-b border-border pb-2 text-xl font-semibold "
+        return marked ? Str("relative isolate mt-10 mb-3 min-h-6 border-b border-border pb-2 text-2xl font-semibold "
                             "tracking-tight text-foreground")
-                      : Str("mt-10 mb-3 min-h-6 border-b border-border pb-2 text-xl font-semibold tracking-tight "
+                      : Str("mt-10 mb-3 min-h-6 border-b border-border pb-2 text-2xl font-semibold tracking-tight "
                             "text-foreground");
-      return marked ? Str("relative isolate min-h-6 border-b border-border pb-2 text-xl font-semibold tracking-tight "
+      return marked ? Str("relative isolate min-h-6 border-b border-border pb-2 text-2xl font-semibold tracking-tight "
                           "text-foreground")
-                    : Str("min-h-6 border-b border-border pb-2 text-xl font-semibold tracking-tight text-foreground");
+                    : Str("min-h-6 border-b border-border pb-2 text-2xl font-semibold tracking-tight text-foreground");
     }
     if (level == 3) {
       if (nested)
-        return marked ? Str("relative isolate mt-8 mb-2 min-h-6 text-base font-semibold text-foreground")
-                      : Str("mt-8 mb-2 min-h-6 text-base font-semibold text-foreground");
-      return marked ? Str("relative isolate min-h-6 text-base font-semibold text-foreground")
-                    : Str("min-h-6 text-base font-semibold text-foreground");
+        return marked ? Str("relative isolate mt-8 mb-2 min-h-6 text-xl font-semibold tracking-tight text-foreground")
+                      : Str("mt-8 mb-2 min-h-6 text-xl font-semibold tracking-tight text-foreground");
+      return marked ? Str("relative isolate min-h-6 text-xl font-semibold tracking-tight text-foreground")
+                    : Str("min-h-6 text-xl font-semibold tracking-tight text-foreground");
     }
     if (level == 4) {
       if (nested)
-        return marked ? Str("relative isolate mt-6 mb-1.5 min-h-6 text-sm font-semibold text-foreground")
-                      : Str("mt-6 mb-1.5 min-h-6 text-sm font-semibold text-foreground");
-      return marked ? Str("relative isolate min-h-6 text-sm font-semibold text-foreground")
-                    : Str("min-h-6 text-sm font-semibold text-foreground");
+        return marked ? Str("relative isolate mt-6 mb-1.5 min-h-6 text-lg font-semibold text-foreground")
+                      : Str("mt-6 mb-1.5 min-h-6 text-lg font-semibold text-foreground");
+      return marked ? Str("relative isolate min-h-6 text-lg font-semibold text-foreground")
+                    : Str("min-h-6 text-lg font-semibold text-foreground");
     }
     if (level == 5) {
       if (nested)
-        return marked ? Str("relative isolate mt-4 mb-1 min-h-6 text-sm font-medium text-foreground/90")
-                      : Str("mt-4 mb-1 min-h-6 text-sm font-medium text-foreground/90");
-      return marked ? Str("relative isolate min-h-6 text-sm font-medium text-foreground/90")
-                    : Str("min-h-6 text-sm font-medium text-foreground/90");
+        return marked ? Str("relative isolate mt-5 mb-1 min-h-6 text-base font-medium text-foreground/90")
+                      : Str("mt-5 mb-1 min-h-6 text-base font-medium text-foreground/90");
+      return marked ? Str("relative isolate min-h-6 text-base font-medium text-foreground/90")
+                    : Str("min-h-6 text-base font-medium text-foreground/90");
     }
     if (nested)
       return marked ? Str("relative isolate mt-4 mb-1 min-h-6 text-xs font-semibold uppercase tracking-wide "
@@ -2156,14 +2180,20 @@ inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
   const Str hint = start < 0 ? editor_placeholder_of(c, block, drawn, marks) : Str();
   const bool is_code_block = block->type->code;
   bool has_code = false;
+  bool has_hl = false;
   if (!is_code_block) {
     block->for_each([&](const model::Node* child, i32, i32) {
-      if (!has_code && child->is_text() && editor_has_code_mark(child->marks)) has_code = true;
+      if (!child->is_text() || !model::set_count(child->marks)) return;
+      if (!has_code && editor_has_code_mark(child->marks)) has_code = true;
+      if (!has_hl && editor_has_mark_named(child->marks, "highlight")) has_hl = true;
     });
   }
-  editor_set_has_code(c, slot, has_code);
+  if (!has_code) c->slots[slot].code_rects.clear();
+  if (!has_hl) c->slots[slot].hl_rects.clear();
+  editor_set_has_code(c, slot, has_code || has_hl);
+  const u32 hl_pills = has_hl ? c->slots[slot].hl_rects.len : 0;
   const u32 pills = has_code ? c->slots[slot].code_rects.len : 0;
-  ui::Node** kids = ui.alloc<ui::Node*>(2 * (u32)block->child_count() + 2 + pills + marks + (hint.empty() ? 0 : 1));
+  ui::Node** kids = ui.alloc<ui::Node*>(2 * (u32)block->child_count() + 2 + hl_pills + pills + marks + (hint.empty() ? 0 : 1));
   u32 k = 0;
   c->seg_text.clear();
   c->seg_runs.clear();
@@ -2212,6 +2242,18 @@ inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
   kids[k++] = editor_flush(ui, c);
   c->render_hover_from = -1;
   c->render_hover_to = -1;
+  for (u32 i = 0; i < hl_pills; ++i) {
+    const Rect& r = c->slots[slot].hl_rects[i];
+    kids[k++] = ui.div("pointer-events-none absolute left-[var(--hl-x)] top-[var(--hl-y)] w-[var(--hl-w)] "
+                       "h-[var(--hl-h)] -z-10 rounded-[2px] bg-amber-300/45 dark:bg-amber-400/25")
+                    ->var("--hl-x", ui.fmt("%.2fpx", r.x0))
+                    ->var("--hl-y", ui.fmt("%.2fpx", r.y0))
+                    ->var("--hl-w", ui.fmt("%.2fpx", r.x1 - r.x0))
+                    ->var("--hl-h", ui.fmt("%.2fpx", r.y1 - r.y0))
+                    ->data("slot", "inline-highlight")
+                    ->aria("hidden", "true")
+                    ->key((1ull << 60) | i);
+  }
   for (u32 i = 0; i < pills; ++i) {
     const Rect& r = c->slots[slot].code_rects[i];
     kids[k++] = ui.div("pointer-events-none absolute left-[var(--cp-x)] top-[var(--cp-y)] w-[var(--cp-w)] "
@@ -2228,7 +2270,7 @@ inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
   if (!hint.empty())
     kids[k++] = ui.text(editor_hint_classes(block), ui.str(hint))->aria("hidden", "true");
   const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
-  ui::Node* out = ui.div(editor_textblock_classes(block, marked || !hint.empty() || pills > 0, nested, child_flags),
+  ui::Node* out = ui.div(editor_textblock_classes(block, marked || !hint.empty() || pills > 0 || hl_pills > 0, nested, child_flags),
                          Slice<ui::Node*>(kids, k));
   if (block->type->name == "heading") {
     const i32 level = clamp(block->attr("level").int_or(1), 1, 6);
@@ -2758,6 +2800,7 @@ struct EditorViewComponentProps {
   Str classes;
   Str label;
   Fn<void()> on_scroll;
+  Fn<void()> on_hover_change;
   ui::Site site;
   f64 caret_blink_ms = 0;
   f64 caret_blink_stop_ms = 0;
@@ -2860,6 +2903,8 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
       c->ui = nullptr;
       c->root = {};
       c->ime = {};
+      c->on_hover_change = {};
+      c->hover = {};
       // An unmount cuts a composition short without its callbacks: its preedit goes.
       if (c->view.composing) {
         c->view.composing = false;
@@ -2919,6 +2964,7 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
   c->ui = &ui;
   c->root = root;
   c->ime = ime;
+  c->on_hover_change = p.on_hover_change;
   c->blink_ms = p.caret_blink_ms;
   c->blink_stop_ms = p.caret_blink_stop_ms;
   c->caret_width = p.caret_width;
@@ -3068,8 +3114,7 @@ struct EditorHandle {
     ++c->changes;
     if (old->doc.get() != c->view.state->doc.get()) {
       ++c->doc_changes;
-      c->hover_link_slot = detail::kEditorNoSlot;
-      c->hover_link_from = c->hover_link_to = -1;
+      detail::editor_hover_clear(c);
       // During a replay the input before ring_next replayed already, and the rest goes on into
       // the new document (editor_replay).
       if (!c->replaying) detail::editor_ring_clear(c);
@@ -3218,6 +3263,33 @@ struct EditorHandle {
     detail::EditorCore* c = live(site, "clear_preedit");
     if (c) detail::editor_hide_preedit(c);
   }
+  // Commits any active input-method composition before resolving positions or mutating state.
+  void commit_ime(ui::Site site = ui::Site()) const {
+    detail::EditorCore* c = live(site, "commit_ime");
+    if (c) c->ime.commit();
+  }
+  // Copies the currently hovered link or page-link chip info (false when nothing is hovered).
+  bool hover(EditorHover* out, ui::Site site = ui::Site()) const {
+    detail::EditorCore* c = live(site, "hover");
+    if (!c || !out) return false;
+    out->kind = c->hover.kind;
+    out->from = c->hover.from;
+    out->to = c->hover.to;
+    out->rect = c->hover.rect;
+    out->value.clear();
+    out->value.append(c->hover.value.str());
+    return out->kind != EditorHoverKind::None;
+  }
+  void clear_hover() const {
+    if (detail::EditorCore* c = core.ptr()) detail::editor_hover_clear(c);
+  }
+  // True when local (in the textblock owner's box at model position pos) lies inside a link's
+  // rendered glyph rects. Populates the link's document range and href.
+  bool link_at_local(i32 pos, V2 local, i32* out_from, i32* out_to, String* out_href,
+                     ui::Site site = ui::Site()) const {
+    detail::EditorCore* c = live(site, "link_at_local");
+    return c && detail::editor_link_at_local(c, pos, local, out_from, out_to, out_href);
+  }
   // Where the caret shows, in the view's box (logical px, as of the latest layout): one line box
   // tall and caret_width wide; on a range (or a chip's node selection), where it would show at the
   // head; a gap cursor's bar; with a preedit over the head, at the input method's caret in it.
@@ -3337,6 +3409,7 @@ inline ui::Node* editor_view(ui::Ui& ui, const EditorHandle& editor, const Edito
                                               .classes = props.classes,
                                               .label = props.label,
                                               .on_scroll = props.on_scroll,
+                                              .on_hover_change = props.on_hover_change,
                                               .site = site,
                                               .caret_blink_ms = props.caret_blink_ms,
                                               .caret_blink_stop_ms = props.caret_blink_stop_ms,

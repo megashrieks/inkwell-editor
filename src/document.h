@@ -34,6 +34,7 @@
 #include "find.h"
 #include "format/markdown_format.h"
 #include "html_export.h"
+#include "links_nav.h"
 #include "outline.h"
 #include "platform/fs.h"
 #include "platform/platform.h"
@@ -51,10 +52,22 @@ struct Host {
   Fn<void()> close;               // closes the window (its close event comes back: request_close)
   Fn<void(const pf::FileDialogDesc&, Fn<void(const pf::FileDialogResult&)>)> file_dialog;
   Fn<void(const EditorSettings&)> save_settings;
+  Fn<bool(Str url)> open_url;    // opens a validated external URL in the default browser
+  Fn<bool(Str text)> copy_text;  // copies plain text to the clipboard
 };
 
 // What runs once the document is saved or dropped.
-enum class Then : u8 { None, Close, New, Open, OpenPath };
+enum class Then : u8 { None, Close, New, Open, OpenPath, CreatePage };
+
+// Active link or [[Title]] page-link preview target (from pointer hover or caret/selection).
+struct LinkPreview {
+  editor::EditorHoverKind kind = editor::EditorHoverKind::None;
+  i32 from = -1;
+  i32 to = -1;
+  String href;    // external link URL or page_link title
+  Rect anchor{};  // view-local anchor rect when hovered
+  bool from_hover = false;
+};
 enum class Banner : u8 { None, Changed, Deleted };
 enum class FileAct : u8 { New, Open, Save, SaveAs };
 
@@ -152,6 +165,20 @@ struct App {
   u32 link_opens = 0;
   String link_text;  // "example.com"
   bool link_refused = false;
+  // Hover/caret link & [[Title]] page-link preview popover (editor_app.h).
+  ui::StateHandle<u32> link_pop_tick;
+  ui::Ref<ui::Element*> link_pop_el;
+  ui::Ui* link_pop_ui = nullptr;
+  ui::TimerId link_pop_close_timer;
+  ui::TimerId link_pop_copied_timer;
+  bool link_pop_held = false;
+  bool link_pop_inside = false;
+  bool link_pop_copied = false;
+  LinkPreview link_pop_hold;
+  LinkPreview link_pop_shown;  // snapshot of the rendered LinkPopover target for button handlers
+  const model::Node* link_pop_dismissed_doc = nullptr;
+  i32 link_pop_dismissed_from = -1;
+  i32 link_pop_dismissed_to = -1;
   // The suggestion menu (editor_app.h): the open suggestion it shows (suggest_menu.h), the item
   // Enter chooses, and the markdown files beside the document that the Pages menu lists.
   ui::StateHandle<u32> menu_tick;  // set: the menu renders again
@@ -237,6 +264,8 @@ struct App {
   Then ask = Then::None;         // the unsaved changes dialog is open, for this
   Then after_save = Then::None;  // the dialog's Save: then this
   String pending_open_path;      // Then::OpenPath target (recent file or dropped file)
+  String pending_page_title;     // Then::CreatePage target title
+  u32 creating_page = 0;
   bool file_drag = false;        // an OS file drag is currently over the window
   bool dialog = false;           // a file dialog is open
   bool leaving = false;          // the window closes
@@ -284,6 +313,52 @@ inline void find_hl_bump(App* app) {
 // The link editor's bar shows what changed: opened, closed, the text refused.
 inline void link_bump(App* app) {
   if (app->link_tick.alive()) app->link_tick.set(app->link_tick.get() + 1);
+}
+
+// The link/page-link preview popover shows what changed: hover, caret target, or copy feedback.
+inline void link_pop_bump(App* app) {
+  if (app->link_pop_tick.alive()) app->link_pop_tick.set(app->link_pop_tick.get() + 1);
+}
+
+inline void link_pop_clear_close_timer(App* app) {
+  if (app->link_pop_ui && app->link_pop_close_timer.index) app->link_pop_ui->clear_timer(app->link_pop_close_timer);
+  app->link_pop_close_timer = {};
+}
+
+inline void link_pop_clear_copied_timer(App* app) {
+  if (app->link_pop_ui && app->link_pop_copied_timer.index) app->link_pop_ui->clear_timer(app->link_pop_copied_timer);
+  app->link_pop_copied_timer = {};
+}
+
+inline void link_pop_clear_timers(App* app) {
+  link_pop_clear_close_timer(app);
+  link_pop_clear_copied_timer(app);
+}
+
+inline void link_pop_clear_hold(App* app) {
+  link_pop_clear_close_timer(app);
+  app->link_pop_held = false;
+  app->link_pop_inside = false;
+  app->link_pop_hold = {};
+}
+
+inline void link_pop_schedule_close(App* app) {
+  if (!app->link_pop_held || app->link_pop_inside) return;
+  link_pop_clear_close_timer(app);
+  if (!app->link_pop_ui) {
+    link_pop_clear_hold(app);
+    link_pop_bump(app);
+    return;
+  }
+  app->link_pop_close_timer = app->link_pop_ui->set_timeout(
+      [app] {
+        app->link_pop_close_timer = {};
+        if (app->stopped || app->link_pop_inside) return;
+        app->link_pop_held = false;
+        app->link_pop_hold = {};
+        link_pop_bump(app);
+      },
+      180.0);
 }
 
 // The theme picker dialog shows what changed: opened or closed.
@@ -466,7 +541,10 @@ inline void clear_recent_files(App* app) {
   bump(app);
 }
 
-inline void clear_pending_open(App* app) { app->pending_open_path.clear(); }
+inline void clear_pending_open(App* app) {
+  app->pending_open_path.clear();
+  app->pending_page_title.clear();
+}
 
 // ---------------------------------------------------------------------------------------------
 // The file plugin: the file commands (fileNew, fileOpen, fileSave, fileSaveAs, for the menus and
@@ -940,6 +1018,295 @@ inline model::PluginRef find_plugin(App* app) {
 // with an empty field; with the caret in a link, over the whole link with its href in the field.
 // The bar (editor_app.h) renders when the editor opens or closes, not for a key in the document.
 
+inline const model::PluginKey kLinkAppKey{"editor-app-link"};
+
+inline bool file_busy(const App* app);
+inline void request_open_path(App* app, Str path);
+inline void request_create_page(App* app, Str title);
+
+inline bool open_external_url(App* app, Str raw_url) {
+  String safe;
+  if (!validate_external_url(raw_url, &safe)) {
+    app->status.clear();
+    app->status.append("Blocked unsafe link URL");
+    bump(app);
+    return false;
+  }
+  if (!app->host.open_url) return false;
+  return app->host.open_url(safe.str());
+}
+
+inline bool copy_plain_text(App* app, ui::Document* doc, Str text) {
+  if (app->host.copy_text) return app->host.copy_text(text);
+  if (doc && doc->text_input && doc->text_input->host.clipboard_write)
+    return doc->text_input->host.clipboard_write(text, pf::Selection::Clipboard);
+  return false;
+}
+
+inline bool link_target_from_selection(const model::EditorState& state, LinkPreview* out) {
+  const model::Selection& sel = state.selection;
+  const model::Node* doc = state.doc.get();
+  if (!doc) return false;
+  if (sel.is_node()) {
+    const i32 pos = sel.from();
+    if (pos >= 0 && pos < doc->content_size()) {
+      const model::Node* n = doc->node_at(pos);
+      if (n && n->type->name == Str("page_link")) {
+        if (out) {
+          out->kind = editor::EditorHoverKind::PageLink;
+          out->from = pos;
+          out->to = pos + n->node_size();
+          out->href.clear();
+          out->href.append(n->attr("title").str());
+          out->anchor = {};
+          out->from_hover = false;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+  if (!sel.is_text()) return false;
+  model::LinkRange lr;
+  bool ok = false;
+  if (sel.empty()) {
+    ok = model::link_at_caret(state, &lr);
+  } else if (model::link_range_at(state, sel.from(), &lr) && lr.from <= sel.from() && sel.to() <= lr.to) {
+    ok = true;
+  }
+  if (!ok || !lr.mark || lr.from >= lr.to) return false;
+  const Str href = lr.mark->attr("href").str();
+  if (!href.len()) return false;
+  if (out) {
+    out->kind = editor::EditorHoverKind::Link;
+    out->from = lr.from;
+    out->to = lr.to;
+    out->href.clear();
+    out->href.append(href);
+    out->anchor = {};
+    out->from_hover = false;
+  }
+  return true;
+}
+
+inline bool link_preview_validate(const model::EditorState& state, const LinkPreview& cand) {
+  const model::Node* doc = state.doc.get();
+  if (!doc || cand.kind == editor::EditorHoverKind::None || cand.from < 0 || cand.to > doc->content_size() ||
+      cand.from >= cand.to)
+    return false;
+  if (cand.kind == editor::EditorHoverKind::PageLink) {
+    const model::Node* n = doc->node_at(cand.from);
+    return n && n->type->name == Str("page_link") && n->attr("title").str() == cand.href.str();
+  }
+  model::LinkRange lr;
+  return model::link_range_at(state, cand.from, &lr) && lr.mark && lr.mark->attr("href").str() == cand.href.str();
+}
+
+// Active link or [[Title]] page-link preview target (hover takes precedence over caret).
+inline bool link_preview_target(App* app, LinkPreview* out) {
+  if (!app->ed.alive() || app->ask != Then::None || app->drop_open || app->theme_open ||
+      app->menu_kind != MenuKind::None)
+    return false;
+  const model::StateRef state = app->ed.state();
+  if (!state) return false;
+  const model::LinkState* ls = model::link_state(*state);
+  if (ls && ls->editing) return false;
+
+  editor::EditorHover hov;
+  if (app->ed.hover(&hov) && hov.kind != editor::EditorHoverKind::None) {
+    LinkPreview cand;
+    cand.kind = hov.kind;
+    cand.from = hov.from;
+    cand.to = hov.to;
+    cand.href.append(hov.value.str());
+    cand.anchor = hov.rect;
+    cand.from_hover = true;
+    if (link_preview_validate(*state, cand)) {
+      if (out) *out = move(cand);
+      return true;
+    }
+  }
+  if (app->link_pop_held && link_preview_validate(*state, app->link_pop_hold)) {
+    if (out) {
+      out->kind = app->link_pop_hold.kind;
+      out->from = app->link_pop_hold.from;
+      out->to = app->link_pop_hold.to;
+      out->href.clear();
+      out->href.append(app->link_pop_hold.href.str());
+      out->anchor = app->link_pop_hold.anchor;
+      out->from_hover = true;
+    }
+    return true;
+  }
+  const model::Selection& sel = state->selection;
+  if (app->link_pop_dismissed_doc == state->doc.get() && app->link_pop_dismissed_from == sel.from() &&
+      app->link_pop_dismissed_to == sel.to())
+    return false;
+  return link_target_from_selection(*state, out);
+}
+
+inline void link_hover_changed(App* app) {
+  if (app->stopped || !app->ed.alive()) return;
+  editor::EditorHover hov;
+  if (app->ed.hover(&hov) && hov.kind != editor::EditorHoverKind::None) {
+    link_pop_clear_close_timer(app);
+    app->link_pop_held = true;
+    app->link_pop_hold.kind = hov.kind;
+    app->link_pop_hold.from = hov.from;
+    app->link_pop_hold.to = hov.to;
+    app->link_pop_hold.href.clear();
+    app->link_pop_hold.href.append(hov.value.str());
+    app->link_pop_hold.anchor = hov.rect;
+    app->link_pop_hold.from_hover = true;
+    app->link_pop_copied = false;
+    link_pop_clear_copied_timer(app);
+    link_pop_bump(app);
+  } else if (app->link_pop_held) {
+    link_pop_schedule_close(app);
+  } else {
+    link_pop_bump(app);
+  }
+}
+
+inline void link_preview_dismiss(App* app) {
+  link_pop_clear_hold(app);
+  if (const model::StateRef state = app->ed.alive() ? app->ed.state() : model::StateRef()) {
+    app->link_pop_dismissed_doc = state->doc.get();
+    app->link_pop_dismissed_from = state->selection.from();
+    app->link_pop_dismissed_to = state->selection.to();
+  }
+  link_pop_bump(app);
+}
+
+// Maps a document offset across an active IME commit (which replaces the selection/preedit range).
+inline i32 link_commit_and_map(App* app, i32 pos) {
+  const model::StateRef before = app->ed.state();
+  const i32 before_size = before ? before->doc->content_size() : 0;
+  const i32 before_to = before ? before->selection.to() : 0;
+  app->ed.commit_ime();
+  const model::StateRef after = app->ed.state();
+  if (!before || !after || before->doc.get() == after->doc.get()) return pos;
+  const i32 delta = after->doc->content_size() - before_size;
+  if (delta != 0 && pos >= before_to) return pos + delta;
+  return pos;
+}
+
+// Opens LinkBar on the target link after committing active IME and re-validating post-commit bounds.
+inline bool link_preview_edit(App* app, i32 from, Str expected_href) {
+  if (!app->ed.alive() || app->read_only.len() || app->loading) return false;
+  String href_copy;
+  href_copy.append(expected_href);
+  from = link_commit_and_map(app, from);
+  const model::StateRef state = app->ed.state();
+  if (!state) return false;
+  const i32 doc_size = state->doc->content_size();
+  if (from < 0 || from >= doc_size) return false;
+  model::LinkRange lr;
+  if (!model::link_range_at(*state, from, &lr) || !lr.mark || lr.from >= lr.to || lr.to > doc_size) return false;
+  if (href_copy.len() && lr.mark->attr("href").str() != href_copy.str()) return false;
+  link_pop_clear_hold(app);
+  model::Transaction tr = state->tr();
+  tr.set_selection(model::text_selection(tr.doc.get(), lr.from, lr.to));
+  app->ed.dispatch(tr);
+  app->ed.run(model::open_link_editor());
+  link_pop_bump(app);
+  return true;
+}
+
+// Removes only the target link mark after committing active IME and re-validating post-commit bounds.
+inline bool link_preview_unlink(App* app, i32 from, Str expected_href) {
+  if (!app->ed.alive() || app->read_only.len() || app->loading) return false;
+  String href_copy;
+  href_copy.append(expected_href);
+  from = link_commit_and_map(app, from);
+  const model::StateRef state = app->ed.state();
+  if (!state) return false;
+  const model::MarkType* link_type = state->schema()->mark_type("link");
+  const i32 doc_size = state->doc->content_size();
+  if (!link_type || from < 0 || from >= doc_size) return false;
+  model::LinkRange lr;
+  if (!model::link_range_at(*state, from, &lr) || !lr.mark || lr.from >= lr.to || lr.to > doc_size) return false;
+  if (href_copy.len() && lr.mark->attr("href").str() != href_copy.str()) return false;
+  model::Transaction tr = state->tr();
+  tr.remove_mark(lr.from, lr.to, link_type);
+  tr.remove_stored_mark(link_type);
+  model::close_history(tr);
+  app->ed.dispatch(tr);
+  link_pop_clear_hold(app);
+  link_pop_bump(app);
+  return true;
+}
+
+// Offers to create a missing [[Title]] page after committing IME and re-validating node bounds/type.
+inline bool link_preview_create_page(App* app, i32 chip_pos, Str expected_title) {
+  if (!app->ed.alive() || app->read_only.len() || app->loading || file_busy(app)) return false;
+  String title_copy;
+  title_copy.append(expected_title);
+  chip_pos = link_commit_and_map(app, chip_pos);
+  const model::StateRef state = app->ed.state();
+  if (!state) return false;
+  const i32 doc_size = state->doc->content_size();
+  if (chip_pos < 0 || chip_pos >= doc_size) return false;
+  const model::Node* n = state->doc->node_at(chip_pos);
+  if (!n || n->type->name != Str("page_link")) return false;
+  const Str title = n->attr("title").str();
+  if (!title.len() || (title_copy.len() && title != title_copy.str())) return false;
+  link_pop_clear_hold(app);
+  request_create_page(app, title);
+  link_pop_bump(app);
+  return true;
+}
+
+inline bool link_pointer_down(model::ViewLike* view, const editor::EditorPress& press) {
+  if (!view || !view->state || press.button != pf::MouseButton::Left) return false;
+  const model::Plugin* p = view->state->config->plugin_by_key(&kLinkAppKey);
+  App* app = p ? (App*)p->spec.data : nullptr;
+  if (!app || app->stopped) return false;
+  if (app->link_pop_held) {
+    link_pop_clear_hold(app);
+    link_pop_bump(app);
+  }
+  const model::Node* doc = view->state->doc.get();
+  if (doc && press.node_pos >= 0 && press.node_pos < doc->content_size()) {
+    const model::Node* n = doc->node_at(press.node_pos);
+    if (n && n->type->name == Str("page_link")) {
+      const Str title = n->attr("title").str();
+      String target;
+      const PageLinkStatus st = resolve_page_link_target(app->path.str(), title, &target);
+      if (st == PageLinkStatus::Exists && press.clicks == 1 && !(press.mods & pf::ModShift)) {
+        request_open_path(app, target.str());
+        return true;
+      }
+      app->link_pop_dismissed_doc = nullptr;
+      model::Transaction tr = view->state->tr();
+      tr.set_selection(model::node_selection(doc, press.node_pos));
+      view->dispatch(view, tr);
+      link_pop_bump(app);
+      return true;
+    }
+  }
+  constexpr u8 kMod = model::kMacKeys ? pf::ModSuper : pf::ModCtrl;
+  if ((press.mods & kMod) != 0 && press.node_pos < 0) {
+    i32 lfrom = -1, lto = -1;
+    String href;
+    if (app->ed.link_at_local(press.pos, press.local, &lfrom, &lto, &href)) {
+      open_external_url(app, href.str());
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool link_key_down(const model::Plugin* plugin, model::ViewLike& view, const model::KeyEvent& event) {
+  if (event.mods || event.composing || event.key != pf::Key::Escape || !view.state) return false;
+  App* app = (App*)plugin->spec.data;
+  if (!app || app->stopped) return false;
+  LinkPreview pv;
+  if (!link_preview_target(app, &pv)) return false;
+  link_preview_dismiss(app);
+  return true;
+}
+
 inline model::RcRef link_field_init(const model::Plugin* plugin, const model::StateInit&, const model::EditorState&) {
   return model::RcRef(&((App*)plugin->spec.data)->link_field);
 }
@@ -947,30 +1314,87 @@ inline model::RcRef link_field_init(const model::Plugin* plugin, const model::St
 // Runs after the links plugin's field (priority 0), so next holds the new range.
 inline model::RcRef link_field_apply(const model::Plugin* plugin, const model::Transaction& tr, const model::RcObject* value,
                                      const model::EditorState& old, const model::EditorState& next) {
+  App* app = (App*)plugin->spec.data;
   const model::LinkState* was = model::link_state(old);
   const model::LinkState* now = model::link_state(next);
-  if (now == was) return model::RcRef(value);
-  App* app = (App*)plugin->spec.data;
-  const bool open = now && now->editing;
-  if (open && tr.get_meta(&model::kLinksKey)) {
-    // Opened, or opened again over another range: the field starts from the link's href.
-    ++app->link_opens;
-    app->link_text.clear();
-    app->link_refused = false;
-    if (const model::Mark* link = model::active_link(next)) app->link_text.append(link->attr("href").str());
-    link_bump(app);
-  } else if (!open && was && was->editing) {
-    link_bump(app);
+  if (now != was) {
+    const bool open = now && now->editing;
+    if (open && tr.get_meta(&model::kLinksKey)) {
+      // Opened, or opened again over another range: the field starts from the link's href.
+      ++app->link_opens;
+      app->link_text.clear();
+      app->link_refused = false;
+      if (const model::Mark* link = model::active_link(next)) app->link_text.append(link->attr("href").str());
+      link_pop_clear_hold(app);
+      link_bump(app);
+      link_pop_bump(app);
+    } else if (!open && was && was->editing) {
+      link_bump(app);
+      link_pop_bump(app);
+    }
+  }
+  const bool doc_changed = old.doc.get() != next.doc.get();
+  const bool sel_changed = !old.selection.eq(next.selection);
+  if (doc_changed || sel_changed) {
+    const bool was_held = app->link_pop_held;
+    if (doc_changed && was_held) {
+      bool mapped_ok = false;
+      if (app->link_pop_inside) {
+        const i32 mf = tr.mapping.map(app->link_pop_hold.from, 1);
+        const i32 mt = tr.mapping.map(app->link_pop_hold.to, -1);
+        const i32 dsz = next.doc->content_size();
+        if (mf >= 0 && mf < dsz && mt > mf && mt <= dsz) {
+          if (app->link_pop_hold.kind == editor::EditorHoverKind::Link) {
+            model::LinkRange lr;
+            if (model::link_range_at(next, mf, &lr) && lr.mark &&
+                lr.mark->attr("href").str() == app->link_pop_hold.href.str()) {
+              app->link_pop_hold.from = lr.from;
+              app->link_pop_hold.to = lr.to;
+              mapped_ok = true;
+            }
+          } else if (app->link_pop_hold.kind == editor::EditorHoverKind::PageLink) {
+            const model::Node* n = next.doc->node_at(mf);
+            if (n && n->type->name == Str("page_link") &&
+                n->attr("title").str() == app->link_pop_hold.href.str()) {
+              app->link_pop_hold.from = mf;
+              app->link_pop_hold.to = mf + n->node_size();
+              mapped_ok = true;
+            }
+          }
+        }
+      }
+      if (!mapped_ok) link_pop_clear_hold(app);
+    }
+    if (app->link_pop_dismissed_doc &&
+        (app->link_pop_dismissed_doc != next.doc.get() || app->link_pop_dismissed_from != next.selection.from() ||
+         app->link_pop_dismissed_to != next.selection.to())) {
+      app->link_pop_dismissed_doc = nullptr;
+    }
+    LinkPreview prev_t, next_t;
+    const bool had = link_target_from_selection(old, &prev_t);
+    const bool has = link_target_from_selection(next, &next_t);
+    if (had != has || (has && (prev_t.kind != next_t.kind || prev_t.from != next_t.from || prev_t.to != next_t.to ||
+                               !(prev_t.href.str() == next_t.href.str()))) ||
+        (doc_changed && was_held)) {
+      app->link_pop_copied = false;
+      link_pop_clear_copied_timer(app);
+      link_pop_bump(app);
+    }
   }
   return model::RcRef(value);
 }
 
 inline model::PluginRef link_plugin(App* app) {
+  static const editor::EditorPointer kLinkPointer = {.pointer_down = link_pointer_down};
+  static const model::PluginExtension kLinkExtensions[] = {{&editor::kEditorPointerKey, &kLinkPointer}};
   model::PluginSpec spec;
   spec.name = "editor-app-link";
+  spec.key = &kLinkAppKey;
   spec.priority = 0;
   spec.state.init = link_field_init;
   spec.state.apply = link_field_apply;
+  spec.props.handle_key_down = link_key_down;
+  spec.extensions = {kLinkExtensions, IW_COUNT(kLinkExtensions)};
   spec.data = app;
   return model::plugin_create(spec);
 }
@@ -1228,6 +1652,7 @@ inline void stop_watch(App* app) {
 inline App::~App() {
   stop_watch(this);
   pages_stop(this);
+  link_pop_clear_timers(this);
 }
 
 // A change of the watched folder that may concern the file: check it.
@@ -1343,7 +1768,10 @@ inline void install(App* app, Slice<const u8> data) {
   count_bump(app);
   find_bump(app);
   find_hl_bump(app);
+  link_pop_clear_hold(app);
+  app->link_pop_dismissed_doc = nullptr;
   link_bump(app);
+  link_pop_bump(app);
 }
 
 inline void loaded(App* app, u64 gen, const fs::FileResult& r) {
@@ -1447,6 +1875,7 @@ inline void stop(App* app) {
   ++app->check_gen;
   stop_watch(app);
   pages_stop(app);
+  link_pop_clear_timers(app);
 }
 
 inline bool same_children(const model::Node* a, const model::Node* b) {
@@ -1811,6 +2240,51 @@ inline void new_document(App* app) {
   bump(app);
 }
 
+// Creates <title>.md beside the current document (without overwriting existing files) and opens it.
+inline void create_page_now(App* app, String title) {
+  if (!title.len() || app->stopped || app->read_only.len()) return;
+  String target;
+  const PageLinkStatus st = resolve_page_link_target(app->path.str(), title.str(), &target);
+  if (st == PageLinkStatus::Exists) {
+    load_existing(app, target.str());
+    return;
+  }
+  if (st != PageLinkStatus::Missing) {
+    app->status.clear();
+    app->status.append(st == PageLinkStatus::Unsaved ? Str("Save document first to create linked pages")
+                                                     : Str("Invalid page link title"));
+    bump(app);
+    return;
+  }
+  String body;
+  body.append("# ");
+  body.append(title.str());
+  body.append("\n");
+  ++app->creating_page;
+  app->status.clear();
+  String* dest = new String(move(target));
+  fs::save_file({.path = dest->str(),
+                 .data = {(const u8*)body.str().ptr, body.len()},
+                 .expect = nullptr,
+                 .on_done = [app, dest](const fs::FileResult& r) {
+                   const String path = move(*dest);
+                   delete dest;
+                   --app->creating_page;
+                   if (app->stopped) return;
+                   if (r.error == fs::Error::None) {
+                     load_existing(app, path.str());
+                   } else {
+                     const Str name = path.len() ? fs::path_name(path.str()) : Str("page");
+                     const Str why = fs::error_text(r.error);
+                     app->status.clear();
+                     app->status.appendf("Could not create %.*s: %.*s", (int)name.len(), name.ptr, (int)why.len(),
+                                         why.ptr);
+                     bump(app);
+                   }
+                 }});
+  bump(app);
+}
+
 inline void proceed(App* app, Then then) {
   switch (then) {
     case Then::None: break;
@@ -1825,6 +2299,11 @@ inline void proceed(App* app, Then then) {
       if (target.len()) load_existing(app, target.str());
       break;
     }
+    case Then::CreatePage: {
+      String title = move(app->pending_page_title);
+      if (title.len()) create_page_now(app, move(title));
+      break;
+    }
   }
 }
 
@@ -1836,16 +2315,37 @@ inline void request(App* app, Then then) {
 }
 
 inline bool file_busy(const App* app) {
-  return app->loading || app->saving || app->leaving || app->stopped || app->dialog || app->ask != Then::None ||
-         app->drop_open || app->theme_open;
+  return app->loading || app->saving || app->creating_page || app->leaving || app->stopped || app->dialog ||
+         app->ask != Then::None || app->drop_open || app->theme_open;
 }
 
-// Opens an existing path (from Recent Files or drag-and-drop), asking first when dirty.
+// Opens an existing path (from Recent Files, drag-and-drop, or [[Title]] page links), asking first when dirty.
 inline void request_open_path(App* app, Str path) {
   if (!path.len() || file_busy(app)) return;
   app->pending_open_path.clear();
   app->pending_open_path.append(path);
   request(app, Then::OpenPath);
+}
+
+// Creates and opens a missing [[Title]] page beside the current document, asking first when dirty.
+inline void request_create_page(App* app, Str title) {
+  if (!title.len() || app->read_only.len() || file_busy(app)) return;
+  String target;
+  const PageLinkStatus st = resolve_page_link_target(app->path.str(), title, &target);
+  if (st == PageLinkStatus::Exists) {
+    request_open_path(app, target.str());
+    return;
+  }
+  if (st != PageLinkStatus::Missing) {
+    app->status.clear();
+    app->status.append(st == PageLinkStatus::Unsaved ? Str("Save document first to create linked pages")
+                                                     : Str("Invalid page link title"));
+    bump(app);
+    return;
+  }
+  app->pending_page_title.clear();
+  app->pending_page_title.append(title);
+  request(app, Then::CreatePage);
 }
 
 inline void open_recent(App* app, usize index) {

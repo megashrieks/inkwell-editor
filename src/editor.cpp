@@ -457,6 +457,12 @@ int main(int argc, char** argv) {
     desc.parent = win->window;
     pf::file_dialog(desc, done);
   };
+  app->host.open_url = [](Str url) {
+    String safe;
+    if (!validate_external_url(url, &safe)) return false;
+    return pf::open_url(safe.str());
+  };
+  app->host.copy_text = [](Str text) { return pf::clipboard_write(pf::TransferData{.text = text}); };
   if (settings_file.len()) {
     app->settings_file = move(settings_file);
     app->host.save_settings = [app](const EditorSettings& s) { settings_save(app->settings_file.str(), s); };

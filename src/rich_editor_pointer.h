@@ -580,23 +580,181 @@ inline i32 editor_pos_at_point(EditorCore* c, V2 p) {
   return s.is_node() ? s.from() : s.head();
 }
 
-// ---- Link hover underline
+// ---- Link and page-link hover & hit-testing
 
-inline void editor_hover_set(EditorCore* c, u32 slot, i32 from, i32 to) {
-  if (c->hover_link_slot == slot && c->hover_link_from == from && c->hover_link_to == to) return;
-  const u32 old_slot = c->hover_link_slot;
-  c->hover_link_slot = slot;
-  c->hover_link_from = from;
-  c->hover_link_to = to;
-  if (old_slot != kEditorNoSlot && old_slot < c->slots.len && c->slots[old_slot].live)
-    editor_tick(c->slots[old_slot].tick);
-  if (slot != kEditorNoSlot && slot != old_slot && slot < c->slots.len && c->slots[slot].live)
-    editor_tick(c->slots[slot].tick);
+inline bool editor_hover_same(const EditorHover& a, EditorHoverKind kind, i32 from, i32 to, Str value) {
+  return a.kind == kind && a.from == from && a.to == to && a.value.str() == value;
 }
 
-inline void editor_hover_clear(EditorCore* c) { editor_hover_set(c, kEditorNoSlot, -1, -1); }
+inline void editor_hover_set_target(EditorCore* c, u32 target_slot, u32 link_slot, i32 link_from, i32 link_to,
+                                    EditorHoverKind kind, i32 doc_from, i32 doc_to, Rect view_rect, Str value) {
+  const bool underline_changed =
+      c->hover_link_slot != link_slot || c->hover_link_from != link_from || c->hover_link_to != link_to;
+  if (underline_changed) {
+    const u32 old_slot = c->hover_link_slot;
+    c->hover_link_slot = link_slot;
+    c->hover_link_from = link_from;
+    c->hover_link_to = link_to;
+    if (old_slot != kEditorNoSlot && old_slot < c->slots.len && c->slots[old_slot].live)
+      editor_tick(c->slots[old_slot].tick);
+    if (link_slot != kEditorNoSlot && link_slot != old_slot && link_slot < c->slots.len && c->slots[link_slot].live)
+      editor_tick(c->slots[link_slot].tick);
+  }
+  const bool target_changed = !editor_hover_same(c->hover, kind, doc_from, doc_to, value);
+  c->hover_slot = target_slot;
+  c->hover.kind = kind;
+  c->hover.from = doc_from;
+  c->hover.to = doc_to;
+  c->hover.rect = view_rect;
+  if (target_changed) {
+    c->hover.value.clear();
+    c->hover.value.append(value);
+    if (c->on_hover_change) c->on_hover_change();
+  }
+}
 
-// Tracks whether the pointer lies directly over a link-marked text span so links underline on hover.
+inline void editor_hover_clear(EditorCore* c) {
+  editor_hover_set_target(c, kEditorNoSlot, kEditorNoSlot, -1, -1, EditorHoverKind::None, -1, -1, {}, Str());
+}
+
+// Finds the link mark span inside block whose rendered glyph rects contain local (in owner's box).
+inline bool editor_find_link_at(EditorCore* c, const ui::Document* doc, ui::Element* owner, const model::Node* block,
+                                V2 local, i32* out_off_from, i32* out_off_to, Str* out_href, Rect* out_rect) {
+  if (!doc || !doc->runtime || !owner || !block || !block->is_textblock() || block->type->code) return false;
+  bool any_link = false;
+  block->for_each([&](const model::Node* child, i32, i32) {
+    if (!any_link && child->is_text() && editor_has_mark_named(child->marks, "link")) any_link = true;
+  });
+  if (!any_link) return false;
+  const f32 lx = local.x, ly = local.y;
+  ui::Element* scan = owner->first;
+  auto next_text = [&]() -> ui::Element* {
+    while (scan) {
+      ui::Element* ch = scan;
+      scan = scan->next;
+      if (ch->tag == ui::Tag::Text) return ch;
+    }
+    return nullptr;
+  };
+  ui::Element* kid = next_text();
+  u32 seg_byte = 0;
+  bool in_link = false;
+  u32 link_seg_from = 0;
+  i32 link_off_from = -1, link_off_to = -1;
+  bool hit_any = false;
+  i32 hit_from = -1, hit_to = -1;
+  Str hit_href;
+  Rect hit_rect{};
+  Array<Rect>& tmp = c->sel_rects;
+  auto test_link = [&](ui::Element* el, u32 sfrom, u32 sto, i32 ofrom, i32 oto, Str href) {
+    if (hit_any || !el || sfrom >= sto) return;
+    const text::TextLayout* t = doc->runtime->text_of(el);
+    if (!t) return;
+    tmp.clear();
+    text::text_selection_rects(t, sfrom, sto, &tmp);
+    for (const Rect& r : tmp) {
+      const f32 rx0 = el->rect.x0 + r.x0, ry0 = el->rect.y0 + r.y0;
+      const f32 rx1 = el->rect.x0 + r.x1, ry1 = el->rect.y0 + r.y1;
+      if (lx >= rx0 && lx <= rx1 && ly >= ry0 && ly <= ry1) {
+        hit_any = true;
+        hit_from = ofrom;
+        hit_to = oto;
+        hit_href = href;
+        hit_rect = {rx0, ry0, rx1, ry1};
+        break;
+      }
+    }
+    tmp.clear();
+  };
+  auto link_mark = [](const model::MarkSet* marks) -> const model::Mark* {
+    if (!marks) return nullptr;
+    for (u32 i = 0; i < marks->count; ++i)
+      if ((*marks)[i]->type->name == Str("link")) return (*marks)[i];
+    return nullptr;
+  };
+  Str link_href;
+  block->for_each([&](const model::Node* child, i32 offset, i32) {
+    if (editor_texty(child)) {
+      const u32 len = child->is_text() ? (u32)child->text().len() : 1u;
+      const model::Mark* lm = child->is_text() ? link_mark(child->marks) : nullptr;
+      const Str href = lm ? lm->attr("href").str() : Str();
+      if (in_link && (!lm || href != link_href)) {
+        test_link(kid, link_seg_from, seg_byte, link_off_from, link_off_to, link_href);
+        in_link = false;
+      }
+      if (lm && !in_link) {
+        in_link = true;
+        link_href = href;
+        link_seg_from = seg_byte;
+        link_off_from = offset;
+      }
+      if (lm) link_off_to = offset + child->node_size();
+      seg_byte += len;
+      return;
+    }
+    if (in_link) {
+      test_link(kid, link_seg_from, seg_byte, link_off_from, link_off_to, link_href);
+      in_link = false;
+    }
+    seg_byte = 0;
+    kid = next_text();
+  });
+  if (in_link) test_link(kid, link_seg_from, seg_byte, link_off_from, link_off_to, link_href);
+  if (!hit_any) return false;
+  if (out_off_from) *out_off_from = hit_from;
+  if (out_off_to) *out_off_to = hit_to;
+  if (out_href) *out_href = hit_href;
+  if (out_rect) *out_rect = hit_rect;
+  return true;
+}
+
+inline bool editor_link_at_local(EditorCore* c, i32 pos, V2 local, i32* out_from, i32* out_to, String* out_href) {
+  const ui::Document* doc = c->ui ? c->ui->document() : nullptr;
+  if (!doc || !c->view.state || pos < 0 || pos > c->view.state->doc->content_size()) return false;
+  i32 start = 0;
+  const u32 slot = editor_owner_at(c, pos, &start);
+  if (slot == kEditorNoSlot || !c->slots[slot].live) return false;
+  ui::Element* owner = c->slots[slot].element.get();
+  const model::Node* block = c->slots[slot].shown.node.get();
+  i32 ofrom = -1, oto = -1;
+  Str href;
+  if (!editor_find_link_at(c, doc, owner, block, local, &ofrom, &oto, &href, nullptr)) return false;
+  if (out_from) *out_from = start + ofrom;
+  if (out_to) *out_to = start + oto;
+  if (out_href) {
+    out_href->clear();
+    out_href->append(href);
+  }
+  return true;
+}
+
+// Finds the bounding box of the inline chip at offset target_off inside owner's box.
+inline bool editor_chip_rect(ui::Element* owner, const model::Node* block, i32 target_off, Rect* out) {
+  if (!owner || !block || !out) return false;
+  u32 chip_idx = 0;
+  bool found = false;
+  block->for_each([&](const model::Node* child, i32 offset, i32) {
+    if (found || editor_texty(child)) return;
+    if (offset == target_off) {
+      found = true;
+      return;
+    }
+    ++chip_idx;
+  });
+  if (!found) return false;
+  u32 seen = 0;
+  for (ui::Element* ch = owner->first; ch; ch = ch->next) {
+    if (ch->tag != ui::Tag::Span) continue;
+    if (seen == chip_idx) {
+      *out = ch->rect;
+      return true;
+    }
+    ++seen;
+  }
+  return false;
+}
+
+// Tracks whether the pointer lies directly over a link-marked text span or a page-link chip.
 inline void editor_hover_move(EditorCore* c, ui::Event& e) {
   ui::Document* doc = c->ui ? c->ui->document() : nullptr;
   ui::Element* root = c->root.get();
@@ -636,7 +794,29 @@ inline void editor_hover_move(EditorCore* c, ui::Event& e) {
     EditorViewScope scope(c);
     found = editor_hit_row(c, index, e.pos, &hit);
   }
-  if (!found || !hit.text || hit.pos < 0) {
+  if (!found) {
+    editor_hover_clear(c);
+    return;
+  }
+  if (hit.under >= 0 && hit.under < c->view.state->doc->content_size()) {
+    const model::Node* node = c->view.state->doc->node_at(hit.under);
+    if (node && node->type->name == "page_link") {
+      i32 start = 0;
+      const u32 slot = editor_owner_at(c, hit.under, &start);
+      Rect view_rect{};
+      if (slot != kEditorNoSlot && c->slots[slot].live) {
+        Rect local_rect{};
+        if (editor_chip_rect(c->slots[slot].element.get(), c->slots[slot].shown.node.get(), hit.under - start,
+                             &local_rect)) {
+          view_rect = editor_in_view(c, slot, local_rect);
+        }
+      }
+      editor_hover_set_target(c, slot, kEditorNoSlot, -1, -1, EditorHoverKind::PageLink, hit.under,
+                              hit.under + node->node_size(), view_rect, node->attr("title").str());
+      return;
+    }
+  }
+  if (!hit.text || hit.pos < 0) {
     editor_hover_clear(c);
     return;
   }
@@ -648,88 +828,15 @@ inline void editor_hover_move(EditorCore* c, ui::Event& e) {
   }
   ui::Element* owner = c->slots[slot].element.get();
   const model::Node* block = c->slots[slot].shown.node.get();
-  if (!owner || !block || !block->is_textblock() || block->type->code) {
+  i32 ofrom = -1, oto = -1;
+  Str href;
+  Rect local_rect{};
+  if (!editor_find_link_at(c, doc, owner, block, hit.local, &ofrom, &oto, &href, &local_rect)) {
     editor_hover_clear(c);
     return;
   }
-  bool any_link = false;
-  block->for_each([&](const model::Node* child, i32, i32) {
-    if (!any_link && child->is_text() && editor_has_mark_named(child->marks, "link")) any_link = true;
-  });
-  if (!any_link) {
-    editor_hover_clear(c);
-    return;
-  }
-  const f32 lx = hit.local.x, ly = hit.local.y;
-  ui::Element* scan = owner->first;
-  auto next_text = [&]() -> ui::Element* {
-    while (scan) {
-      ui::Element* ch = scan;
-      scan = scan->next;
-      if (ch->tag == ui::Tag::Text) return ch;
-    }
-    return nullptr;
-  };
-  ui::Element* kid = next_text();
-  u32 seg_byte = 0;
-  bool in_link = false;
-  u32 link_seg_from = 0;
-  i32 link_off_from = -1, link_off_to = -1;
-  u32 hit_slot = kEditorNoSlot;
-  i32 hit_from = -1, hit_to = -1;
-  Array<Rect>& tmp = c->sel_rects;
-  auto test_link = [&](ui::Element* el, u32 sfrom, u32 sto, i32 ofrom, i32 oto) {
-    if (hit_slot != kEditorNoSlot || !el || sfrom >= sto) return;
-    const text::TextLayout* t = doc->runtime->text_of(el);
-    if (!t) return;
-    tmp.clear();
-    text::text_selection_rects(t, sfrom, sto, &tmp);
-    for (const Rect& r : tmp) {
-      if (lx >= el->rect.x0 + r.x0 && lx <= el->rect.x0 + r.x1 && ly >= el->rect.y0 + r.y0 &&
-          ly <= el->rect.y0 + r.y1) {
-        hit_slot = slot;
-        hit_from = ofrom;
-        hit_to = oto;
-        break;
-      }
-    }
-    tmp.clear();
-  };
-  auto link_mark = [](const model::MarkSet* marks) -> const model::Mark* {
-    if (!marks) return nullptr;
-    for (u32 i = 0; i < marks->count; ++i)
-      if ((*marks)[i]->type->name == Str("link")) return (*marks)[i];
-    return nullptr;
-  };
-  Str link_href;
-  block->for_each([&](const model::Node* child, i32 offset, i32) {
-    if (editor_texty(child)) {
-      const u32 len = child->is_text() ? (u32)child->text().len() : 1u;
-      const model::Mark* lm = child->is_text() ? link_mark(child->marks) : nullptr;
-      const Str href = lm ? lm->attr("href").str() : Str();
-      if (in_link && (!lm || href != link_href)) {
-        test_link(kid, link_seg_from, seg_byte, link_off_from, link_off_to);
-        in_link = false;
-      }
-      if (lm && !in_link) {
-        in_link = true;
-        link_href = href;
-        link_seg_from = seg_byte;
-        link_off_from = offset;
-      }
-      if (lm) link_off_to = offset + child->node_size();
-      seg_byte += len;
-      return;
-    }
-    if (in_link) {
-      test_link(kid, link_seg_from, seg_byte, link_off_from, link_off_to);
-      in_link = false;
-    }
-    seg_byte = 0;
-    kid = next_text();
-  });
-  if (in_link) test_link(kid, link_seg_from, seg_byte, link_off_from, link_off_to);
-  editor_hover_set(c, hit_slot, hit_from, hit_to);
+  const Rect view_rect = editor_in_view(c, slot, local_rect);
+  editor_hover_set_target(c, slot, slot, ofrom, oto, EditorHoverKind::Link, start + ofrom, start + oto, view_rect, href);
 }
 
 }  // namespace iw::editor::detail

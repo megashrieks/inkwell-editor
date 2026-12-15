@@ -998,12 +998,13 @@ TEST(editor_app_menu_items) {
     MenuDoc d;
     d.type("/");
     EXPECT_EQ(d.items().str(), "Table|Divider|Toggle|Callout|Warning callout|Tip callout|Danger callout|Note callout|"
-                               "Heading 1|Heading 2|Heading 3|Bulleted list|Numbered list|Task list|Quote|Code block");
+                               "Heading 1|Heading 2|Heading 3|Heading 4|Heading 5|Heading 6|"
+                               "Bulleted list|Numbered list|Task list|Quote|Code block");
   }
   {
     MenuDoc d(false);
     d.type("/");
-    EXPECT_EQ(d.items().str(), "Heading 1|Heading 2|Heading 3");
+    EXPECT_EQ(d.items().str(), "Heading 1|Heading 2|Heading 3|Heading 4|Heading 5|Heading 6");
   }
   {
     MenuDoc d;
@@ -1295,7 +1296,7 @@ TEST(editor_app_placeholder_caret_and_code_highlight) {
     EXPECT(f.s.query_by_text("Heading 3") != nullptr);
     f.s.key(Key::Enter);
     type_text(f.s, "#### ");
-    EXPECT(f.s.query_by_text("Heading") != nullptr);
+    EXPECT(f.s.query_by_text("Heading 4") != nullptr);
     f.s.key(Key::Enter);
     type_text(f.s, "``` ");
     EXPECT(f.s.query_by_text("Write code...") != nullptr);
@@ -2976,7 +2977,7 @@ TEST(editor_app_screenshot_routes) {
       const String rows = menu_rows(s);
       u32 bars = 0;
       for (usize i = 0; i < rows.len(); ++i) bars += rows.str()[i] == '|';
-      EXPECTF(starts_with(rows.str(), "[Table]|") && bars == 15, "%s", rows.c_str());
+      EXPECTF(starts_with(rows.str(), "[Table]|") && bars == 18, "%s", rows.c_str());
     } else if (name == "link") {
       REQUIRE(link_field(s));
       EXPECT(link_field(s)->text == Str("example.com"));
@@ -4573,7 +4574,7 @@ TEST(editor_app_aesthetics_prose_typography_and_sharp_chrome) {
   collect_slot_els(box, "heading", &headings);
   REQUIRE_EQ(headings.len, 6u);
 
-  const f32 expected_size[6] = {30.0f, 20.0f, 16.0f, 14.0f, 14.0f, 12.0f};
+  const f32 expected_size[6] = {30.0f, 24.0f, 20.0f, 18.0f, 16.0f, 12.0f};
   for (u32 i = 0; i < 6; ++i) {
     REQUIRE(headings[i]->style);
     EXPECT(fabsf(headings[i]->style->text.size - expected_size[i]) < 0.1f);
@@ -5801,6 +5802,638 @@ TEST(editor_app_adjacent_links_callout_commands_and_readonly_controls) {
     EXPECT(!doc->child(2)->child(0)->attr("checked").truthy());
     EXPECT_EQ(doc->child(3)->type->name, "callout");
     EXPECT_EQ(doc->child(3)->attr("variant").str(), "info");
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Issue #11: inline mark typography, translucent highlight fill, H4-H6 scales & menus,
+// clickable links with preview popover & scheme validation, and clickable [[Title]] page-links.
+
+TEST(editor_app_inline_marks_and_highlight_fill) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_marks");
+  const Str path = dir.at("marks.md");
+  REQUIRE(write_file(path, "# Title `hcode`\n\nplain bold italic code under strike sub sup mark\n"));
+  Fixture f(path);
+
+  // Apply every inline mark in the schema onto distinct words in paragraph 1.
+  {
+    const model::StateRef st = f.app.ed.state();
+    const model::Schema* sc = st->schema();
+    const i32 p1 = st->doc->content().offset_at(1) + 1;
+    // "plain bold italic code under strike sub sup mark"
+    //  0123456789012345678901234567890123456789012345678
+    model::Transaction tr = st->tr();
+    tr.add_mark(p1 + 6, p1 + 10, sc->mark_type("strong")->create().get());
+    tr.add_mark(p1 + 11, p1 + 17, sc->mark_type("em")->create().get());
+    tr.add_mark(p1 + 18, p1 + 22, sc->mark_type("code")->create().get());
+    tr.add_mark(p1 + 23, p1 + 28, sc->mark_type("underline")->create().get());
+    tr.add_mark(p1 + 29, p1 + 35, sc->mark_type("strike")->create().get());
+    tr.add_mark(p1 + 36, p1 + 39, sc->mark_type("subscript")->create().get());
+    tr.add_mark(p1 + 40, p1 + 43, sc->mark_type("superscript")->create().get());
+    tr.add_mark(p1 + 44, p1 + 48, sc->mark_type("highlight")->create().get());
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  // Locate paragraph 1's Text element and inspect each mark's ColorRun fields.
+  Element* txt = nullptr;
+  auto find_text = [&](auto&& self, Element* e) -> void {
+    if (!e || txt) return;
+    if (e->tag == ui::Tag::Text && find(e->text, "plain bold italic") >= 0) {
+      txt = e;
+      return;
+    }
+    for (Element* c = e->first; c; c = c->next) self(self, c);
+  };
+  find_text(find_text, box);
+  REQUIRE(txt && txt->text_runs());
+
+  auto run_at = [&](u32 from, u32 to) -> const text::ColorRun* {
+    ui::TextRuns* tr = txt->text_runs();
+    const text::ColorRun* runs = tr->data();
+    for (u32 i = 0; i < tr->len; ++i)
+      if (runs[i].from == from && runs[i].to == to) return runs + i;
+    return nullptr;
+  };
+
+  const text::ColorRun* r_bold = run_at(6, 10);
+  const text::ColorRun* r_italic = run_at(11, 17);
+  const text::ColorRun* r_code = run_at(18, 22);
+  const text::ColorRun* r_under = run_at(23, 28);
+  const text::ColorRun* r_strike = run_at(29, 35);
+  const text::ColorRun* r_sub = run_at(36, 39);
+  const text::ColorRun* r_sup = run_at(40, 43);
+  REQUIRE(r_bold && r_italic && r_code && r_under && r_strike && r_sub && r_sup);
+
+  EXPECT_EQ(r_bold->weight, text::kRunBolder);
+  EXPECT_EQ(r_italic->italic, 1u);
+  EXPECT(r_code->family == text::RunFamily::Mono);
+  EXPECT_EQ(r_under->underline, 1u);
+  EXPECT_EQ(r_strike->strike, 1u);
+  EXPECT(r_sub->position == text::RunPosition::Sub);
+  EXPECT(r_sup->position == text::RunPosition::Super);
+
+  // Highlight leaves text ink untouched (no color-only run) and paints a real translucent fill.
+  EXPECT(run_at(44, 48) == nullptr);
+
+  // Inline code pill in H1 heading preserves proportional vertical trim relative to heading height.
+  Array<Element*> code_pills;
+  collect_slot_els(box, "inline-code", &code_pills);
+  REQUIRE_EQ(code_pills.len, 2u);
+  const f32 h1_pill_h = code_pills[0]->rect.h();
+  const f32 body_pill_h = code_pills[1]->rect.h();
+  EXPECT(h1_pill_h > body_pill_h + 6.0f);
+  EXPECT(h1_pill_h < code_pills[0]->parent->rect.h());
+
+  // Highlight background fill is visible and translucent in both Light and Dark themes.
+  f.s.rt.theme.set_mode(ui::ThemeMode::Light);
+  f.s.act();
+  Element* hl_light = find_slot_el(box, "inline-highlight");
+  REQUIRE(hl_light && hl_light->style);
+  EXPECT(hl_light->rect.w() > 16.0f && hl_light->rect.h() > 10.0f);
+  const Color c_light = hl_light->style->background;
+  EXPECT(c_light.a > 20 && c_light.a < 220);
+
+  f.s.rt.theme.set_mode(ui::ThemeMode::Dark);
+  f.s.act();
+  Element* hl_dark = find_slot_el(box, "inline-highlight");
+  REQUIRE(hl_dark && hl_dark->style);
+  EXPECT(hl_dark->rect.w() > 16.0f && hl_dark->rect.h() > 10.0f);
+  const Color c_dark = hl_dark->style->background;
+  EXPECT(c_dark.a > 20 && c_dark.a < 220);
+  EXPECT(c_dark.a != c_light.a || c_dark.r != c_light.r);
+}
+
+TEST(editor_app_headings_h4_to_h6_menus_and_scales) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_h46");
+  const Str path = dir.at("h46.md");
+  REQUIRE(write_file(path, "Alpha\n\nBeta\n\nGamma\n\nDelta\n\nEpsilon\n\nZeta\n"));
+  {
+    Fixture f(path);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+
+    // Format menu exposes Heading 4, Heading 5, Heading 6 and applies each level.
+    const Str fmt_labels[3] = {"Heading 4", "Heading 5", "Heading 6"};
+    for (u32 i = 0; i < 3; ++i) {
+      const i32 pos = f.app.ed.state()->doc->content().offset_at((i32)i) + 1;
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), pos, pos));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+
+      f.s.click(trigger(f.s, "Format"));
+      Element* item = entry(f.s, fmt_labels[i]);
+      REQUIRE(item);
+      f.s.click(item);
+      const model::Node* blk = f.app.ed.state()->doc->child((i32)i);
+      EXPECT_EQ(blk->type->name, "heading");
+      EXPECT_EQ(blk->attr("level").int_or(0), (i32)(i + 4));
+    }
+
+    // Slash menu filters and applies /h4, /h5, /h6 on empty paragraphs.
+    const Str slash_cmds[3] = {"/h4", "/h5", "/h6"};
+    for (u32 i = 0; i < 3; ++i) {
+      const i32 idx = (i32)(i + 3);
+      const i32 start = f.app.ed.state()->doc->content().offset_at(idx) + 1;
+      const i32 end = start + f.app.ed.state()->doc->child(idx)->content_size();
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), start, end));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+      f.s.focus(box);
+      f.s.key(Key::Backspace);
+      type_text(f.s, slash_cmds[i]);
+      EXPECT(f.s.query_by_test_id("editor-menu") != nullptr);
+      f.s.key(Key::Enter);
+      const model::Node* blk = f.app.ed.state()->doc->child(idx);
+      EXPECT_EQ(blk->type->name, "heading");
+      EXPECT_EQ(blk->attr("level").int_or(0), (i32)(i + 4));
+      type_text(f.s, fmt_labels[i]);
+    }
+  }
+
+  // H1-H6 render with strictly decreasing font sizes (H4-H6 distinct from H3 and each other).
+  {
+    const Str scale_path = dir.at("scale.md");
+    REQUIRE(write_file(scale_path, "# H1\n\n## H2\n\n### H3\n\n#### H4\n\n##### H5\n\n###### H6\n"));
+    Fixture f2(scale_path);
+    Element* box2 = document_box(f2.s);
+    REQUIRE(box2);
+    Array<Element*> hs;
+    collect_slot_els(box2, "heading", &hs);
+    REQUIRE_EQ(hs.len, 6u);
+    for (u32 i = 0; i + 1 < 6; ++i) {
+      REQUIRE(hs[i]->style && hs[i + 1]->style);
+      EXPECT(hs[i]->style->text.size > hs[i + 1]->style->text.size);
+    }
+  }
+}
+
+TEST(editor_app_url_validation_and_page_link_sanitization) {
+  ArenaScope scope(scratch());
+  using editor_app::PageLinkStatus;
+  using editor_app::resolve_page_link_target;
+  using editor_app::sanitize_page_link_title;
+  using editor_app::validate_external_url;
+
+  String out;
+  EXPECT(validate_external_url("https://example.com/docs?q=1#top", &out));
+  EXPECT_EQ(out.str(), "https://example.com/docs?q=1#top");
+  EXPECT(validate_external_url("HTTPS://Example.COM/path", &out));
+  EXPECT_EQ(out.str(), "https://Example.COM/path");
+  EXPECT(validate_external_url("http://example.com:8080/a", &out));
+  EXPECT(validate_external_url("mailto:user@example.com", &out));
+  EXPECT(validate_external_url("MAILTO:user.name+tag@example.org", &out));
+  EXPECT_EQ(out.str(), "mailto:user.name+tag@example.org");
+
+  // Unsafe schemes, injection characters, control chars, userinfo, malformed hosts/emails.
+  const Str bad_urls[] = {
+      "",
+      "   ",
+      "example.com",
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "data:text/html,hi",
+      "vbscript:msgbox(1)",
+      "ftp://example.com/file",
+      "cmd://calc",
+      "https://example.com/a b",
+      "https://example.com/a\nb",
+      "https://example.com/a\"b",
+      "https://example.com/a'b",
+      "https://example.com/a`b",
+      "https://example.com/a|b",
+      "https://example.com/a;b",
+      "https://example.com/a<b>",
+      "https://example.com/a\\b",
+      "https://user:pass@example.com/",
+      "https://",
+      "https://example.com:99999/",
+      "mailto:",
+      "mailto:no-at-sign",
+      "mailto:a@b",
+      "mailto:@example.com",
+  };
+  for (Str u : bad_urls) EXPECTF(!validate_external_url(u), "should reject: %.*s", (int)u.len(), u.ptr);
+
+  // Page-link title sanitization blocks traversal, separators, drive prefixes, and reserved names.
+  EXPECT(sanitize_page_link_title("Quarterly notes"));
+  EXPECT(sanitize_page_link_title("Design-Doc_2"));
+
+  const Str bad_titles[] = {
+      "",
+      "   ",
+      " LeadingSpace",
+      "TrailingSpace ",
+      ".",
+      "..",
+      "../secret",
+      "..\\secret",
+      "sub/page",
+      "sub\\page",
+      "C:notes",
+      "C:\\notes",
+      ".hidden",
+      "trailing.",
+      "bad:name",
+      "bad?name",
+      "bad*name",
+      "bad\"name",
+      "bad<name>",
+      "bad|name",
+      "CON",
+      "nul",
+      "COM1",
+      "LPT9",
+      "line1\nline2",
+  };
+  for (Str t : bad_titles) EXPECTF(!sanitize_page_link_title(t), "should reject title: %.*s", (int)t.len(), t.ptr);
+
+  // Folder containment check with real files in TempDir.
+  TempDir dir("edw3a_plsan");
+  const Str idx = dir.at("index.md");
+  const Str target = dir.at("Target.md");
+  REQUIRE(write_file(idx, "home\n"));
+  REQUIRE(write_file(target, "# Target\n"));
+
+  EXPECT(resolve_page_link_target("", "Target", &out) == PageLinkStatus::Unsaved);
+  EXPECT(resolve_page_link_target(idx, "../escape", &out) == PageLinkStatus::InvalidTitle);
+  EXPECT(resolve_page_link_target(idx, "sub/note", &out) == PageLinkStatus::InvalidTitle);
+  EXPECT(resolve_page_link_target(idx, "Target", &out) == PageLinkStatus::Exists);
+  EXPECT_EQ(fs::path_parent(out.str()), fs::path_parent(idx));
+  EXPECT_EQ(fs::path_name(out.str()), "Target.md");
+  EXPECT(resolve_page_link_target(idx, "MissingPage", &out) == PageLinkStatus::Missing);
+  EXPECT_EQ(fs::path_parent(out.str()), fs::path_parent(idx));
+  EXPECT_EQ(fs::path_name(out.str()), "MissingPage.md");
+}
+
+TEST(editor_app_link_popover_mod_click_and_readonly) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_lpop");
+  const Str path = dir.at("links.md");
+  REQUIRE(write_file(path, "TwentyEightCharsToShiftDoc!!\n\nVisit [Docs](https://example.com/guide) today.\n"));
+  {
+    Fixture f(path);
+
+    struct MockHost {
+      String opened_url;
+      u32 open_calls = 0;
+      String copied;
+      u32 copy_calls = 0;
+    } mock;
+    f.app.host.open_url = [&mock](Str url) -> bool {
+      mock.opened_url.clear();
+      mock.opened_url.append(url);
+      ++mock.open_calls;
+      return true;
+    };
+    f.app.host.copy_text = [&mock](Str text) -> bool {
+      mock.copied.clear();
+      mock.copied.append(text);
+      ++mock.copy_calls;
+      return true;
+    };
+
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+
+    // Caret on paragraph 0 (not in link): popover is hidden.
+    EXPECT(f.s.query_by_test_id("editor-link-preview") == nullptr);
+
+    // Move caret inside "Docs" link in paragraph 1: popover opens showing URL and actions.
+    const i32 p1 = f.app.ed.state()->doc->content().offset_at(1) + 1;
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), p1 + 8, p1 + 8));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    Element* pop = f.s.query_by_test_id("editor-link-preview");
+    REQUIRE(pop);
+    Element* url_el = f.s.get_by_test_id("editor-link-preview-url");
+    REQUIRE(url_el);
+    EXPECT_EQ(url_el->text, "https://example.com/guide");
+
+    // Open button invokes mocked host.open_url without launching a real browser.
+    f.s.click(f.s.get_by_test_id("editor-link-preview-open"));
+    EXPECT_EQ(mock.open_calls, 1u);
+    EXPECT_EQ(mock.opened_url.str(), "https://example.com/guide");
+
+    // Copy button invokes mocked host.copy_text.
+    f.s.click(f.s.get_by_test_id("editor-link-preview-copy"));
+    EXPECT_EQ(mock.copy_calls, 1u);
+    EXPECT_EQ(mock.copied.str(), "https://example.com/guide");
+
+    // Escape dismisses the caret-anchored popover until selection changes.
+    f.s.focus(box);
+    f.s.key(Key::Escape);
+    EXPECT(f.s.query_by_test_id("editor-link-preview") == nullptr);
+
+    // Move caret away to paragraph 0; hover over "Docs" opens popover, hover off closes after grace timer.
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 2, 2));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    const Rect r0 = f.app.ed.coords_at_pos(p1 + 6);
+    const Rect r1 = f.app.ed.coords_at_pos(p1 + 10);
+    const Rect view_box = ui::element_box(box, &f.s.doc).border;
+    const V2 on_link{view_box.x0 + (r0.x0 + r1.x0) * 0.5f, view_box.y0 + (r0.y0 + r0.y1) * 0.5f};
+    const V2 empty_right{view_box.x1 - 20.0f, on_link.y};
+
+    f.s.pointer_move(on_link);
+    REQUIRE(f.s.query_by_test_id("editor-link-preview") != nullptr);
+
+    // Mod+Click directly on the link opens it; Mod+Click on empty margin does NOT open it.
+    {
+      platform::Event down{.kind = platform::EventKind::MouseDown,
+                           .mods = kMod,
+                           .button = platform::MouseButton::Left,
+                           .pos = on_link};
+      down.time = f.s.clock;
+      f.s.rt.input(down);
+      f.s.act();
+      platform::Event up = down;
+      up.kind = platform::EventKind::MouseUp;
+      f.s.rt.input(up);
+      f.s.act();
+    }
+    EXPECT_EQ(mock.open_calls, 2u);
+
+    {
+      platform::Event down{.kind = platform::EventKind::MouseDown,
+                           .mods = kMod,
+                           .button = platform::MouseButton::Left,
+                           .pos = empty_right};
+      down.time = f.s.clock;
+      f.s.rt.input(down);
+      f.s.act();
+      platform::Event up = down;
+      up.kind = platform::EventKind::MouseUp;
+      f.s.rt.input(up);
+      f.s.act();
+    }
+    EXPECT_EQ(mock.open_calls, 2u);
+
+    // Hovering away closes the hover popover once the grace timer elapses.
+    f.s.pointer_move(on_link);
+    REQUIRE(f.s.query_by_test_id("editor-link-preview") != nullptr);
+    f.s.pointer_move(empty_right);
+    f.s.advance(250);
+    EXPECT(f.s.query_by_test_id("editor-link-preview") == nullptr);
+
+    // Edit button opens LinkBar prefilled with the link URL; Escape closes LinkBar.
+    f.s.pointer_move(on_link);
+    REQUIRE(f.s.query_by_test_id("editor-link-preview-edit") != nullptr);
+    f.s.click(f.s.get_by_test_id("editor-link-preview-edit"));
+    REQUIRE(link_field(f.s) != nullptr);
+    EXPECT_EQ(link_field(f.s)->text, "https://example.com/guide");
+    f.s.key(Key::Escape);
+    EXPECT(link_field(f.s) == nullptr);
+
+    // Active IME composition in paragraph 0 commits cleanly BEFORE clicking Unlink on paragraph 1's hovered link.
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 1, 25));  // 24 chars selected
+      f.app.ed.dispatch(tr);
+      f.s.act();
+      f.s.focus(box);
+      platform::Event start{.kind = platform::EventKind::CompositionStart};
+      start.time = f.s.clock;
+      f.s.rt.input(start);
+      f.s.act();
+      platform::Event upd{.kind = platform::EventKind::CompositionUpdate, .text = "Z", .caret = 1};
+      upd.time = f.s.clock;
+      f.s.rt.input(upd);
+      f.s.act();
+    }
+    f.s.pointer_move(on_link);
+    Element* unlink_btn = f.s.query_by_test_id("editor-link-preview-unlink");
+    REQUIRE(unlink_btn);
+    f.s.click(unlink_btn);
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "Zoc!!");
+    EXPECT_EQ(f.app.ed.state()->doc->child(1)->text_content().str(), "Visit Docs today.");
+    // Link mark removed from "Docs" while text is preserved, and Mod+Z undoes the unlink.
+    {
+      const i32 p1_after = f.app.ed.state()->doc->content().offset_at(1) + 1;
+      model::LinkRange lr;
+      EXPECT(!model::link_range_at(*f.app.ed.state(), p1_after + 8, &lr));
+    }
+    f.s.key(Key::Z, kMod);
+    {
+      const i32 p1_after = f.app.ed.state()->doc->content().offset_at(1) + 1;
+      model::LinkRange lr;
+      EXPECT(model::link_range_at(*f.app.ed.state(), p1_after + 8, &lr));
+    }
+  }
+
+  // Read-only document: Open and Copy work; Edit and Unlink are disabled and refuse mutation.
+  {
+    const Str ro_path = dir.at("ro_link.md");
+    const char raw[] = "Bad \xFF byte\n\nSee [Guide](https://example.org/ro) now.\n";
+    REQUIRE(write_file(ro_path, Str{raw, sizeof(raw) - 1}));
+    Fixture fro(ro_path);
+    REQUIRE(fro.app.read_only.len() > 0);
+    u32 ro_opens = 0, ro_copies = 0;
+    fro.app.host.open_url = [&ro_opens](Str) -> bool {
+      ++ro_opens;
+      return true;
+    };
+    fro.app.host.copy_text = [&ro_copies](Str) -> bool {
+      ++ro_copies;
+      return true;
+    };
+    const i32 ro_p1 = fro.app.ed.state()->doc->content().offset_at(1) + 1;
+    {
+      model::Transaction tr = fro.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), ro_p1 + 6, ro_p1 + 6));
+      fro.app.ed.dispatch(tr);
+      fro.s.act();
+    }
+    REQUIRE(fro.s.query_by_test_id("editor-link-preview") != nullptr);
+    Element* ro_open = fro.s.get_by_test_id("editor-link-preview-open");
+    Element* ro_copy = fro.s.get_by_test_id("editor-link-preview-copy");
+    Element* ro_edit = fro.s.get_by_test_id("editor-link-preview-edit");
+    Element* ro_unlink = fro.s.get_by_test_id("editor-link-preview-unlink");
+    REQUIRE(ro_open && ro_copy && ro_edit && ro_unlink);
+    EXPECT(ui::find_attr(ro_edit, "disabled") != nullptr);
+    EXPECT(ui::find_attr(ro_unlink, "disabled") != nullptr);
+    fro.s.click(ro_open);
+    fro.s.click(ro_copy);
+    EXPECT(!editor_app::link_preview_edit(&fro.app, ro_p1 + 4, "https://example.org/ro"));
+    EXPECT(!editor_app::link_preview_unlink(&fro.app, ro_p1 + 4, "https://example.org/ro"));
+    EXPECT_EQ(ro_opens, 1u);
+    EXPECT_EQ(ro_copies, 1u);
+    EXPECT(link_field(fro.s) == nullptr);
+    model::LinkRange lr;
+    EXPECT(model::link_range_at(*fro.app.ed.state(), ro_p1 + 6, &lr));
+  }
+
+  // Unsafe URL in a link mark: Open button is disabled and open_external_url refuses to invoke host.open_url.
+  {
+    const Str bad_path = dir.at("bad_scheme.md");
+    REQUIRE(write_file(bad_path, "Click [Bad](javascript:alert(1)) here.\n"));
+    Fixture fbad(bad_path);
+    u32 bad_opens = 0;
+    fbad.app.host.open_url = [&bad_opens](Str) -> bool {
+      ++bad_opens;
+      return true;
+    };
+    {
+      const model::StateRef st = fbad.app.ed.state();
+      const model::MarkType* lt = st->schema()->mark_type("link");
+      const model::AttrInit a[] = {{"href", model::Value::string("file:///etc/passwd")}};
+      const model::AttrsRef attrs = lt->compute_attrs({a, 1});
+      const model::MarkRef m = lt->create(attrs.get());
+      model::Transaction tr = st->tr();
+      tr.add_mark(1, 6, m.get());
+      tr.set_selection(model::text_selection(tr.doc.get(), 3, 3));
+      fbad.app.ed.dispatch(tr);
+      fbad.s.act();
+    }
+    REQUIRE(fbad.s.query_by_test_id("editor-link-preview") != nullptr);
+    Element* open_b = fbad.s.get_by_test_id("editor-link-preview-open");
+    REQUIRE(open_b);
+    EXPECT(ui::find_attr(open_b, "disabled") != nullptr);
+    EXPECT(!editor_app::open_external_url(&fbad.app, "file:///etc/passwd"));
+    EXPECT_EQ(bad_opens, 0u);
+  }
+}
+
+TEST(editor_app_page_link_navigation_create_and_guards) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_plnav");
+  const Str idx_path = dir.at("index.md");
+  const Str existing_path = dir.at("Target.md");
+  const Str missing_path = dir.at("NewNote.md");
+  REQUIRE(write_file(idx_path, "See [[Target]] and [[NewNote]] and [[../escape]].\n"));
+  REQUIRE(write_file(existing_path, "# Target Page\n\nOpened cleanly.\n"));
+
+  // 1. Clicking an existing [[Target]] chip opens Target.md in the same folder.
+  {
+    Fixture f(idx_path);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    Array<Element*> chips;
+    collect_slot_els(box, "page-link", &chips);
+    REQUIRE_EQ(chips.len, 3u);
+    f.s.click(chips[0]);
+    REQUIRE(f.until([&] { return !f.app.loading; }));
+    EXPECT_EQ(fs::path_name(f.app.path.str()), "Target.md");
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "Target Page");
+  }
+
+  // 2. Clicking a missing [[NewNote]] chip selects it and shows Create; dirty doc prompts, Cancel creates no file.
+  {
+    Fixture f(idx_path);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    // Make index.md dirty first.
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.insert_text("!", 1);
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    Array<Element*> chips;
+    collect_slot_els(box, "page-link", &chips);
+    REQUIRE_EQ(chips.len, 3u);
+    f.s.click(chips[1]);
+    Element* create_btn = f.s.query_by_test_id("editor-page-link-create");
+    REQUIRE(create_btn);
+    EXPECT(ui::find_attr(create_btn, "disabled") == nullptr);
+    f.s.click(create_btn);
+    // Unsaved changes prompt appears; cancelling must NOT create NewNote.md.
+    Element* dlg = f.s.query_by_role(Role::AlertDialog);
+    REQUIRE(dlg);
+    f.s.click(f.s.within(dlg).get_by_role(Role::Button, "Cancel"));
+    EXPECT(!editor_app::file_exists_regular(missing_path));
+    EXPECT_EQ(fs::path_name(f.app.path.str()), "index.md");
+
+    // Clicking Create again and choosing "Don't Save" creates NewNote.md with heading and opens it.
+    f.s.click(f.s.get_by_test_id("editor-page-link-create"));
+    Element* dlg2 = f.s.query_by_role(Role::AlertDialog);
+    REQUIRE(dlg2);
+    f.s.click(f.s.within(dlg2).get_by_role(Role::Button, "Don't Save"));
+    REQUIRE(f.until([&] { return !f.app.creating_page && !f.app.loading; }));
+    EXPECT(editor_app::file_exists_regular(missing_path));
+    EXPECT_EQ(fs::path_name(f.app.path.str()), "NewNote.md");
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "NewNote");
+    String disk;
+    REQUIRE(read_file(missing_path, &disk));
+    EXPECT_EQ(disk.str(), "# NewNote\n");
+  }
+
+  // 3. Traversal chip [[../escape]] shows invalid status and offers neither Open nor Create.
+  {
+    Fixture f(idx_path);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    Array<Element*> chips;
+    collect_slot_els(box, "page-link", &chips);
+    REQUIRE_EQ(chips.len, 3u);
+    f.s.click(chips[2]);
+    REQUIRE(f.s.query_by_test_id("editor-link-preview") != nullptr);
+    EXPECT(f.s.query_by_test_id("editor-page-link-open") == nullptr);
+    EXPECT(f.s.query_by_test_id("editor-page-link-create") == nullptr);
+    Element* status = f.s.query_by_test_id("editor-page-link-status");
+    REQUIRE(status);
+    EXPECT_EQ(status->text, "Invalid page name");
+  }
+
+  // 4. Unsaved document guards page-links cleanly (no Open/Create, status tells user to save first).
+  {
+    Fixture f("");
+    {
+      const model::StateRef st = f.app.ed.state();
+      const model::NodeType* pl = st->schema()->node_type("page_link");
+      const model::AttrInit a[] = {{"title", model::Value::string("Target")}};
+      const model::AttrsRef attrs = pl->compute_attrs({a, 1});
+      const model::NodeRef chip = pl->create(attrs.get());
+      model::Transaction tr = st->tr();
+      tr.insert(1, chip.get());
+      tr.set_selection(model::node_selection(tr.doc.get(), 1));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    REQUIRE(f.s.query_by_test_id("editor-link-preview") != nullptr);
+    EXPECT(f.s.query_by_test_id("editor-page-link-open") == nullptr);
+    EXPECT(f.s.query_by_test_id("editor-page-link-create") == nullptr);
+    Element* status = f.s.query_by_test_id("editor-page-link-status");
+    REQUIRE(status);
+    EXPECT_EQ(status->text, "Save document first");
+  }
+
+  // 5. Read-only document allows opening existing [[Target]], but disables creating a missing page.
+  {
+    const Str ro_path = dir.at("ro_pages.md");
+    const Str ro_missing = dir.at("RoMissing.md");
+    const char raw[] = "Bad \xFF byte\n\nGo [[Target]] or [[RoMissing]].\n";
+    REQUIRE(write_file(ro_path, Str{raw, sizeof(raw) - 1}));
+    Fixture f(ro_path);
+    REQUIRE(f.app.read_only.len() > 0);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    Array<Element*> chips;
+    collect_slot_els(box, "page-link", &chips);
+    REQUIRE_EQ(chips.len, 2u);
+    f.s.click(chips[1]);
+    Element* create_btn = f.s.query_by_test_id("editor-page-link-create");
+    REQUIRE(create_btn);
+    EXPECT(ui::find_attr(create_btn, "disabled") != nullptr);
+    EXPECT(!editor_app::link_preview_create_page(&f.app, f.app.link_pop_shown.from, "RoMissing"));
+    EXPECT(!editor_app::file_exists_regular(ro_missing));
+    // Existing [[Target]] still navigates in read-only mode.
+    f.s.click(chips[0]);
+    REQUIRE(f.until([&] { return !f.app.loading; }));
+    EXPECT_EQ(fs::path_name(f.app.path.str()), "Target.md");
   }
 }
 }  // namespace iw::test_editor_app
