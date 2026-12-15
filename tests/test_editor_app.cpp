@@ -3772,4 +3772,352 @@ TEST(editor_app_find_replace_read_only_and_menu) {
   EXPECT(f.s.query_by_test_id("editor-replace-row") == nullptr);
   EXPECT(ui::testing::is_disabled(f.s.get_by_test_id("editor-find-replace-toggle")));
 }
+
+TEST(editor_app_recent_files_settings_mru_and_cap) {
+  ArenaScope scope(scratch());
+  TempDir dir("edrecent_set");
+  const Str settings_file = dir.at("settings.txt");
+
+  editor_app::EditorSettings s = editor_app::settings_default();
+  // Add 12 files -> capped at 10 in MRU order (newest first).
+  for (int i = 1; i <= 12; ++i) {
+    String p;
+    p.append(dir.path.str());
+#if IW_OS_WINDOWS
+    p.appendf("//note_%02d.md\\", i);
+#else
+    p.appendf("//note_%02d.md/", i);
+#endif
+    EXPECT(editor_app::settings_add_recent(&s, p.str()));
+  }
+  REQUIRE_EQ(s.recent.len, editor_app::kMaxRecentFiles);
+  EXPECT(ends_with(s.recent[0].str(), "note_12.md"));
+  EXPECT(ends_with(s.recent[9].str(), "note_03.md"));
+
+  // Re-adding an existing older path promotes it to index 0 without duplicating.
+  const String promoted = s.recent[5].clone();
+  EXPECT(editor_app::settings_add_recent(&s, promoted.str()));
+  EXPECT_EQ(s.recent.len, editor_app::kMaxRecentFiles);
+  EXPECT_EQ(s.recent[0].str(), promoted.str());
+  // Re-adding the front entry is a no-op.
+  EXPECT(!editor_app::settings_add_recent(&s, promoted.str()));
+
+  // Path with spaces and '%' round-trips cleanly through settings_save / settings_load.
+  const Str special = dir.at("my 100% notes.md");
+  EXPECT(editor_app::settings_add_recent(&s, special));
+  REQUIRE(editor_app::settings_save(settings_file, s));
+
+  editor_app::EditorSettings restored;
+  REQUIRE(editor_app::settings_load(settings_file, &restored));
+  REQUIRE_EQ(restored.recent.len, editor_app::kMaxRecentFiles);
+  EXPECT_EQ(restored.recent[0].str(), s.recent[0].str());
+  EXPECT_EQ(restored.recent[1].str(), promoted.str());
+  EXPECT(ends_with(restored.recent[0].str(), "my 100% notes.md"));
+
+  EXPECT(editor_app::settings_clear_recent(&restored));
+  EXPECT_EQ(restored.recent.len, 0u);
+  EXPECT(!editor_app::settings_clear_recent(&restored));
+}
+
+static Element* recent_menu_item(Screen& s, Str label) {
+  Array<Element*> hits = s.query_all_by_text(label);
+  for (Element* el : hits) {
+    while (el && ui::testing::role_of(el) != Role::MenuItem) el = el->parent;
+    if (el) return el;
+  }
+  return nullptr;
+}
+
+TEST(editor_app_recent_files_menu_open_missing_and_clear) {
+  ArenaScope scope(scratch());
+  TempDir dir("edrecent_ui");
+  const Str alpha = dir.at("alpha.md");
+  const Str beta = dir.at("beta.md");
+  REQUIRE(write_file(alpha, "Alpha body\n"));
+
+  Fixture f(alpha);
+  u32 saves = 0;
+  editor_app::EditorSettings persisted;
+  f.app.host.save_settings = [&](const editor_app::EditorSettings& st) {
+    ++saves;
+    persisted = st;
+  };
+  REQUIRE_EQ(f.app.settings.recent.len, 1u);
+  EXPECT(ends_with(f.app.settings.recent[0].str(), "alpha.md"));
+
+  // Save As beta.md -> MRU becomes [beta.md, alpha.md] and persists.
+  f.s.key(Key::S, kMod | platform::ModShift);
+  REQUIRE(f.host.done);
+  f.host.answer(beta);
+  REQUIRE(f.saved());
+  REQUIRE_EQ(f.app.settings.recent.len, 2u);
+  EXPECT(ends_with(f.app.settings.recent[0].str(), "beta.md"));
+  EXPECT(ends_with(f.app.settings.recent[1].str(), "alpha.md"));
+  EXPECT_EQ(saves, 1u);
+  EXPECT_EQ(persisted.recent.len, 2u);
+
+  // Open File > Open Recent submenu and select alpha.md.
+  f.s.click(trigger(f.s, "File"));
+  Element* recent_sub = recent_menu_item(f.s, "Open Recent");
+  REQUIRE(recent_sub);
+  f.s.hover(recent_sub);
+  f.s.advance(150);
+  Element* alpha_item = recent_menu_item(f.s, "alpha.md");
+  Element* beta_item = recent_menu_item(f.s, "beta.md");
+  Element* clear_item = recent_menu_item(f.s, "Clear Recent");
+  REQUIRE(alpha_item && beta_item && clear_item);
+  f.s.click(alpha_item);
+  REQUIRE(f.until([&] { return !f.app.loading; }));
+  EXPECT_EQ(title(f.s).str(), "alpha.md");
+  EXPECT_EQ(f.blocks().str(), "Alpha body");
+  EXPECT(ends_with(f.app.settings.recent[0].str(), "alpha.md"));
+  EXPECT(ends_with(f.app.settings.recent[1].str(), "beta.md"));
+
+  // Delete beta.md on disk, then pick beta.md from Open Recent -> current doc stays intact + error status.
+  fs::OsResult rm;
+  REQUIRE(fs::os_remove(beta, stat_of(beta), &rm));
+  f.s.click(trigger(f.s, "File"));
+  recent_sub = recent_menu_item(f.s, "Open Recent");
+  REQUIRE(recent_sub);
+  f.s.hover(recent_sub);
+  f.s.advance(150);
+  beta_item = recent_menu_item(f.s, "beta.md");
+  REQUIRE(beta_item);
+  f.s.click(beta_item);
+  REQUIRE(f.until([&] { return !f.app.loading; }));
+  EXPECT_EQ(title(f.s).str(), "alpha.md");
+  EXPECT_EQ(f.blocks().str(), "Alpha body");
+  EXPECT_EQ(f.status().str(), "Could not open beta.md: file not found");
+
+  // Clear Recent empties the list, persists settings, and hides Open Recent in the File menu.
+  f.s.click(trigger(f.s, "File"));
+  recent_sub = recent_menu_item(f.s, "Open Recent");
+  REQUIRE(recent_sub);
+  f.s.hover(recent_sub);
+  f.s.advance(150);
+  clear_item = recent_menu_item(f.s, "Clear Recent");
+  REQUIRE(clear_item);
+  f.s.click(clear_item);
+  EXPECT_EQ(f.app.settings.recent.len, 0u);
+  EXPECT_EQ(persisted.recent.len, 0u);
+
+  f.s.click(trigger(f.s, "File"));
+  EXPECT(recent_menu_item(f.s, "Open Recent") == nullptr);
+  f.s.key(Key::Escape);
+}
+
+TEST(editor_app_drag_drop_open_clean_dirty_and_unsupported) {
+  ArenaScope scope(scratch());
+  TempDir dir("eddrop");
+  const Str first = dir.at("first.md");
+  const Str second = dir.at("second.txt");
+  const Str image = dir.at("photo.png");
+  REQUIRE(write_file(first, "First note\n"));
+  REQUIRE(write_file(second, "Second note\n"));
+  REQUIRE(write_file(image, "PNG"));
+
+  Fixture f;
+  // DragEnter / DragOver with FormatFiles advertises DropCopy.
+  platform::Event over{};
+  over.kind = platform::EventKind::DragOver;
+  over.formats = platform::FormatFiles;
+  platform::DropEffect effect = platform::DropNone;
+  EXPECT(editor_app::handle_drop_event(&f.app, over, &effect));
+  EXPECT(effect == platform::DropCopy);
+
+  // Drop first.md on clean Untitled doc -> opens immediately and updates Recent Files.
+  Str drop_first[1] = {first};
+  platform::TransferData td{};
+  td.files = {drop_first, 1};
+  platform::Event drop{};
+  drop.kind = platform::EventKind::Drop;
+  drop.formats = platform::FormatFiles;
+  drop.data = &td;
+  EXPECT(editor_app::handle_drop_event(&f.app, drop, &effect));
+  EXPECT(effect == platform::DropCopy);
+  REQUIRE(f.until([&] { return !f.app.loading; }));
+  EXPECT_EQ(title(f.s).str(), "first.md");
+  EXPECT_EQ(f.blocks().str(), "First note");
+  REQUIRE_EQ(f.app.settings.recent.len, 1u);
+  EXPECT(ends_with(f.app.settings.recent[0].str(), "first.md"));
+
+  // Dropping an unsupported file type yields DropNone and keeps first.md intact.
+  Str drop_png[1] = {image};
+  td.files = {drop_png, 1};
+  EXPECT(editor_app::handle_drop_event(&f.app, drop, &effect));
+  EXPECT(effect == platform::DropNone);
+  f.s.act();
+  EXPECT_EQ(title(f.s).str(), "first.md");
+  EXPECT_EQ(f.blocks().str(), "First note");
+  EXPECT_EQ(f.status().str(), "Could not open photo.png: unsupported file type");
+
+  // Dirty document: dropping second.txt opens the unsaved-changes confirmation prompt.
+  f.insert(f.end_of("First"), " edited");
+  REQUIRE(f.dirty());
+  Str drop_second[1] = {second};
+  td.files = {drop_second, 1};
+  EXPECT(editor_app::handle_drop_event(&f.app, drop, &effect));
+  EXPECT(effect == platform::DropCopy);
+  f.s.act();
+  REQUIRE(f.s.query_by_text("Save changes to first.md?") != nullptr);
+
+  // Cancel keeps dirty first.md open.
+  f.s.click(f.s.get_by_role(Role::Button, "Cancel"));
+  EXPECT(f.s.query_by_text("Save changes to first.md?") == nullptr);
+  EXPECT_EQ(title(f.s).str(), "first.md");
+  EXPECT_EQ(f.blocks().str(), "First note edited");
+
+  // Drop again and choose Save -> saves first.md on disk, then opens second.txt.
+  EXPECT(editor_app::handle_drop_event(&f.app, drop, &effect));
+  f.s.act();
+  REQUIRE(f.s.query_by_text("Save changes to first.md?") != nullptr);
+  f.s.click(f.s.get_by_role(Role::Button, "Save"));
+  REQUIRE(f.until([&] { return !f.app.saving && !f.app.loading && fs::path_name(f.app.path.str()) == Str("second.txt"); }));
+  EXPECT_EQ(title(f.s).str(), "second.txt");
+  EXPECT_EQ(text_of(first).str(), "First note edited\n");
+  EXPECT_EQ(f.blocks().str(), "Second note");
+  EXPECT(!f.dirty());
+
+  // Edit second.txt, drop first.md, and choose Don't Save -> discards second.txt edits and opens first.md.
+  f.insert(f.end_of("Second"), " discarded");
+  REQUIRE(f.dirty());
+  td.files = {drop_first, 1};
+  EXPECT(editor_app::handle_drop_event(&f.app, drop, &effect));
+  f.s.act();
+  REQUIRE(f.s.query_by_text("Save changes to second.txt?") != nullptr);
+  f.s.click(f.s.get_by_role(Role::Button, "Don't Save"));
+  REQUIRE(f.until([&] { return !f.app.loading; }));
+  EXPECT_EQ(title(f.s).str(), "first.md");
+  EXPECT_EQ(text_of(second).str(), "Second note\n");
+}
+
+TEST(editor_app_html_export_all_blocks_and_marks) {
+  ArenaScope scope(scratch());
+  TempDir dir("edhtml");
+  const Str md_path = dir.at("sample.md");
+  const Str out_path = dir.at("sample.html");
+  const Str markdown =
+      "# Heading 1\n\n"
+      "## Heading 2\n\n"
+      "### Heading 3\n\n"
+      "#### Heading 4\n\n"
+      "##### Heading 5\n\n"
+      "###### Heading 6\n\n"
+      "Body with **bold**, *italic*, ~~strike~~, `code`, ==mark==, [link](https://example.com), "
+      "[[Roadmap]], and escape <script>&\"test\".\n\n"
+      "- Bullet one\n"
+      "  - Nested bullet\n\n"
+      "3. Ordered three\n"
+      "4. Ordered four\n\n"
+      "- [x] Done task\n"
+      "  - [ ] Nested open task\n\n"
+      "> Quoted line\n\n"
+      "| Col A | Col B |\n"
+      "| --- | --- |\n"
+      "| Cell 1 | Cell 2 |\n\n"
+      "> [!TIP]\n"
+      "> Helpful callout\n\n"
+      "<details open>\n"
+      "<summary>Details title</summary>\n\n"
+      "Hidden body\n\n"
+      "</details>\n\n"
+      "---\n\n"
+      "![Chart](https://example.com/chart.png \"Diagram\")\n\n"
+      "```cpp\n"
+      "int x = 1 < 2;\n"
+      "```\n";
+  REQUIRE(write_file(md_path, markdown));
+
+  Fixture f(md_path);
+  // Also insert underline, subscript, superscript marks and a mention node so every schema mark/node is covered.
+  {
+    const model::StateRef st = f.app.ed.state();
+    const model::Schema* sc = st->schema();
+    const model::NodeType* p_type = sc->node_type("paragraph");
+    const model::NodeType* m_type = sc->node_type("mention");
+    REQUIRE(p_type && m_type);
+    const model::AttrInit m_attrs[] = {{"id", model::Value::string("alex")}, {"label", model::Value::string("Alex")}};
+    const char* err = nullptr;
+    const model::AttrsRef m_a = m_type->compute_attrs({m_attrs, IW_COUNT(m_attrs)}, &err);
+    REQUIRE(!err);
+    const model::NodeRef extra_p = p_type->create();
+    const model::NodeRef mention = m_type->create(m_a.get());
+    model::Transaction tr = st->tr();
+    const i32 p_pos = st->doc->content_size();
+    tr.insert(p_pos, extra_p.get());
+    const i32 text_start = p_pos + 1;
+    tr.insert_text("UnderH2x2", text_start);
+    tr.add_mark(text_start, text_start + 5, sc->mark_type("underline")->create().get());
+    tr.add_mark(text_start + 5, text_start + 7, sc->mark_type("subscript")->create().get());
+    tr.add_mark(text_start + 7, text_start + 9, sc->mark_type("superscript")->create().get());
+    tr.insert(text_start + 9, mention.get());
+    REQUIRE(f.app.ed.dispatch(tr));
+    f.s.act();
+  }
+  REQUIRE(f.dirty());
+
+  // Direct serializer check: zero unknown/loss entries, proper escaping, and all block/inline elements.
+  String html;
+  format::LossLog losses;
+  editor_app::export_document_html(f.app.ed.state()->doc.get(), "Notes <A&B>", html, &losses);
+  EXPECT_EQ(losses.list.len, 0u);
+  const Str h = html.str();
+  EXPECT(find(h, "data-unknown") < 0);
+  EXPECT(starts_with(h, "<!DOCTYPE html>"));
+  EXPECT(find(h, "<title>Notes &lt;A&amp;B&gt;</title>") >= 0);
+  EXPECT(find(h, "<style>") >= 0);
+  EXPECT(find(h, "<h1>Heading 1</h1>") >= 0);
+  EXPECT(find(h, "<h6>Heading 6</h6>") >= 0);
+  EXPECT(find(h, "<strong>bold</strong>") >= 0);
+  EXPECT(find(h, "<em>italic</em>") >= 0);
+  EXPECT(find(h, "<u>Under</u>") >= 0);
+  EXPECT(find(h, "<s>strike</s>") >= 0);
+  EXPECT(find(h, "<code class=\"ink-code\">code</code>") >= 0);
+  EXPECT(find(h, "<mark class=\"ink-highlight\">mark</mark>") >= 0);
+  EXPECT(find(h, "<sub>H2</sub>") >= 0);
+  EXPECT(find(h, "<sup>x2</sup>") >= 0);
+  EXPECT(find(h, "href=\"https://example.com\"") >= 0);
+  EXPECT(find(h, "class=\"ink-page-link\"") >= 0);
+  EXPECT(find(h, "data-page-link=\"Roadmap\"") >= 0);
+  EXPECT(find(h, "class=\"ink-mention\"") >= 0);
+  EXPECT(find(h, "&lt;script&gt;&amp;") >= 0);
+  EXPECT(find(h, "<ul class=\"ink-lists-bullet\">") >= 0);
+  EXPECT(find(h, "<ol class=\"ink-lists-ordered\" start=\"3\">") >= 0);
+  EXPECT(find(h, "data-type=\"taskList\"") >= 0);
+  EXPECT(find(h, "data-checked=\"true\"") >= 0);
+  EXPECT(find(h, "data-checked=\"false\"") >= 0);
+  EXPECT(find(h, "<blockquote class=\"ink-blockquote\">") >= 0);
+  EXPECT(find(h, "<table class=\"ink-tables-table\">") >= 0);
+  EXPECT(find(h, "<aside class=\"ink-callout\"") >= 0);
+  EXPECT(find(h, "<details class=\"ink-toggle\"") >= 0);
+  EXPECT(find(h, "<summary class=\"ink-toggle-summary\">Details title</summary>") >= 0);
+  EXPECT(find(h, "<hr class=\"ink-horizontal-rule\">") >= 0);
+  EXPECT(find(h, "<img class=\"ink-images-img\"") >= 0);
+  EXPECT(find(h, "<pre data-language=\"cpp\"><code class=\"language-cpp\">int x = 1 &lt; 2;</code></pre>") >= 0);
+
+  // Full UI path: File > Export > HTML... writes the file without clearing dirty or changing app.path.
+  f.s.click(trigger(f.s, "File"));
+  Element* export_sub = entry(f.s, "Export");
+  REQUIRE(export_sub);
+  f.s.hover(export_sub);
+  f.s.advance(150);
+  Element* html_item = entry(f.s, "HTML...");
+  REQUIRE(html_item);
+  f.s.click(html_item);
+  REQUIRE(f.host.done);
+  EXPECT(f.host.kind == platform::FileDialogKind::Save);
+  EXPECT_EQ(f.host.name.str(), "sample.html");
+  f.host.answer(out_path);
+  REQUIRE(f.until([&] { return !f.app.exporting; }));
+  EXPECT_EQ(f.status().str(), "Exported sample.html");
+  EXPECT_EQ(title(f.s).str(), "sample.md");
+  EXPECT(f.dirty());
+
+  const String written = text_of(out_path);
+  EXPECT(starts_with(written.str(), "<!DOCTYPE html>"));
+  EXPECT(find(written.str(), "<title>sample</title>") >= 0);
+  EXPECT(find(written.str(), "<h1>Heading 1</h1>") >= 0);
+  EXPECT(find(written.str(), "data-page-link=\"Roadmap\"") >= 0);
+  EXPECT(find(written.str(), "data-unknown") < 0);
+}
 }  // namespace iw::test_editor_app

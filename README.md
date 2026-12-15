@@ -14,8 +14,8 @@ Inkwell Editor: a fast native rich-text and Markdown editor built with Inkwell U
 - **Live Markdown editing**: headings, lists, task items, blockquotes, fenced code blocks, tables, inline formatting, and clean round-trip Markdown serialization.
 - **Modular plugin architecture**: slash commands (`/`), `@mentions`, wiki page links (`[[...]]`), floating link popover, and keyboard-driven block reordering.
 - **Document outline**: live heading outline sidebar with click-to-jump navigation.
-- **Find and replace**: incremental match highlighting, next/previous stepping, and in-place replacement.
-- **Crash-safe file persistence**: atomic temporary-file-and-rename saving with external disk-change detection and conflict prompts.
+- **Find and replace**: document-wide inline match highlighting, Match Case and Whole Word filters, next/previous stepping, Replace, and single-undo Replace All.
+- **File workflow**: crash-safe atomic saving with external disk-change detection, persisted Recent Files (`File > Open Recent`), drag-and-drop Markdown/text open, and standalone HTML5 export (`File > Export > HTML...`).
 - **In-app theme switcher**: pick any Inkwell theme and Light, Dark, or System mode directly from the title bar with live preview and persisted settings.
 - **Tiny standalone binary**: compiled with Clang 23 with no CMake, no standard C++ library runtime bloat, and no third-party dependencies.
 

@@ -33,6 +33,7 @@
 #include "editor/editor_view.h"
 #include "find.h"
 #include "format/markdown_format.h"
+#include "html_export.h"
 #include "outline.h"
 #include "platform/fs.h"
 #include "platform/platform.h"
@@ -53,7 +54,7 @@ struct Host {
 };
 
 // What runs once the document is saved or dropped.
-enum class Then : u8 { None, Close, New, Open };
+enum class Then : u8 { None, Close, New, Open, OpenPath };
 enum class Banner : u8 { None, Changed, Deleted };
 enum class FileAct : u8 { New, Open, Save, SaveAs };
 
@@ -200,8 +201,12 @@ struct App {
   // Reads, saves and checks in flight.
   bool loading = false;
   u64 gen = 0;  // the read in flight; a newer one drops older results
+  String load_target;
+  bool load_from_recent = false;
   OpenTimes opened;
   u32 saving = 0;
+  u32 exporting = 0;
+  String export_name;
   bool queued = false;  // Save during a save: another one after it
   String pending_path;
   String pending_sep;  // the line end the save puts after a front matter that has none
@@ -231,6 +236,8 @@ struct App {
   // Leaving the document.
   Then ask = Then::None;         // the unsaved changes dialog is open, for this
   Then after_save = Then::None;  // the dialog's Save: then this
+  String pending_open_path;      // Then::OpenPath target (recent file or dropped file)
+  bool pending_open_recent = false;
   bool dialog = false;           // a file dialog is open
   bool leaving = false;          // the window closes
   bool stopped = false;
@@ -443,6 +450,26 @@ inline bool same_name(Str a, Str b) {
 }
 
 inline const pf::FileFilter kMarkdownFiles[] = {{"Markdown", "*.md;*.markdown"}, {"All files", "*.*"}};
+inline const pf::FileFilter kHtmlFiles[] = {{"HTML", "*.html;*.htm"}, {"All files", "*.*"}};
+
+inline void persist_settings(App* app) {
+  if (app->host.save_settings) app->host.save_settings(app->settings);
+}
+
+inline void remember_recent(App* app, Str path) {
+  if (settings_add_recent(&app->settings, path)) persist_settings(app);
+}
+
+inline void clear_recent_files(App* app) {
+  if (!settings_clear_recent(&app->settings)) return;
+  persist_settings(app);
+  bump(app);
+}
+
+inline void clear_pending_open(App* app) {
+  app->pending_open_path.clear();
+  app->pending_open_recent = false;
+}
 
 // ---------------------------------------------------------------------------------------------
 // The file plugin: the file commands (fileNew, fileOpen, fileSave, fileSaveAs, for the menus and
@@ -1272,6 +1299,7 @@ inline void loaded(App* app, u64 gen, const fs::FileResult& r) {
     app->on_disk = true;
     app->disk = r.entry;
     app->disk_hash = hash_of(r.data);
+    remember_recent(app, app->path.str());
   } else {
     install(app, {});
     if (r.error != fs::Error::NotFound) {
@@ -1285,6 +1313,57 @@ inline void loaded(App* app, u64 gen, const fs::FileResult& r) {
     app->recheck = false;
     check(app);
   }
+}
+
+// Finishes a read for an existing target path (recent file or dropped file): on failure, leaves
+// the current document intact and reports the error on the status line.
+inline void loaded_existing(App* app, u64 gen, const fs::FileResult& r) {
+  if (gen != app->gen || app->stopped) return;
+  app->loading = false;
+  app->opened.read_done = time_ns();
+  app->opened.bytes = r.data.len;
+  const String target = move(app->load_target);
+  app->load_from_recent = false;
+  if (r.error == fs::Error::None) {
+    stop_watch(app);
+    app->path.clear();
+    app->path.append(target.str());
+    ++app->name_rev;
+    reset_file(app);
+    install(app, r.data);
+    app->on_disk = true;
+    app->disk = r.entry;
+    app->disk_hash = hash_of(r.data);
+    remember_recent(app, app->path.str());
+    start_watch(app);
+  } else {
+    const Str name = target.len() ? fs::path_name(target.str()) : Str("file");
+    app->status.clear();
+    if (r.error == fs::Error::NotFound) {
+      app->status.appendf("Could not open %.*s: file not found", (int)name.len(), name.ptr);
+    } else {
+      const Str why = fs::error_text(r.error);
+      app->status.appendf("Could not open %.*s: %.*s", (int)name.len(), name.ptr, (int)why.len(), why.ptr);
+    }
+  }
+  bump(app);
+  if (app->recheck) {
+    app->recheck = false;
+    check(app);
+  }
+}
+
+// Reads an existing file into the document without disturbing the current document on failure.
+inline void load_existing(App* app, Str path, bool from_recent) {
+  if (!path.len() || app->stopped) return;
+  app->loading = true;
+  app->load_target.clear();
+  app->load_target.append(path);
+  app->load_from_recent = from_recent;
+  app->opened = {.read = time_ns()};
+  const u64 gen = ++app->gen;
+  fs::read_file(app->load_target.str(), [app, gen](const fs::FileResult& r) { loaded_existing(app, gen, r); });
+  bump(app);
 }
 
 // Reads path into the document (the window keeps the old one, read-only, until it arrives).
@@ -1327,6 +1406,7 @@ inline void cancel_drop(App* app) {
   app->drop_path.clear();
   app->drop_doc = {};
   app->after_save = Then::None;
+  clear_pending_open(app);
   app->queued = false;
 }
 
@@ -1530,6 +1610,7 @@ inline void start_save(App* app, Str path, const model::Node* asked = nullptr) {
 inline void save_as(App* app) {
   if (!app->host.file_dialog) {
     app->after_save = Then::None;
+    clear_pending_open(app);
     return;
   }
   app->dialog = true;
@@ -1541,7 +1622,10 @@ inline void save_as(App* app) {
     app->dialog = false;
     if (app->stopped) return;
     if (r.paths.len) start_save(app, r.paths[0]);
-    else app->after_save = Then::None;
+    else {
+      app->after_save = Then::None;
+      clear_pending_open(app);
+    }
     bump(app);
   });
   bump(app);
@@ -1579,6 +1663,7 @@ inline void save_done(App* app, const fs::FileResult& r) {
     app->seen_doc = {};
     app->read_only.clear();
     app->banner = Banner::None;
+    remember_recent(app, app->path.str());
     if (app->queued) {
       app->queued = false;
       app->after_save = then;
@@ -1588,6 +1673,7 @@ inline void save_done(App* app, const fs::FileResult& r) {
     }
   } else {
     app->queued = false;
+    clear_pending_open(app);
     if (r.changed) {
       app->status.appendf("Not saved: %.*s changed on disk", (int)name_of(app).len(), name_of(app).ptr);
       app->recheck = true;
@@ -1667,6 +1753,13 @@ inline void proceed(App* app, Then then) {
       break;
     case Then::New: new_document(app); break;
     case Then::Open: open_dialog(app); break;
+    case Then::OpenPath: {
+      const String target = move(app->pending_open_path);
+      const bool from_recent = app->pending_open_recent;
+      app->pending_open_recent = false;
+      if (target.len()) load_existing(app, target.str(), from_recent);
+      break;
+    }
   }
 }
 
@@ -1677,11 +1770,119 @@ inline void request(App* app, Then then) {
   bump(app);
 }
 
+inline bool file_busy(const App* app) {
+  return app->loading || app->saving || app->leaving || app->stopped || app->dialog || app->ask != Then::None || app->drop_open;
+}
+
+// Opens an existing path (from Recent Files or drag-and-drop), asking first when dirty.
+inline void request_open_path(App* app, Str path, bool from_recent = false) {
+  if (!path.len() || file_busy(app)) return;
+  app->pending_open_path.clear();
+  app->pending_open_path.append(path);
+  app->pending_open_recent = from_recent;
+  request(app, Then::OpenPath);
+}
+
+inline void open_recent(App* app, usize index) {
+  if (index >= app->settings.recent.len) return;
+  const String target = app->settings.recent[index].clone();
+  request_open_path(app, target.str(), true);
+}
+
+// Opens the first supported Markdown or text file from a drop payload, prompting if dirty.
+inline bool handle_file_drop(App* app, Slice<const Str> files) {
+  if (file_busy(app)) return false;
+  for (const Str& path : files) {
+    if (is_supported_drop_file(path)) {
+      request_open_path(app, path, false);
+      return true;
+    }
+  }
+  if (files.len) {
+    const Str name = fs::path_name(files[0]);
+    app->status.clear();
+    if (name.len()) app->status.appendf("Could not open %.*s: unsupported file type", (int)name.len(), name.ptr);
+    else app->status.append("Could not open file: unsupported file type");
+    bump(app);
+  }
+  return false;
+}
+
+// Routes native window drag-and-drop events. Returns true when handled.
+inline bool handle_drop_event(App* app, const pf::Event& e, pf::DropEffect* out_effect = nullptr) {
+  if (e.kind == pf::EventKind::DragEnter || e.kind == pf::EventKind::DragOver) {
+    const bool ok = (e.formats & pf::FormatFiles) != 0 && !file_busy(app);
+    if (out_effect) *out_effect = ok ? pf::DropCopy : pf::DropNone;
+    return true;
+  }
+  if (e.kind == pf::EventKind::DragLeave) {
+    if (out_effect) *out_effect = pf::DropNone;
+    return true;
+  }
+  if (e.kind == pf::EventKind::Drop) {
+    const bool ok = (e.formats & pf::FormatFiles) != 0 && e.data && handle_file_drop(app, e.data->files);
+    if (out_effect) *out_effect = ok ? pf::DropCopy : pf::DropNone;
+    return true;
+  }
+  return false;
+}
+
+// Exports the current document as a standalone HTML5 file without changing path or dirty state.
+inline void export_html_to(App* app, Str dest_path) {
+  if (!dest_path.len() || app->stopped || !app->ed.alive()) return;
+  const model::StateRef state = app->ed.state();
+  if (!state) return;
+  String title;
+  export_title_from_path(app->path.str(), title);
+  String html;
+  export_document_html(state->doc.get(), title.str(), html);
+  app->export_name.clear();
+  app->export_name.append(fs::path_name(dest_path));
+  ++app->exporting;
+  app->status.clear();
+  fs::save_file({.path = dest_path,
+                 .data = {(const u8*)html.str().ptr, html.len()},
+                 .expect = nullptr,
+                 .on_done =
+                     [app](const fs::FileResult& r) {
+                       --app->exporting;
+                       if (app->stopped) return;
+                       app->status.clear();
+                       if (r.error == fs::Error::None) {
+                         const Str name = app->export_name.len() ? app->export_name.str() : Str("HTML");
+                         app->status.appendf("Exported %.*s", (int)name.len(), name.ptr);
+                       } else {
+                         const Str why = fs::error_text(r.error);
+                         app->status.appendf("Export failed: %.*s", (int)why.len(), why.ptr);
+                       }
+                       bump(app);
+                     }});
+  bump(app);
+}
+
+inline void export_html_dialog(App* app) {
+  if (!app->host.file_dialog || file_busy(app) || app->exporting) return;
+  String default_name;
+  export_default_filename(app->path.str(), default_name);
+  app->dialog = true;
+  const pf::FileDialogDesc desc = {.kind = pf::FileDialogKind::Save,
+                                   .folder = app->path.len() ? fs::path_parent(app->path.str()) : Str(),
+                                   .name = default_name.str(),
+                                   .filters = {kHtmlFiles, IW_COUNT(kHtmlFiles)}};
+  app->host.file_dialog(desc, [app](const pf::FileDialogResult& r) {
+    app->dialog = false;
+    if (app->stopped) return;
+    if (r.paths.len) export_html_to(app, r.paths[0]);
+    bump(app);
+  });
+  bump(app);
+}
+
 // The window's close button (or the system closing it): true when it may close now. A save in
 // flight finishes first (its temporary is renamed or removed), then the app asks or closes.
 inline bool request_close(App* app) {
   if (app->leaving || app->stopped) return true;
-  if (app->dialog || app->ask != Then::None || app->drop_open) return false;
+  if (app->dialog || app->ask != Then::None || app->drop_open || app->exporting) return false;
   if (app->saving) {
     app->after_save = Then::Close;
     return false;
@@ -1708,7 +1909,9 @@ inline void ask_discard(App* app) {
 }
 
 inline void ask_cancel(App* app) {
+  if (app->ask == Then::None) return;
   app->ask = Then::None;
+  clear_pending_open(app);
   bump(app);
 }
 
