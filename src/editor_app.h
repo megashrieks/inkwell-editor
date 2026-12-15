@@ -115,6 +115,9 @@ inline constexpr MenuEntry kFormatMenu[] = {
     {"Heading 1", "Mod-Alt-1", "heading", Act::Heading, 1, 1},
     {"Heading 2", "Mod-Alt-2", "heading", Act::Heading, 1, 2},
     {"Heading 3", "Mod-Alt-3", "heading", Act::Heading, 1, 3},
+    {"Heading 4", "Mod-Alt-4", "heading", Act::Heading, 1, 4},
+    {"Heading 5", "Mod-Alt-5", "heading", Act::Heading, 1, 5},
+    {"Heading 6", "Mod-Alt-6", "heading", Act::Heading, 1, 6},
     {"Bulleted list", "Mod-Shift-8", "toggleBulletList", Act::Named, 2, 0},
     {"Numbered list", "Mod-Shift-7", "toggleOrderedList", Act::Named, 2, 0},
     {"Task list", "Mod-Shift-9", "toggleTaskList", Act::Named, 2, 0},
@@ -1208,11 +1211,290 @@ inline Str block_placeholder(const model::Node* block) {
       case 1: return "Heading 1";
       case 2: return "Heading 2";
       case 3: return "Heading 3";
+      case 4: return "Heading 4";
+      case 5: return "Heading 5";
+      case 6: return "Heading 6";
       default: return "Heading";
     }
   }
   if (block->type->name == Str("code_block")) return "Write code...";
   return {};
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hover / caret link and [[Title]] page-link preview popover.
+
+struct LinkPopoverProps {
+  App* app = nullptr;
+  bool suppressed = false;
+  bool operator==(const LinkPopoverProps&) const = default;
+};
+
+inline bool place_link_popover(App* app) {
+  Element* el = app->link_pop_el.get();
+  if (!el || !app->ed.alive()) return false;
+  LinkPreview pv;
+  if (!link_preview_target(app, &pv)) return false;
+  Rect r = pv.anchor;
+  const model::StateRef state = app->ed.state();
+  if (r.y1 <= r.y0 && state && pv.from >= 0 && pv.from <= state->doc->content_size())
+    r = app->ed.coords_at_pos(pv.from);
+  if (r.y1 <= r.y0) r = app->ed.caret_box();
+  Element* col = app->column.get();
+  const f32 col_w = col ? col->rect.w() : 0.0f;
+  const f32 col_h = col ? col->rect.h() : 0.0f;
+  const f32 pop_w = el->rect.w() > 0.0f ? el->rect.w() : 280.0f;
+  const f32 pop_h = el->rect.h() > 0.0f ? el->rect.h() : 34.0f;
+  constexpr f32 kPad = 8.0f;
+  constexpr f32 kGap = 4.0f;
+  f32 x = 40.0f;
+  f32 y = col_h > 0.0f ? max(kPad, col_h - pop_h - kPad) : 0.0f;
+  const bool anchored = r.y1 > r.y0;
+  if (anchored) {
+    const f32 max_x = col_w > 0.0f ? max(kPad, col_w - pop_w - kPad) : r.x0;
+    x = clamp(r.x0, kPad, max_x);
+    y = r.y1 + kGap;
+    if (col_h > 0.0f && y + pop_h > col_h - kPad) {
+      const f32 above = r.y0 - pop_h - kGap;
+      y = above >= kPad ? above : max(kPad, col_h - pop_h - kPad);
+    }
+    y = max(kPad, y);
+  }
+  el->set_offset({x, y});
+  return anchored;
+}
+
+inline void link_popover_copy(App* app, Document* doc) {
+  if (!app->link_pop_shown.href.len()) return;
+  if (!copy_plain_text(app, doc, app->link_pop_shown.href.str())) return;
+  app->link_pop_copied = true;
+  link_pop_clear_copied_timer(app);
+  if (app->link_pop_ui) {
+    app->link_pop_copied_timer = app->link_pop_ui->set_timeout(
+        [app] {
+          app->link_pop_copied_timer = {};
+          if (app->stopped) return;
+          app->link_pop_copied = false;
+          link_pop_bump(app);
+        },
+        1500.0);
+  }
+  link_pop_bump(app);
+}
+
+inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
+  App* app = p.app;
+  app->link_pop_tick = ui.use_state<u32>(0);
+  app->link_pop_el = ui.use_ref<Element*>(nullptr);
+  app->link_pop_ui = &ui;
+  Document* doc = ui.document();
+  ui.use_effect([app] {
+    return [app] {
+      link_pop_clear_timers(app);
+      app->link_pop_ui = nullptr;
+    };
+  });
+  LinkPreview pv;
+  const bool active = link_preview_target(app, &pv);
+  if (active) {
+    app->link_pop_shown.kind = pv.kind;
+    app->link_pop_shown.from = pv.from;
+    app->link_pop_shown.to = pv.to;
+    app->link_pop_shown.href.clear();
+    app->link_pop_shown.href.append(pv.href.str());
+    app->link_pop_shown.anchor = pv.anchor;
+    app->link_pop_shown.from_hover = pv.from_hover;
+  } else {
+    app->link_pop_shown = {};
+    app->link_pop_inside = false;
+  }
+  const Ref<i32> retried_from = ui.use_ref<i32>(-1);
+  if (!active) retried_from.set(-1);
+  ui.use_layout_effect(
+      [app, retried_from, active, from = pv.from] {
+        if (!active) return;
+        Element* el = app->link_pop_el.get();
+        if (!el) return;
+        if (place_link_popover(app)) {
+          retried_from.set(-1);
+        } else if (retried_from.get() != from) {
+          retried_from.set(from);
+          link_pop_bump(app);
+        }
+      },
+      active, (u32)pv.kind, pv.from, pv.to, app->link_pop_tick.get());
+  if (!active) return nullptr;
+
+  const bool can_edit = editable(app);
+  const IconId copy_icon = app->link_pop_copied ? icons::Check : icons::Copy;
+
+  if (pv.kind == editor::EditorHoverKind::PageLink) {
+    String target_path;
+    const PageLinkStatus st = resolve_page_link_target(app->path.str(), pv.href.str(), &target_path);
+    const Str label = st == PageLinkStatus::Exists && target_path.len() ? fs::path_name(target_path.str()) : pv.href.str();
+    Str status_note;
+    if (st == PageLinkStatus::Missing) status_note = "Missing";
+    else if (st == PageLinkStatus::Unsaved) status_note = "Save document first";
+    else if (st == PageLinkStatus::InvalidTitle) status_note = "Invalid page name";
+
+    Node* primary_btn = nullptr;
+    if (st == PageLinkStatus::Exists) {
+      primary_btn = Button(ui,
+                           ButtonProps{.variant = ButtonVariant::Ghost,
+                                       .size = ButtonSize::IconXs,
+                                       .classes = "rounded-none",
+                                       .on_click =
+                                           [app] {
+                                             String path;
+                                             if (resolve_page_link_target(app->path.str(), app->link_pop_shown.href.str(),
+                                                                          &path) == PageLinkStatus::Exists) {
+                                               link_pop_clear_hold(app);
+                                               request_open_path(app, path.str());
+                                             }
+                                           }},
+                           ui.icon("", icons::ExternalLink))
+                        ->aria("label", "Open page")
+                        ->test_id("editor-page-link-open")
+                        ->on_pointer_down([](Event& e) { e.prevent_default(); });
+    } else if (st == PageLinkStatus::Missing) {
+      primary_btn = Button(ui,
+                           ButtonProps{.variant = ButtonVariant::Ghost,
+                                       .size = ButtonSize::Xs,
+                                       .classes = "h-6 rounded-none px-1.5 text-xs",
+                                       .disabled = !can_edit,
+                                       .on_click =
+                                           [app] {
+                                             link_preview_create_page(app, app->link_pop_shown.from,
+                                                                      app->link_pop_shown.href.str());
+                                           }},
+                           ui.icon("size-3.5", icons::FilePlus), "Create")
+                        ->aria("label", "Create page")
+                        ->test_id("editor-page-link-create")
+                        ->on_pointer_down([](Event& e) { e.prevent_default(); });
+    }
+    Node* copy_btn = Button(ui,
+                            ButtonProps{.variant = ButtonVariant::Ghost,
+                                        .size = ButtonSize::IconXs,
+                                        .classes = "rounded-none",
+                                        .on_click = [app, doc] { link_popover_copy(app, doc); }},
+                            ui.icon("", copy_icon))
+                         ->aria("label", "Copy page link")
+                         ->test_id("editor-link-preview-copy")
+                         ->on_pointer_down([](Event& e) { e.prevent_default(); });
+    Node* note = status_note.len()
+                     ? ui.text(st == PageLinkStatus::InvalidTitle
+                                   ? Str("shrink-0 text-[11px] text-destructive")
+                                   : Str("shrink-0 text-[11px] text-muted-foreground"),
+                               status_note)
+                           ->test_id("editor-page-link-status")
+                     : nullptr;
+    return ui
+        .div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-none border border-border bg-popover px-1.5 "
+             "py-1 text-popover-foreground shadow-lg",
+             ui.icon("size-3.5 shrink-0 text-muted-foreground",
+                     st == PageLinkStatus::Missing ? icons::FilePlus : icons::FileText),
+             ui.text("max-w-[220px] truncate text-xs text-foreground", ui.str(label))->test_id("editor-link-preview-url"),
+             note, ui.div("mx-0.5 h-4 w-px shrink-0 bg-border"), primary_btn, copy_btn)
+        ->ref(app->link_pop_el)
+        ->role("group")
+        ->aria("label", "Page link preview")
+        ->test_id("editor-link-preview")
+        ->on(EventType::PointerEnter,
+             [app](Event&) {
+               app->link_pop_inside = true;
+               link_pop_clear_close_timer(app);
+             })
+        ->on(EventType::PointerLeave,
+             [app](Event&) {
+               app->link_pop_inside = false;
+               link_pop_schedule_close(app);
+             })
+        ->on(EventType::KeyDown, [app, doc](Event& e) {
+          if (e.prevented || e.mods || e.key != platform::Key::Escape) return;
+          e.prevent_default();
+          link_preview_dismiss(app);
+          focus_document(app, doc, true);
+        });
+  }
+
+  const bool url_ok = validate_external_url(pv.href.str());
+  Node* open_btn = Button(ui,
+                          ButtonProps{.variant = ButtonVariant::Ghost,
+                                      .size = ButtonSize::IconXs,
+                                      .classes = "rounded-none",
+                                      .disabled = !url_ok,
+                                      .on_click = [app] { open_external_url(app, app->link_pop_shown.href.str()); }},
+                          ui.icon("", icons::ExternalLink))
+                       ->aria("label", "Open link")
+                       ->test_id("editor-link-preview-open")
+                       ->on_pointer_down([](Event& e) { e.prevent_default(); });
+  Node* copy_btn = Button(ui,
+                          ButtonProps{.variant = ButtonVariant::Ghost,
+                                      .size = ButtonSize::IconXs,
+                                      .classes = "rounded-none",
+                                      .on_click = [app, doc] { link_popover_copy(app, doc); }},
+                          ui.icon("", copy_icon))
+                       ->aria("label", "Copy link")
+                       ->test_id("editor-link-preview-copy")
+                       ->on_pointer_down([](Event& e) { e.prevent_default(); });
+  Node* edit_btn = Button(ui,
+                          ButtonProps{.variant = ButtonVariant::Ghost,
+                                      .size = ButtonSize::IconXs,
+                                      .classes = "rounded-none",
+                                      .disabled = !can_edit,
+                                      .on_click =
+                                          [app] {
+                                            link_preview_edit(app, app->link_pop_shown.from,
+                                                              app->link_pop_shown.href.str());
+                                          }},
+                          ui.icon("", icons::Pencil))
+                       ->aria("label", "Edit link")
+                       ->test_id("editor-link-preview-edit")
+                       ->on_pointer_down([](Event& e) { e.prevent_default(); });
+  Node* unlink_btn = Button(ui,
+                            ButtonProps{.variant = ButtonVariant::Ghost,
+                                        .size = ButtonSize::IconXs,
+                                        .classes = "rounded-none",
+                                        .disabled = !can_edit,
+                                        .on_click =
+                                            [app, doc] {
+                                              if (link_preview_unlink(app, app->link_pop_shown.from,
+                                                                      app->link_pop_shown.href.str()))
+                                                focus_document(app, doc, last_input_keyboard(doc));
+                                            }},
+                            ui.icon("", icons::Unlink))
+                         ->aria("label", "Unlink")
+                         ->test_id("editor-link-preview-unlink")
+                         ->on_pointer_down([](Event& e) { e.prevent_default(); });
+  return ui
+      .div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-none border border-border bg-popover px-1.5 "
+           "py-1 text-popover-foreground shadow-lg",
+           ui.icon("size-3.5 shrink-0 text-muted-foreground", icons::Link),
+           ui.text(url_ok ? Str("max-w-[260px] truncate text-xs text-foreground")
+                          : Str("max-w-[260px] truncate text-xs text-destructive"),
+                   ui.str(pv.href.str()))
+               ->test_id("editor-link-preview-url"),
+           ui.div("mx-0.5 h-4 w-px shrink-0 bg-border"), open_btn, copy_btn, edit_btn, unlink_btn)
+      ->ref(app->link_pop_el)
+      ->role("group")
+      ->aria("label", "Link preview")
+      ->test_id("editor-link-preview")
+      ->on(EventType::PointerEnter,
+           [app](Event&) {
+             app->link_pop_inside = true;
+             link_pop_clear_close_timer(app);
+           })
+      ->on(EventType::PointerLeave,
+           [app](Event&) {
+             app->link_pop_inside = false;
+             link_pop_schedule_close(app);
+           })
+      ->on(EventType::KeyDown, [app, doc](Event& e) {
+        if (e.prevented || e.mods || e.key != platform::Key::Escape) return;
+        e.prevent_default();
+        link_preview_dismiss(app);
+        focus_document(app, doc, true);
+      });
 }
 
 inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
@@ -1285,8 +1567,11 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
           [app] {
             outline_spy(app);
             place_suggest_menu(app);
+            app->ed.clear_hover();
+            place_link_popover(app);
             if (app->find_open && app->find_needle.len()) find_hl_bump(app);
           },
+      .on_hover_change = [app] { link_hover_changed(app); },
       .editable = editable(app),
       .placeholder = {.text = "Start writing, or type '/' for commands...",
                       .block_text = block_placeholder,
@@ -1314,7 +1599,12 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
            ui.div("relative flex min-h-0 flex-1 flex-col", editor::editor_view(ui, app->ed, view),
                   ui.c(FindHighlights, FindHighlightsProps{.app = app, .outline = outline}),
                   ui.c(OutlineArea, OutlineAreaProps{.app = app}), ui.c(SuggestMenu, SuggestMenuProps{.app = app}),
-                  ui.c(FindBar, FindBarProps{.app = app, .outline = outline}), ui.c(LinkBar, LinkBarProps{.app = app}))
+                  ui.c(FindBar, FindBarProps{.app = app, .outline = outline}),
+                  ui.c(LinkPopover,
+                       LinkPopoverProps{.app = app,
+                                        .suppressed = app->ask != Then::None || app->drop_open || app->theme_open ||
+                                                      app->menu_kind != MenuKind::None}),
+                  ui.c(LinkBar, LinkBarProps{.app = app}))
                ->ref(app->column),
            status_line(ui, app, dirty), ask_dialog(ui, app, doc), drop_dialog(ui, app, doc),
            ui.c(ThemeDialog, ThemeDialogProps{.app = app}))

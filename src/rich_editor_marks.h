@@ -84,6 +84,7 @@ inline u32 editor_register(EditorCore* c, u64 key, u32 parent, u32 index, const 
   b.opaque_parent = parent;
   b.code_pos = kEditorNoSlot;
   b.code_rects.clear();
+  b.hl_rects.clear();
   b.opaque = false;
   b.has_code = false;
   b.listed = false;
@@ -160,6 +161,7 @@ inline void editor_set_has_code(EditorCore* c, u32 s, bool has_code) {
       b.code_pos = kEditorNoSlot;
     }
     b.code_rects.clear();
+    b.hl_rects.clear();
   }
 }
 
@@ -258,6 +260,10 @@ inline void editor_free_slot(EditorCore* c, u32 s) {
     c->hover_link_slot = kEditorNoSlot;
     c->hover_link_from = c->hover_link_to = -1;
   }
+  if (c->hover_slot == s) {
+    c->hover_slot = kEditorNoSlot;
+    c->hover = {};
+  }
   c->free_slots.push(s);
 }
 
@@ -298,7 +304,9 @@ inline void editor_clear_slots(EditorCore* c) {
   c->head_slot = kEditorNoSlot;
   c->ime_slot = kEditorNoSlot;
   c->hover_link_slot = kEditorNoSlot;
+  c->hover_slot = kEditorNoSlot;
   c->hover_link_from = c->hover_link_to = -1;
+  c->hover = {};
 }
 
 // The slot of the mounted owner showing the textblock around pos, or kEditorNoSlot: pos between
@@ -1216,8 +1224,18 @@ inline void editor_place_code_pills(EditorCore* c) {
   const ui::Document* doc = c->ui ? c->ui->document() : nullptr;
   if (!doc || !doc->runtime) return;
   const u64 frame = doc->frame;
-  Array<Rect>& next = c->code_scratch;
+  Array<Rect>& next_code = c->code_scratch;
+  Array<Rect>& next_hl = c->hl_scratch;
   Array<Rect>& tmp = c->sel_rects;
+  auto rects_same = [](const Array<Rect>& a, const Array<Rect>& b) -> bool {
+    if (a.len != b.len) return false;
+    for (u32 i = 0; i < a.len; ++i) {
+      if (fabsf(a[i].x0 - b[i].x0) >= 0.25f || fabsf(a[i].y0 - b[i].y0) >= 0.25f ||
+          fabsf(a[i].x1 - b[i].x1) >= 0.25f || fabsf(a[i].y1 - b[i].y1) >= 0.25f)
+        return false;
+    }
+    return true;
+  };
   for (u32 s : c->code_slots) {
     if (c->preedit.active && c->ime_slot == s) continue;
     EditorBlockSlot& b = c->slots[s];
@@ -1225,7 +1243,8 @@ inline void editor_place_code_pills(EditorCore* c) {
     const model::Node* block = b.shown.node.get();
     if (!owner || !block || !block->is_textblock() || block->type->code) continue;
     const Rect pad = editor_padding_box(owner);
-    next.clear();
+    next_code.clear();
+    next_hl.clear();
     ui::Element* scan = owner->first;
     auto next_text = [&]() -> ui::Element* {
       while (scan) {
@@ -1239,20 +1258,22 @@ inline void editor_place_code_pills(EditorCore* c) {
     u32 seg_byte = 0;
     bool in_code = false;
     u32 code_from = 0;
-    auto flush_pill = [&](ui::Element* el, u32 from, u32 to) {
+    bool in_hl = false;
+    u32 hl_from = 0;
+    auto flush_pill = [&](Array<Rect>& dst, ui::Element* el, u32 from, u32 to, f32 hpad, f32 vtrim_max, f32 vtrim_frac) {
       if (!el || from >= to) return;
       const text::TextLayout* t = doc->runtime->text_of(el);
       if (!t) return;
       tmp.clear();
       text::text_selection_rects(t, from, to, &tmp);
       for (const Rect& r : tmp) {
-        const f32 rx0 = clamp(el->rect.x0 + r.x0 - 2.0f, pad.x0, pad.x1);
-        const f32 rx1 = clamp(el->rect.x0 + r.x1 + 2.0f, rx0, pad.x1);
+        const f32 rx0 = clamp(el->rect.x0 + r.x0 - hpad, pad.x0, pad.x1);
+        const f32 rx1 = clamp(el->rect.x0 + r.x1 + hpad, rx0, pad.x1);
         const f32 h = r.y1 - r.y0;
-        const f32 trim = min(2.0f, h * 0.08f);
+        const f32 trim = min(vtrim_max, h * vtrim_frac);
         const f32 ry0 = clamp(el->rect.y0 + r.y0 + trim, pad.y0, pad.y1);
         const f32 ry1 = clamp(el->rect.y0 + r.y1 - trim, ry0, pad.y1);
-        if (rx1 > rx0 && ry1 > ry0) next.push({rx0 - pad.x0, ry0 - pad.y0, rx1 - pad.x0, ry1 - pad.y0});
+        if (rx1 > rx0 && ry1 > ry0) dst.push({rx0 - pad.x0, ry0 - pad.y0, rx1 - pad.x0, ry1 - pad.y0});
       }
       tmp.clear();
     };
@@ -1260,33 +1281,42 @@ inline void editor_place_code_pills(EditorCore* c) {
       if (editor_texty(child)) {
         const u32 len = child->is_text() ? (u32)child->text().len() : 1u;
         const bool code = child->is_text() && editor_has_code_mark(child->marks);
+        const bool hl = child->is_text() && editor_has_mark_named(child->marks, "highlight");
         if (code && !in_code) {
           in_code = true;
           code_from = seg_byte;
         } else if (!code && in_code) {
-          flush_pill(kid, code_from, seg_byte);
+          flush_pill(next_code, kid, code_from, seg_byte, 2.0f, 2.0f, 0.08f);
           in_code = false;
+        }
+        if (hl && !in_hl) {
+          in_hl = true;
+          hl_from = seg_byte;
+        } else if (!hl && in_hl) {
+          flush_pill(next_hl, kid, hl_from, seg_byte, 1.5f, 1.5f, 0.06f);
+          in_hl = false;
         }
         seg_byte += len;
         return;
       }
       if (in_code) {
-        flush_pill(kid, code_from, seg_byte);
+        flush_pill(next_code, kid, code_from, seg_byte, 2.0f, 2.0f, 0.08f);
         in_code = false;
+      }
+      if (in_hl) {
+        flush_pill(next_hl, kid, hl_from, seg_byte, 1.5f, 1.5f, 0.06f);
+        in_hl = false;
       }
       seg_byte = 0;
       kid = next_text();
     });
-    if (in_code) flush_pill(kid, code_from, seg_byte);
-    bool same = next.len == b.code_rects.len;
-    for (u32 i = 0; same && i < next.len; ++i) {
-      const Rect &a = next[i], &d = b.code_rects[i];
-      same = fabsf(a.x0 - d.x0) < 0.25f && fabsf(a.y0 - d.y0) < 0.25f && fabsf(a.x1 - d.x1) < 0.25f &&
-             fabsf(a.y1 - d.y1) < 0.25f;
-    }
-    if (!same) {
+    if (in_code) flush_pill(next_code, kid, code_from, seg_byte, 2.0f, 2.0f, 0.08f);
+    if (in_hl) flush_pill(next_hl, kid, hl_from, seg_byte, 1.5f, 1.5f, 0.06f);
+    if (!rects_same(next_code, b.code_rects) || !rects_same(next_hl, b.hl_rects)) {
       b.code_rects.clear();
-      for (const Rect& r : next) b.code_rects.push(r);
+      for (const Rect& r : next_code) b.code_rects.push(r);
+      b.hl_rects.clear();
+      for (const Rect& r : next_hl) b.hl_rects.push(r);
       editor_redraw(c, b, frame);
     }
   }
