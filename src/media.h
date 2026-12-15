@@ -61,6 +61,18 @@ inline bool media_has_url_scheme(Str s) {
   return false;
 }
 
+// True when s contains ':' before any path separator, query, or fragment, excluding Windows
+// drive roots ("C:\..." or "C:/..."). Catches RFC 3986 schemes and malformed scheme prefixes.
+inline bool media_has_scheme_prefix(Str s) {
+  if (media_is_windows_drive(s)) return false;
+  for (usize i = 0; i < s.len(); ++i) {
+    const char c = s[i];
+    if (c == '/' || c == '\\' || c == '?' || c == '#') return false;
+    if (c == ':') return i > 0;
+  }
+  return false;
+}
+
 inline bool media_is_remote_http_url(Str s) {
   return media_starts_with_ci(s, "http://") || media_starts_with_ci(s, "https://");
 }
@@ -96,10 +108,11 @@ inline void media_sanitize_inline(Str raw, String& out) {
   }
 }
 
-// Normalizes a filesystem path, collapsing ".", "..", and redundant separators.
+// Normalizes a local filesystem path, collapsing ".", "..", and redundant separators.
+// Rejects UNC / network-share paths ("\\host\share", "//host/share") to prevent outbound SMB I/O.
 // Uses sep ('/' for portable Markdown storage, fs::kSeparator for OS calls).
 inline bool media_normalize_path(Str raw, char sep, String* out) {
-  if (!out || !raw.len() || media_has_control_chars(raw)) return false;
+  if (!out || !raw.len() || media_has_control_chars(raw) || media_is_unc(raw)) return false;
   String root;
   usize pos = 0;
   bool is_abs = false;
@@ -108,26 +121,6 @@ inline bool media_normalize_path(Str raw, char sep, String* out) {
     root.append(':');
     root.append(sep);
     pos = 3;
-    is_abs = true;
-  } else if (media_is_unc(raw)) {
-    root.append(sep);
-    root.append(sep);
-    pos = 2;
-    while (pos < raw.len() && media_is_sep(raw[pos])) ++pos;
-    // Server + share components form the immutable UNC root.
-    usize parts = 0;
-    while (pos < raw.len() && parts < 2) {
-      const usize start = pos;
-      while (pos < raw.len() && !media_is_sep(raw[pos])) ++pos;
-      if (pos > start) {
-        if (parts > 0) root.append(sep);
-        root.append(sub(raw, start, pos - start));
-        ++parts;
-      }
-      while (pos < raw.len() && media_is_sep(raw[pos])) ++pos;
-    }
-    if (parts < 2) return false;
-    root.append(sep);
     is_abs = true;
   } else if (media_is_sep(raw[0])) {
     root.append(sep);
@@ -239,12 +232,22 @@ inline bool media_utf8_to_wide(Str s, Array<wchar_t>* out) {
 }
 #endif
 
-// Inspects a filesystem path cross-platform. Returns true when path exists as a regular file or directory;
-// non-regular special files return false.
+inline bool media_is_unc_or_decoded(Str raw) {
+  const Str s = media_trim_ascii(raw);
+  if (media_is_unc(s)) return true;
+  if (find(s, '%') >= 0) {
+    String decoded;
+    if (media_percent_decode(s, &decoded) && media_is_unc(decoded.str())) return true;
+  }
+  return false;
+}
+
+// Inspects a local filesystem path cross-platform. Rejects UNC / network-share paths to prevent
+// outbound SMB I/O. Returns true when path exists as a regular file or directory.
 inline bool media_stat_file(Str path, i64* size_out = nullptr, bool* is_dir_out = nullptr) {
   if (size_out) *size_out = -1;
   if (is_dir_out) *is_dir_out = false;
-  if (!path.len() || media_has_control_chars(path)) return false;
+  if (!path.len() || media_has_control_chars(path) || media_is_unc(path)) return false;
 #if IW_OS_WINDOWS
   Array<wchar_t> w;
   if (!media_utf8_to_wide(path, &w)) return false;
@@ -273,16 +276,20 @@ inline bool media_stat_file(Str path, i64* size_out = nullptr, bool* is_dir_out 
 }
 
 // Resolves a document image src or attachment href against doc_dir into an OS-native local path.
-// Returns false for empty sources, URLs with schemes, or relative paths when doc_dir is empty.
+// Rejects empty sources, URLs with schemes, UNC/network-share paths, or relative paths without doc_dir.
 inline bool media_resolve_path(Str doc_dir, Str raw_src, String* out) {
   if (!out) return false;
   out->clear();
   const Str src = media_trim_ascii(raw_src);
-  if (!src.len() || media_has_control_chars(src) || media_has_url_scheme(src)) return false;
+  if (!src.len() || media_has_control_chars(src) || media_has_scheme_prefix(src) || media_has_url_scheme(src) ||
+      media_is_unc_or_decoded(src))
+    return false;
 
   const auto build_one = [&](Str candidate, String* dest) -> bool {
+    if (media_is_unc_or_decoded(candidate) || media_has_scheme_prefix(candidate) || media_has_url_scheme(candidate))
+      return false;
     if (media_is_absolute_path(candidate)) return media_normalize_path(candidate, fs::kSeparator, dest);
-    if (!doc_dir.len()) return false;
+    if (!doc_dir.len() || media_is_unc_or_decoded(doc_dir)) return false;
     String joined;
     joined.append(doc_dir);
     if (!media_is_sep(doc_dir[doc_dir.len() - 1])) joined.append(fs::kSeparator);
@@ -343,16 +350,54 @@ inline bool media_make_stored_path(Str doc_dir, Str picked_path, String* out) {
   return true;
 }
 
+// Matches formats supported by Inkwell's image codec (PNG and JPEG).
 inline bool media_is_image_file(Str path) {
   const Str name = fs::path_name(path);
   if (!name.len()) return false;
   return (media_ends_with_ci(name, ".png") && name.len() > 4) ||
          (media_ends_with_ci(name, ".jpg") && name.len() > 4) ||
-         (media_ends_with_ci(name, ".jpeg") && name.len() > 5) ||
-         (media_ends_with_ci(name, ".gif") && name.len() > 4) ||
-         (media_ends_with_ci(name, ".webp") && name.len() > 5) ||
-         (media_ends_with_ci(name, ".bmp") && name.len() > 4) ||
-         (media_ends_with_ci(name, ".svg") && name.len() > 4);
+         (media_ends_with_ci(name, ".jpeg") && name.len() > 5);
+}
+
+// True for executable, script, installer, or shortcut file types that must not be launched
+// directly from an attachment card Open action.
+inline bool media_is_blocked_executable(Str path) {
+  Str name = fs::path_name(path);
+  while (name.len() && (name[name.len() - 1] == ' ' || name[name.len() - 1] == '.'))
+    name = sub(name, 0, name.len() - 1);
+  if (!name.len()) return false;
+  static const Str kBlockedExts[] = {
+      ".exe", ".com", ".bat",     ".cmd", ".ps1", ".psm1",    ".vbs",     ".vbe", ".js",  ".jse",     ".wsf",
+      ".wsh", ".msi", ".msp",     ".scr", ".pif", ".lnk",     ".hta",     ".cpl", ".reg", ".inf",     ".sh",
+      ".bash", ".zsh", ".command", ".app", ".pkg", ".dmg",     ".appimage", ".desktop", ".jar",
+  };
+  for (usize i = 0; i < IW_COUNT(kBlockedExts); ++i) {
+    if (media_ends_with_ci(name, kBlockedExts[i])) return true;
+  }
+  return false;
+}
+
+// True when a URL or local path is safe to emit in standalone HTML export for image[src] or
+// attachment[href]. Rejects javascript:, vbscript:, file:, UNC/protocol-relative paths, control
+// characters, and unsafe data: URIs (allowing only raster data:image/* for images).
+inline bool media_is_safe_export_url(Str raw, bool allow_data_image) {
+  const Str s = media_trim_ascii(raw);
+  if (!s.len()) return true;
+  if (media_has_control_chars(s) || media_is_unc_or_decoded(s)) return false;
+  if (media_has_scheme_prefix(s) || media_has_url_scheme(s)) {
+    if (media_is_remote_http_url(s)) return true;
+    if (allow_data_image) {
+      static const Str kSafeDataImages[] = {
+          "data:image/png;", "data:image/jpeg;", "data:image/jpg;",  "data:image/gif;",
+          "data:image/webp;", "data:image/bmp;", "data:image/avif;",
+      };
+      for (usize i = 0; i < IW_COUNT(kSafeDataImages); ++i) {
+        if (media_starts_with_ci(s, kSafeDataImages[i])) return true;
+      }
+    }
+    return false;
+  }
+  return true;
 }
 
 inline Str media_mime_for_path(Str path) {
@@ -459,7 +504,7 @@ inline f32 media_parse_width_px(const model::Value& v) {
 
 // Validates a user-entered image or attachment path/URL from the insert dialog.
 // Allows safe local paths (relative or absolute) and http:// / https:// URLs; rejects control
-// characters and unsafe URL schemes (javascript:, vbscript:, data:, file:, ...).
+// characters, UNC/network-share paths, and unsafe URL schemes (javascript:, vbscript:, data:, file:, ...).
 inline bool media_validate_insert_src(Str raw, String* out, String* err_out = nullptr) {
   if (err_out) err_out->clear();
   const Str s = media_trim_ascii(raw);
@@ -471,7 +516,11 @@ inline bool media_validate_insert_src(Str raw, String* out, String* err_out = nu
     if (err_out) err_out->append("Invalid characters in path or URL");
     return false;
   }
-  if (media_has_url_scheme(s)) {
+  if (media_is_unc_or_decoded(s)) {
+    if (err_out) err_out->append("Network share paths are not allowed");
+    return false;
+  }
+  if (media_has_scheme_prefix(s) || media_has_url_scheme(s)) {
     if (!media_is_remote_http_url(s)) {
       if (err_out) err_out->append("Only local paths and http(s) URLs are allowed");
       return false;
@@ -497,20 +546,19 @@ inline bool media_url_unreserved(unsigned char c) {
 }
 
 // Encodes an absolute local path as a valid RFC 8089 file:// URL for platform::open_url.
+// Rejects UNC / network-share paths.
 inline bool media_path_to_file_url(Str path, String* out) {
   if (!out) return false;
   out->clear();
+  if (media_is_unc_or_decoded(path)) return false;
   String norm;
   if (!media_normalize_path(path, '/', &norm)) return false;
   const Str p = norm.str();
-  if (!media_is_absolute_path(p)) return false;
+  if (!media_is_absolute_path(p) || media_is_unc(p)) return false;
 
   static constexpr char kHex[] = "0123456789ABCDEF";
   usize i = 0;
-  if (media_is_unc(p)) {
-    out->append("file://");
-    i = 2;
-  } else if (media_is_windows_drive(p)) {
+  if (media_is_windows_drive(p)) {
     out->append("file:///");
     out->append(p[0]);
     out->append(':');

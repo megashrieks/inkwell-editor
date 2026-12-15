@@ -550,7 +550,7 @@ inline bool same_name(Str a, Str b) {
 inline const pf::FileFilter kMarkdownFiles[] = {{"Markdown", "*.md;*.markdown"}, {"All files", "*.*"}};
 inline const pf::FileFilter kHtmlFiles[] = {{"HTML", "*.html;*.htm"}, {"All files", "*.*"}};
 inline const pf::FileFilter kImageFiles[] = {
-    {"Images", "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg"},
+    {"Images", "*.png;*.jpg;*.jpeg"},
     {"All files", "*.*"},
 };
 inline const pf::FileFilter kAllFiles[] = {{"All files", "*.*"}};
@@ -2399,20 +2399,6 @@ inline bool file_busy(const App* app) {
 // ---------------------------------------------------------------------------------------------
 // Images and attachments: insertion (dialog and drag-and-drop) and attachment open/reveal.
 
-inline bool media_has_scheme_prefix(Str raw) {
-  usize start = 0;
-  while (start < raw.len() && (raw[start] == ' ' || raw[start] == '\t')) ++start;
-  Str s = sub(raw, start);
-  if (s.len() >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':')
-    return false;
-  for (usize i = 0; i < s.len(); ++i) {
-    const char c = s[i];
-    if (c == '/' || c == '\\' || c == '?' || c == '#') return false;
-    if (c == ':') return i > 0;
-  }
-  return false;
-}
-
 inline bool open_attachment(App* app, Str raw_href) {
   if (!app || app->stopped) return false;
   const Str trimmed = media_trim_ascii(raw_href);
@@ -2426,12 +2412,18 @@ inline bool open_attachment(App* app, Str raw_href) {
   String resolved;
   if (!media_resolve_path(doc_dir(app), trimmed, &resolved)) {
     app->status.clear();
-    if (media_has_scheme_prefix(trimmed))
+    if (media_has_scheme_prefix(trimmed) || media_is_unc_or_decoded(trimmed))
       app->status.append("Blocked unsafe attachment target");
     else if (!doc_dir(app).len())
       app->status.append("Save document first to open relative attachments");
     else
       app->status.append("Attachment file not found");
+    bump(app);
+    return false;
+  }
+  if (media_is_blocked_executable(resolved.str())) {
+    app->status.clear();
+    app->status.append("Blocked opening executable attachment; use Reveal to view in folder");
     bump(app);
     return false;
   }
@@ -2470,7 +2462,7 @@ inline bool reveal_attachment(App* app, Str raw_href) {
   String resolved;
   if (!media_resolve_path(doc_dir(app), trimmed, &resolved)) {
     app->status.clear();
-    if (media_has_scheme_prefix(trimmed))
+    if (media_has_scheme_prefix(trimmed) || media_is_unc_or_decoded(trimmed))
       app->status.append("Blocked unsafe attachment target");
     else if (!doc_dir(app).len())
       app->status.append("Save document first to reveal relative attachments");
