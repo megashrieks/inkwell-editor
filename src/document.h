@@ -85,6 +85,7 @@ struct App {
   ui::Ref<ui::Element*> column;
   ui::StateHandle<u32> tick;  // set: the window shows what changed here
   bool picked = false;        // a menu entry ran: the closing menu gives the focus to the document
+  bool picked_keep_focus = false;  // the menu entry moved focus itself (e.g. Find / Replace)
 
   Array<model::PluginRef>
       plugin_list;  // every state's: the set's, the file, outline, count, find, link and menu plugins, the file keys
@@ -113,21 +114,35 @@ struct App {
   String count_text;                // an inline leaf's text
   ui::StateHandle<u32> count_tick;  // set: the count renders again
   String count_label;               // "1,204 words"
-  // Find (find.h; the bar is in editor_app.h): the bar's query as typed and lowered, and the match
-  // it selected in find_doc. find_focus counts Mod-f presses, each of which focuses the field.
+  // Find and Replace (find.h; the bar and highlight overlay are in editor_app.h): the query as
+  // typed and prepared for find_opts, the active match in find_doc, and Replace state.
   bool find_open = false;
-  String find_query;   // "The"
-  String find_needle;  // "the"
+  bool find_replace_open = false;
+  bool find_focus_replace = false;
+  FindOptions find_opts;
+  String find_query;    // "The"
+  String find_needle;   // "the" (or "The" when find_opts.match_case)
+  String find_replace;  // replacement text
   FindHit find_hit;
   model::NodeRef find_doc;
   u32 find_focus = 0;
-  bool find_shown_on = false;     // the bar shows "3 of 12": the selection is on find_hit
-  ui::StateHandle<u32> find_tick;  // set: the bar renders again
-  CountWork find_work;            // the find plugin's
-  u64 find_walks = 0;             // walks over the whole document (find_walk)
+  bool find_shown_on = false;        // the bar shows "3 of 12": the selection is on find_hit
+  ui::StateHandle<u32> find_tick;    // set: the bar renders again
+  ui::StateHandle<u32> find_hl_tick; // set: the document highlight overlay renders again
+  CountWork find_work;               // the find plugin's
+  u64 find_walks = 0;                // walks over the whole document (find_walk)
   Array<BlockRun> find_runs;
   String find_text;
+  String find_deco_text;
+  String find_hl_text;
   String find_label;  // "3 of 12"
+  struct FindHighlightRect {
+    f32 x = 0, y = 0, w = 0, h = 0;
+    bool active = false;
+    bool operator==(const FindHighlightRect&) const = default;
+  };
+  Array<FindHighlightRect> find_hl_rects;
+  editor::EditorDecorations find_deco;
   // The link editor (the links plugin's state; the bar is in editor_app.h): the field's text, the
   // openings (each one starts the field again from the link's href), and whether Enter refused the
   // text ("javascript:x").
@@ -251,6 +266,12 @@ inline void count_bump(App* app) {
 // The find bar shows what changed: opened or closed, the number of matches, the match it selects.
 inline void find_bump(App* app) {
   if (app->find_tick.alive()) app->find_tick.set(app->find_tick.get() + 1);
+}
+
+// The document highlight overlay shows what changed: query, options, active hit, scroll, or a
+// matching block's geometry.
+inline void find_hl_bump(App* app) {
+  if (app->find_hl_tick.alive()) app->find_hl_tick.set(app->find_hl_tick.get() + 1);
 }
 
 // The link editor's bar shows what changed: opened, closed, the text refused.
@@ -531,9 +552,12 @@ inline model::PluginRef count_plugin(App* app) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Find (find.h): a state field with the number of matches of the bar's query, the command that
-// opens the bar (Mod-f, "find"), and the bar's moves. The bar (editor_app.h) renders again when the
-// number changes and when the selection comes to the match it selected or leaves it.
+// Find and Replace (find.h): a state field with the number of matches of the bar's query and
+// options, inline match text decorations (kEditorDecorationsKey), the commands that open the bar
+// (Mod-f "find", Mod-h "findReplace"), and Replace / Replace All. The bar and highlight overlay
+// (editor_app.h) render again only when their inputs change, not on unrelated edits.
+
+inline bool find_can_replace(const App* app) { return !app->read_only.len() && !app->loading; }
 
 // Whether state's selection is on the match the bar selected, in the document it was found in:
 // the bar then shows "3 of 12", else "12 matches".
@@ -543,17 +567,99 @@ inline bool find_on_hit(const App* app, const model::EditorState& state) {
          sel.to() == app->find_hit.to;
 }
 
+// Top-level block range [first, last) intersecting the document viewport (padded by overscan
+// blocks on each side). Binary searches block_top in O(log N).
+inline void find_visible_blocks(const App* app, const model::Node* doc, u32 overscan, u32* first, u32* last) {
+  const u32 total = doc ? (u32)doc->child_count() : 0;
+  *first = 0;
+  *last = 0;
+  if (!total || !app->ed.alive()) return;
+  const f32 scroll_y = app->ed.scroll_offset();
+  ui::Element* col = app->column.get();
+  const f32 view_h = col && col->rect.h() > 0.0f ? col->rect.h() : 900.0f;
+  const f32 bottom_y = scroll_y + view_h;
+  // First block whose top is > scroll_y (then step back 1 so the block straddling scroll_y is included).
+  u32 lo = 0, hi = total;
+  while (lo < hi) {
+    const u32 mid = lo + (hi - lo) / 2;
+    if (app->ed.block_top(mid) <= scroll_y) lo = mid + 1;
+    else hi = mid;
+  }
+  u32 start = lo ? lo - 1 : 0;
+  // First block whose top is >= bottom_y.
+  lo = start;
+  hi = total;
+  while (lo < hi) {
+    const u32 mid = lo + (hi - lo) / 2;
+    if (app->ed.block_top(mid) < bottom_y) lo = mid + 1;
+    else hi = mid;
+  }
+  u32 end = lo;
+  start = start > overscan ? start - overscan : 0;
+  end = end + overscan < total ? end + overscan : total;
+  *first = start;
+  *last = end;
+}
+
 inline model::RcRef find_field_init(const model::Plugin* plugin, const model::StateInit& config, const model::EditorState&) {
   App* app = (App*)plugin->spec.data;
-  return finds_of(config.doc, app->find_open ? app->find_needle.str() : Str(), app->find_text, &app->find_work);
+  return finds_of(config.doc, app->find_open ? app->find_needle.str() : Str(), app->find_text, &app->find_work,
+                  app->find_opts);
 }
 
 inline model::RcRef find_field_apply(const model::Plugin* plugin, const model::Transaction& tr, const model::RcObject* value,
-                                     const model::EditorState&, const model::EditorState& next) {
+                                     const model::EditorState& prev, const model::EditorState& next) {
   App* app = (App*)plugin->spec.data;
-  model::RcRef out = finds_next(value, tr, app->find_runs, app->find_text, &app->find_work);
-  if (out.get() != value || (app->find_open && find_on_hit(app, next) != app->find_shown_on)) find_bump(app);
+  bool touched_match = false;
+  model::RcRef out = finds_next(value, tr, app->find_runs, app->find_text, &app->find_work, &touched_match);
+  const bool hit_changed = app->find_open && find_on_hit(app, next) != app->find_shown_on;
+  if (out.get() != value || hit_changed) find_bump(app);
+  if (out.get() != value || hit_changed || touched_match ||
+      (app->find_open && app->find_needle.len() && tr.doc_changed() && tr.doc->child_count() != prev.doc->child_count()))
+    find_hl_bump(app);
   return out;
+}
+
+// Inline text decoration hook: paints high-contrast text color over every match in a textblock.
+// Paired with the FindHighlights background overlay in editor_app.h so matches stand out cleanly
+// in both light and dark modes without disturbing shaping or line layout.
+inline Slice<const text::ColorRun> find_deco_runs(const editor::EditorDecorate& d) {
+  d.out->clear();
+  if (!d.state || !d.block) return {};
+  const Finds* f = finds_in(*d.state);
+  if (!f || !f->query.len()) return {};
+  App* app = (App*)d.data;
+  find_text(d.block, app->find_deco_text, f->opts.match_case);
+  const u32 qlen = (u32)f->query.len();
+  each_match(
+      app->find_deco_text.str(), f->query.str(),
+      [&](usize i) {
+        d.out->push({.from = (u32)i, .to = (u32)i + qlen, .light = rgb(0x78350F), .dark = rgb(0xFEF08A)});
+      },
+      f->opts.whole_word);
+  return d.out->slice();
+}
+
+// Re-renders only visible/overscan textblocks whose match runs changed when query or options changed.
+inline void find_deco_changed(const model::EditorState& before, const model::EditorState& after, Array<i32>* positions,
+                              void* data) {
+  const Finds* a = finds_in(before);
+  const Finds* b = finds_in(after);
+  if (a == b) return;
+  const Str qa = a ? a->query.str() : Str();
+  const Str qb = b ? b->query.str() : Str();
+  const FindOptions oa = a ? a->opts : FindOptions{};
+  const FindOptions ob = b ? b->opts : FindOptions{};
+  if (qa == qb && oa == ob) return;
+  App* app = (App*)data;
+  u32 first = 0, last = 0;
+  find_visible_blocks(app, after.doc.get(), 8, &first, &last);
+  each_textblock_in(after.doc.get(), first, last, [&](const model::Node* block, i32 pos, u32) {
+    bool hit = false;
+    if (qa.len()) hit = textblock_matches(block, qa, app->find_deco_text, oa) > 0;
+    if (!hit && qb.len()) hit = textblock_matches(block, qb, app->find_deco_text, ob) > 0;
+    if (hit) positions->push(pos + 1);
+  });
 }
 
 enum class FindStep : u8 { Query, Next, Previous };
@@ -571,26 +677,113 @@ inline void find_go(App* app, FindStep step) {
     const model::Selection& sel = state->selection;
     ++app->find_walks;
     n = find_walk(state->doc.get(), app->find_needle.str(), step == FindStep::Next ? sel.to() : sel.from(),
-                  step != FindStep::Previous, app->find_text, &hit, &app->find_work);
+                  step != FindStep::Previous, app->find_text, &hit, &app->find_work, app->find_opts);
   }
   const Finds* had = finds_in(*state);
   model::Transaction tr = state->tr();
-  if (had && had->matches == n && had->query.str() == app->find_needle.str()) tr.set_meta_obj(&kFindKey, model::RcRef(had));
-  else tr.set_meta_obj(&kFindKey, finds_make(app->find_needle.str(), n));
+  if (had && had->matches == n && had->query.str() == app->find_needle.str() && had->opts == app->find_opts)
+    tr.set_meta_obj(&kFindKey, model::RcRef(had));
+  else
+    tr.set_meta_obj(&kFindKey, finds_make(app->find_needle.str(), n, app->find_opts));
   if (hit.number) tr.set_selection(model::text_selection(tr.doc.get(), hit.from, hit.to));
   app->find_hit = hit;
   app->find_doc = state->doc;
   app->ed.dispatch(tr);
   if (hit.number) app->ed.scroll_to_block(hit.block, ui::ScrollAlign::Nearest);
   find_bump(app);
+  find_hl_bump(app);
 }
 
 // The bar's field changed: text is its query ("The").
 inline void find_set_query(App* app, Str text) {
   app->find_query.clear();
   app->find_query.append(text);
-  find_query_of(text, app->find_needle);
+  find_query_of(text, app->find_needle, app->find_opts.match_case);
   find_go(app, FindStep::Query);
+}
+
+inline void find_set_replace(App* app, Str text) {
+  app->find_replace.clear();
+  app->find_replace.append(text);
+}
+
+inline void find_set_options(App* app, FindOptions opts) {
+  if (app->find_opts == opts) return;
+  app->find_opts = opts;
+  find_query_of(app->find_query.str(), app->find_needle, app->find_opts.match_case);
+  if (app->find_open) find_go(app, FindStep::Query);
+  else find_bump(app);
+}
+
+inline void find_toggle_replace(App* app) {
+  app->find_replace_open = !app->find_replace_open;
+  find_bump(app);
+}
+
+// Replaces the active match with find_replace and advances to the next match. If the selection is
+// not currently on the active match, jumps to the next match first so the user sees it before
+// replacing.
+inline void find_replace_one(App* app) {
+  if (!app->ed.alive() || !find_can_replace(app) || !app->find_needle.len()) return;
+  const model::StateRef state = app->ed.state();
+  if (!state) return;
+  if (!find_on_hit(app, *state)) {
+    find_go(app, FindStep::Query);
+    return;
+  }
+  const i32 from = app->find_hit.from;
+  const i32 to = app->find_hit.to;
+  const Str repl = app->find_replace.str();
+  model::Transaction tr = state->tr();
+  tr.clear_stored_marks();
+  tr.insert_text(repl, from, to);
+  model::close_history(tr);
+  FindHit next_hit;
+  ++app->find_walks;
+  const i32 after_pos = clamp(from + (i32)repl.len(), 0, tr.doc->content_size());
+  const u64 n = find_walk(tr.doc.get(), app->find_needle.str(), after_pos, true, app->find_text, &next_hit,
+                          &app->find_work, app->find_opts);
+  tr.set_meta_obj(&kFindKey, finds_make(app->find_needle.str(), n, app->find_opts));
+  if (next_hit.number) tr.set_selection(model::text_selection(tr.doc.get(), next_hit.from, next_hit.to));
+  else tr.set_selection(model::text_selection(tr.doc.get(), after_pos));
+  app->find_hit = next_hit;
+  app->find_doc = tr.doc;
+  app->ed.dispatch(tr);
+  if (const model::StateRef after = app->ed.state()) app->find_doc = after->doc;
+  if (next_hit.number) app->ed.scroll_to_block(next_hit.block, ui::ScrollAlign::Nearest);
+  find_bump(app);
+  find_hl_bump(app);
+}
+
+// Replaces every match in the document in a single transaction so one Mod+Z undoes all of them.
+inline void find_replace_all(App* app) {
+  if (!app->ed.alive() || !find_can_replace(app) || !app->find_needle.len()) return;
+  const model::StateRef state = app->ed.state();
+  if (!state) return;
+  Array<FindRange> ranges;
+  ++app->find_walks;
+  find_collect(state->doc.get(), app->find_needle.str(), app->find_opts, app->find_text, &ranges, &app->find_work);
+  if (!ranges.len) return;
+  const Str repl = app->find_replace.str();
+  model::Transaction tr = state->tr();
+  tr.clear_stored_marks();
+  for (usize i = ranges.len; i > 0; --i) {
+    const FindRange r = ranges[i - 1];
+    tr.insert_text(repl, r.from, r.to);
+  }
+  model::close_history(tr);
+  FindHit next_hit;
+  ++app->find_walks;
+  const i32 after_first = clamp(ranges[0].from + (i32)repl.len(), 0, tr.doc->content_size());
+  const u64 n = find_walk(tr.doc.get(), app->find_needle.str(), after_first, true, app->find_text, &next_hit,
+                          &app->find_work, app->find_opts);
+  tr.set_meta_obj(&kFindKey, finds_make(app->find_needle.str(), n, app->find_opts));
+  tr.set_selection(model::text_selection(tr.doc.get(), after_first));
+  app->find_hit = FindHit();
+  app->find_doc = {};
+  app->ed.dispatch(tr);
+  find_bump(app);
+  find_hl_bump(app);
 }
 
 // Closes the bar. The field drops the query, so a later transaction reads no text for find; the
@@ -604,10 +797,11 @@ inline void find_close(App* app) {
   const Finds* f = state ? finds_in(*state) : nullptr;
   if (f && f->query.len()) {
     model::Transaction tr = state->tr();
-    tr.set_meta_obj(&kFindKey, finds_make(Str(), 0));
+    tr.set_meta_obj(&kFindKey, finds_make(Str(), 0, app->find_opts));
     app->ed.dispatch(tr);
   }
   find_bump(app);
+  find_hl_bump(app);
 }
 
 // Mod-f: opens the bar and focuses its field with its text selected. Opening it with a query from
@@ -619,22 +813,51 @@ inline bool find_command(const model::Command& self, const model::EditorState&, 
   if (!dispatch) return true;
   const bool was_open = app->find_open;
   app->find_open = true;
+  if (!was_open) app->find_replace_open = false;
+  app->find_focus_replace = false;
   ++app->find_focus;
   if (!was_open && app->find_needle.len()) find_go(app, FindStep::Query);
   find_bump(app);
+  find_hl_bump(app);
+  return true;
+}
+
+// Mod-h: opens the bar in Replace mode and focuses the Replace field when a query is already set,
+// otherwise the Find field.
+inline bool find_replace_command(const model::Command& self, const model::EditorState&, const model::DispatchFn* dispatch,
+                                 model::ViewLike*) {
+  App* app = (App*)self.p;
+  if (app->leaving || app->stopped || !find_can_replace(app)) return false;
+  if (!dispatch) return true;
+  const bool was_open = app->find_open;
+  app->find_open = true;
+  app->find_replace_open = true;
+  app->find_focus_replace = app->find_query.len() > 0;
+  ++app->find_focus;
+  if (!was_open && app->find_needle.len()) find_go(app, FindStep::Query);
+  find_bump(app);
+  find_hl_bump(app);
   return true;
 }
 
 inline model::Command find_cmd(App* app) { return model::Command{.run = find_command, .p = app}; }
+inline model::Command find_replace_cmd(App* app) { return model::Command{.run = find_replace_command, .p = app}; }
 
 inline model::PluginRef find_plugin(App* app) {
-  const model::NamedCommand commands[] = {{"find", find_cmd(app)}};
+  app->find_deco = {.runs = find_deco_runs, .changed = find_deco_changed, .data = app};
+  const model::NamedCommand commands[] = {
+      {"find", find_cmd(app)},
+      {"findReplace", find_replace_cmd(app)},
+  };
+  const model::PluginExtension extensions[] = {{&editor::kEditorDecorationsKey, &app->find_deco}};
   model::PluginSpec spec;
   spec.name = "editor-app-find";
   spec.key = &kFindKey;
+  spec.priority = 100;
   spec.state.init = find_field_init;
   spec.state.apply = find_field_apply;
   spec.commands = {commands, IW_COUNT(commands)};
+  spec.extensions = {extensions, IW_COUNT(extensions)};
   spec.data = app;
   return model::plugin_create(spec);
 }
@@ -877,6 +1100,7 @@ inline model::StateRef empty_state(App* app) {
       {"Mod-s", file_cmd(app, FileAct::Save)},
       {"Mod-Shift-s", file_cmd(app, FileAct::SaveAs)},
       {"Mod-f", find_cmd(app)},
+      {"Mod-h", find_replace_cmd(app)},
   };
   const Slice<const model::KeyBinding> bindings = {keys, IW_COUNT(keys)};
   app->plugin_list.push(file_plugin(app));

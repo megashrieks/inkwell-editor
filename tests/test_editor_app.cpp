@@ -3518,4 +3518,258 @@ TEST(editor_app_theme_picker_apply_mode_only) {
   EXPECT(persisted.mode == ui::ThemeMode::Dark);
   EXPECT(f.s.doc.focus == document_box(f.s));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Find and Replace: Match Case, Whole Word, document highlights, Replace / Replace All (#12)
+
+TEST(editor_app_find_case_and_whole_word) {
+  Fixture f;
+  f.s.type(document_box(f.s), "Cat cat catalog cat_1 cat. (cat) 'Cat' aaa aa");
+  f.s.key(Key::F, kMod);
+  REQUIRE(find_field(f.s));
+  type_text(f.s, "Cat");
+  // Default: case-insensitive, substring: Cat, cat, catalog, cat_1, cat., (cat), 'Cat' -> 7 matches.
+  EXPECT_EQ(find_count(f.s).str(), "1 of 7");
+
+  Element* case_btn = f.s.get_by_test_id("editor-find-case");
+  Element* word_btn = f.s.get_by_test_id("editor-find-word");
+  EXPECT_EQ(ui::find_attr(case_btn, "aria-pressed")->value, Str("false"));
+  EXPECT_EQ(ui::find_attr(word_btn, "aria-pressed")->value, Str("false"));
+
+  // Match Case only: "Cat" and "'Cat'" -> 2 matches.
+  f.s.click(case_btn);
+  EXPECT_EQ(ui::find_attr(f.s.get_by_test_id("editor-find-case"), "aria-pressed")->value, Str("true"));
+  EXPECT_EQ(find_count(f.s).str(), "1 of 2");
+
+  // Whole Word + Match Case: still "Cat" and "'Cat'" -> 2 matches.
+  f.s.click(f.s.get_by_test_id("editor-find-word"));
+  EXPECT_EQ(ui::find_attr(f.s.get_by_test_id("editor-find-word"), "aria-pressed")->value, Str("true"));
+  EXPECT_EQ(find_count(f.s).str(), "1 of 2");
+
+  // Whole Word without Match Case: Cat, cat, cat., (cat), 'Cat' -> 5 matches (excludes catalog, cat_1).
+  f.s.click(f.s.get_by_test_id("editor-find-case"));
+  EXPECT_EQ(find_count(f.s).str(), "1 of 5");
+
+  // Incremental edit tracking respects Whole Word: adding " cat" adds 1, adding "x" makes "catx" (-1).
+  f.s.focus(document_box(f.s));
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), tr.doc->content_size() - 1));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  type_text(f.s, " cat");
+  EXPECT_EQ(find_count(f.s).str(), "6 matches");
+  type_text(f.s, "x");
+  EXPECT_EQ(find_count(f.s).str(), "5 matches");
+
+  // Overlapping whole-word probe: "aa" in "... aaa aa ..." matches only the standalone "aa".
+  f.s.key(Key::F, kMod);
+  type_text(f.s, "aa");
+  EXPECT_EQ(find_count(f.s).str(), "1 of 1");
+}
+
+TEST(editor_app_find_highlights_and_decorations) {
+  ArenaScope scope(scratch());
+  TempDir dir("edfindhl");
+  const Str path = dir.at("hl.md");
+  REQUIRE(write_file(path, "alpha beta alpha\n\ngamma alpha\n"));
+  Fixture f(path);
+
+  // Closed: no highlights and no decoration runs.
+  EXPECT(f.s.query_by_test_id("editor-find-highlights") == nullptr);
+  EXPECT_EQ(f.app.find_hl_rects.len, 0u);
+  {
+    Array<text::ColorRun> runs;
+    const model::StateRef st = f.app.ed.state();
+    editor::EditorDecorate d{.state = st.get(), .block = st->doc->child(0), .out = &runs, .data = &f.app};
+    EXPECT_EQ(editor_app::find_deco_runs(d).len, 0u);
+  }
+
+  // Open Find and query "alpha": 3 visible highlights (1 active + 2 inactive) + decoration runs.
+  f.s.key(Key::F, kMod);
+  type_text(f.s, "alpha");
+  EXPECT_EQ(find_count(f.s).str(), "1 of 3");
+  REQUIRE(f.s.query_by_test_id("editor-find-highlights") != nullptr);
+  EXPECT_EQ(f.app.find_hl_rects.len, 3u);
+  u32 active_count = 0;
+  for (const auto& r : f.app.find_hl_rects) {
+    EXPECT(r.w > 1.0f && r.h > 1.0f);
+    if (r.active) ++active_count;
+  }
+  EXPECT_EQ(active_count, 1u);
+  Element* active_el = f.s.get_by_test_id("editor-find-match-active");
+  REQUIRE(active_el);
+  EXPECT_EQ(ui::find_attr(active_el, "data-active")->value, Str("true"));
+  const f32 first_x = f.app.find_hl_rects[0].x;
+  EXPECT(f.app.find_hl_rects[0].active);
+  {
+    Array<text::ColorRun> runs;
+    const model::StateRef st = f.app.ed.state();
+    editor::EditorDecorate d{.state = st.get(), .block = st->doc->child(0), .out = &runs, .data = &f.app};
+    const Slice<const text::ColorRun> got = editor_app::find_deco_runs(d);
+    REQUIRE_EQ(got.len, 2u);
+    EXPECT_EQ(got[0].from, 0u);
+    EXPECT_EQ(got[0].to, 5u);
+    EXPECT_EQ(got[1].from, 11u);
+    EXPECT_EQ(got[1].to, 16u);
+  }
+
+  // Next match moves active highlight to the second occurrence.
+  f.s.key(Key::Enter);
+  EXPECT_EQ(find_count(f.s).str(), "2 of 3");
+  REQUIRE_EQ(f.app.find_hl_rects.len, 3u);
+  EXPECT(!f.app.find_hl_rects[0].active);
+  EXPECT(f.app.find_hl_rects[1].active);
+  EXPECT(f.app.find_hl_rects[1].x > first_x);
+
+  // Moving caret away keeps all 3 match highlights, none marked active.
+  f.s.focus(document_box(f.s));
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 1));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  EXPECT_EQ(f.app.find_hl_rects.len, 3u);
+  EXPECT(f.s.query_by_test_id("editor-find-match-active") == nullptr);
+
+  // Live edit adds a 4th match and updates highlights immediately.
+  type_text(f.s, "alpha ");
+  EXPECT_EQ(find_count(f.s).str(), "4 matches");
+  EXPECT_EQ(f.app.find_hl_rects.len, 4u);
+
+  // Escape from Find input clears all highlights and decorations and returns focus to document.
+  f.s.key(Key::F, kMod);
+  f.s.key(Key::Escape);
+  EXPECT(f.s.query_by_test_id("editor-find") == nullptr);
+  EXPECT(f.s.query_by_test_id("editor-find-highlights") == nullptr);
+  EXPECT_EQ(f.app.find_hl_rects.len, 0u);
+  EXPECT(f.s.doc.focus == document_box(f.s));
+  {
+    Array<text::ColorRun> runs;
+    const model::StateRef st = f.app.ed.state();
+    editor::EditorDecorate d{.state = st.get(), .block = st->doc->child(0), .out = &runs, .data = &f.app};
+    EXPECT_EQ(editor_app::find_deco_runs(d).len, 0u);
+  }
+}
+
+TEST(editor_app_find_replace_single_and_marks) {
+  ArenaScope scope(scratch());
+  TempDir dir("edfindrep");
+  const Str path = dir.at("rep.md");
+  REQUIRE(write_file(path, "**foo** bar foo baz foo\n"));
+  Fixture f(path);
+
+  // Mod-h opens Replace mode and focuses Find when query is empty.
+  f.s.key(Key::H, kMod);
+  REQUIRE(f.s.query_by_test_id("editor-replace-row") != nullptr);
+  EXPECT(f.s.doc.focus == find_field(f.s));
+  type_text(f.s, "foo");
+  EXPECT_EQ(find_count(f.s).str(), "1 of 3");
+
+  // Mod-h with query already set focuses Replace input.
+  f.s.key(Key::H, kMod);
+  Element* rinput = f.s.get_by_test_id("editor-replace-input");
+  REQUIRE(rinput);
+  EXPECT(f.s.doc.focus == rinput);
+  type_text(f.s, "foobar");
+
+  // First Replace replaces bold "foo" -> bold "foobar" and advances to second "foo" (not looping on self).
+  f.s.click(f.s.get_by_test_id("editor-replace-one"));
+  const model::MarkType* strong = f.app.ed.state()->schema()->mark_type("strong");
+  REQUIRE(strong);
+  EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "foobar bar foo baz foo");
+  EXPECT(f.app.ed.state()->doc->range_has_mark(1, 7, strong));
+  EXPECT_EQ(find_count(f.s).str(), "2 of 3");
+
+  // Enter in Replace input replaces the second "foo" and advances to the third.
+  f.s.focus(f.s.get_by_test_id("editor-replace-input"));
+  f.s.key(Key::Enter);
+  EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "foobar bar foobar baz foo");
+  EXPECT_EQ(find_count(f.s).str(), "3 of 3");
+
+  // Replace with empty string deletes the match cleanly.
+  editor_app::find_set_replace(&f.app, "");
+  f.s.click(f.s.get_by_test_id("editor-replace-one"));
+  EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "foobar bar foobar baz ");
+
+  // Escape from Replace input closes FindBar and returns focus to document.
+  f.s.focus(f.s.get_by_test_id("editor-replace-input"));
+  f.s.key(Key::Escape);
+  EXPECT(f.s.query_by_test_id("editor-find") == nullptr);
+  EXPECT(f.s.doc.focus == document_box(f.s));
+}
+
+TEST(editor_app_find_replace_all_single_undo) {
+  ArenaScope scope(scratch());
+  TempDir dir("edfindrepall");
+  const Str path = dir.at("all.md");
+  REQUIRE(write_file(path, "# Note on alpha\n\nAlpha and alpha_2 and alpha.\n\n- alpha item\n"));
+  Fixture f(path);
+  const String original = markdown_of(f.app);
+
+  // Open Find, toggle Whole Word + Match Case OFF, search "alpha", open Replace via chevron.
+  f.s.key(Key::F, kMod);
+  type_text(f.s, "alpha");
+  f.s.click(f.s.get_by_test_id("editor-find-word"));
+  // Whole-word case-insensitive: "alpha" in heading, "Alpha", "alpha.", "alpha" in list -> 4 matches (not alpha_2).
+  EXPECT_EQ(find_count(f.s).str(), "1 of 4");
+
+  f.s.click(f.s.get_by_test_id("editor-find-replace-toggle"));
+  Element* rinput = f.s.get_by_test_id("editor-replace-input");
+  REQUIRE(rinput);
+  f.s.focus(rinput);
+  type_text(f.s, "omega");
+  f.s.click(f.s.get_by_test_id("editor-replace-all"));
+
+  EXPECT_EQ(find_count(f.s).str(), "No matches");
+  EXPECT_EQ(f.app.find_hl_rects.len, 0u);
+  EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "Note on omega");
+  EXPECT_EQ(f.app.ed.state()->doc->child(1)->text_content().str(), "omega and alpha_2 and omega.");
+  EXPECT_EQ(f.app.ed.state()->doc->child(2)->text_content().str(), "omega item");
+
+  // Single Mod+Z undoes ALL 4 replacements at once and restores match count and highlights.
+  f.s.focus(document_box(f.s));
+  f.s.key(Key::Z, kMod);
+  EXPECT_EQ(markdown_of(f.app).str(), original.str());
+  EXPECT_EQ(find_count(f.s).str(), "4 matches");
+  EXPECT_EQ(f.app.find_hl_rects.len, 4u);
+}
+
+TEST(editor_app_find_replace_read_only_and_menu) {
+  {
+    Fixture f;
+    f.s.type(document_box(f.s), "hello world");
+    f.s.click(trigger(f.s, "Edit"));
+    Element* item = entry(f.s, "Find and replace");
+    REQUIRE(item);
+    f.s.click(item);
+    REQUIRE(f.s.query_by_test_id("editor-find") != nullptr);
+    REQUIRE(f.s.query_by_test_id("editor-replace-row") != nullptr);
+    EXPECT(f.s.doc.focus == find_field(f.s));
+  }
+  ArenaScope scope(scratch());
+  TempDir dir("edfindrep_ro");
+  const Str path = dir.at("ro.md");
+  REQUIRE(write_file(path, "ok\n\n\xFF ok\n"));
+  Fixture f(path);
+  REQUIRE(f.app.read_only.len());
+
+  // Mod-h is blocked in read-only documents.
+  f.s.key(Key::H, kMod);
+  EXPECT(f.s.query_by_test_id("editor-find") == nullptr);
+
+  // Edit > Find works, Edit > Find and replace is disabled, and Replace toggle stays disabled.
+  f.s.click(trigger(f.s, "Edit"));
+  Element* find_item = entry(f.s, "Find");
+  Element* rep_item = entry(f.s, "Find and replace");
+  REQUIRE(find_item && rep_item);
+  EXPECT(!ui::testing::is_disabled(find_item));
+  EXPECT(ui::testing::is_disabled(rep_item));
+  f.s.click(find_item);
+  REQUIRE(f.s.query_by_test_id("editor-find") != nullptr);
+  EXPECT(f.s.query_by_test_id("editor-replace-row") == nullptr);
+  EXPECT(ui::testing::is_disabled(f.s.get_by_test_id("editor-find-replace-toggle")));
+}
 }  // namespace iw::test_editor_app
