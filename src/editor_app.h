@@ -1546,7 +1546,8 @@ inline Node* MediaDialog(Ui& ui, const MediaDialogProps& p) {
   const bool is_image = app->media_open != MediaKind::Attachment;
   const u32 rev = app->media_field_rev;
   auto submit_on_enter = [app](Event& e) {
-    if (e.key == platform::Key::Enter && !e.mods) {
+    if (e.prevented || e.mods || (e.target && e.target->text_field() && e.target->text_field()->ime.active)) return;
+    if (e.key == platform::Key::Enter) {
       e.prevent_default();
       media_submit(app);
     }
@@ -1644,6 +1645,11 @@ inline Node* MediaDialog(Ui& ui, const MediaDialogProps& p) {
                                    e.prevent_default();
                                    if (app->ask == Then::None && !app->drop_open && !app->theme_open)
                                      focus_document(app, doc, last_input_keyboard(doc));
+                                 },
+                             .on_escape_key_down =
+                                 [](Event& e) {
+                                   if (e.target && e.target->text_field() && e.target->text_field()->ime.active)
+                                     e.prevent_default();
                                  }},
           DialogHeader(ui, {},
                        DialogTitle(ui, DialogTextProps{}, is_image ? Str("Insert Image") : Str("Insert Attachment")),

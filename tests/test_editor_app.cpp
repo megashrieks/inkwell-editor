@@ -8572,13 +8572,15 @@ TEST(editor_app_attachment_card_rendering_open_reveal_and_export) {
   EXPECT_EQ(opened_urls.len, 1u);
   EXPECT(find(f.status().str(), "Blocked") >= 0);
 
-  // HTML export includes attachment card CSS and preserves data-attachment links.
+  // HTML export includes attachment card CSS, preserves safe data-attachment links, and strips unsafe hrefs.
   String html;
   format::LossLog losses;
   editor_app::export_document_html(f.app.ed.state()->doc.get(), "Files", html, &losses);
   EXPECT(find(html.str(), "a[data-attachment]") >= 0);
   EXPECT(find(html.str(), "data-attachment") >= 0);
   EXPECT(find(html.str(), "Quarterly Report") >= 0);
+  EXPECT(find(html.str(), "href=\"report.pdf\"") >= 0);
+  EXPECT(find(html.str(), "javascript:") < 0);
 }
 
 TEST(editor_app_insert_image_and_attachment_via_menu_and_slash) {
@@ -8844,5 +8846,474 @@ TEST(editor_app_drag_drop_images_attachments_and_guards) {
     EXPECT(effect == platform::DropNone);
     EXPECT(nth_node_of_type(f.app.ed.state()->doc.get(), "image", 1) == nullptr);
   }
+}
+
+TEST(editor_app_html_export_sanitizes_media_urls) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3b_xss");
+  const Str path = dir.at("xss.md");
+  REQUIRE(write_file(path,
+                     "![Safe Local](assets/ok.png)\n\n"
+                     "![Safe Remote](https://example.com/ok.png)\n\n"
+                     "![Safe Raster](data:image/png;base64,AAAA)\n\n"
+                     "![JS Img](javascript:alert(1))\n\n"
+                     "![VBS Img](vbscript:msgbox(1))\n\n"
+                     "![HTML Data](data:text/html,<script>alert(1)</script>)\n\n"
+                     "![SVG Data](data:image/svg+xml,<svg/onload=alert(1)>)\n\n"
+                     "![File Img](file:///etc/passwd)\n\n"
+                     "![UNC Img](//server/share/a.png)\n\n"
+                     "[Safe Doc](report.pdf){.attachment}\n\n"
+                     "[JS Att](javascript:alert(2)){.attachment}\n\n"
+                     "[VBS Att](vbscript:msgbox(2)){.attachment}\n\n"
+                     "[Data Att](data:text/html;base64,PHNjcmlwdD4=){.attachment}\n\n"
+                     "[Data PNG Att](data:image/png;base64,BBBB){.attachment}\n\n"
+                     "[File Att](file://server/share/a.pdf){.attachment}\n\n"
+                     "[UNC Att](\\\\\\\\server\\\\share\\\\a.pdf){.attachment}\n\n"
+                     "[UNC Pct](%5C%5Cserver%5Cshare%5Cb.pdf){.attachment}\n"));
+
+  Fixture f(path);
+  const model::Node* doc = f.app.ed.state()->doc.get();
+  REQUIRE(doc);
+  const model::Node* unc_att = nth_node_of_type(doc, "attachment", 6);
+  REQUIRE(unc_att);
+  EXPECT_EQ(unc_att->attr("href").str(), "\\\\server\\share\\a.pdf");
+
+  String html;
+  format::LossLog losses;
+  editor_app::export_document_html(doc, "Security", html, &losses);
+
+  // Safe URLs are preserved.
+  EXPECT(find(html.str(), "src=\"assets/ok.png\"") >= 0);
+  EXPECT(find(html.str(), "src=\"https://example.com/ok.png\"") >= 0);
+  EXPECT(find(html.str(), "src=\"data:image/png;base64,AAAA\"") >= 0);
+  EXPECT(find(html.str(), "href=\"report.pdf\"") >= 0);
+
+  // Executable, local-file, non-raster data:, and UNC/protocol-relative URIs are stripped.
+  EXPECT(find(html.str(), "javascript:") < 0);
+  EXPECT(find(html.str(), "vbscript:") < 0);
+  EXPECT(find(html.str(), "data:text/html") < 0);
+  EXPECT(find(html.str(), "data:image/svg+xml") < 0);
+  EXPECT(find(html.str(), "data:image/png;base64,BBBB") < 0);
+  EXPECT(find(html.str(), "file://") < 0);
+  EXPECT(find(html.str(), "//server/share") < 0);
+  EXPECT(find(html.str(), "\\\\server\\share") < 0);
+  EXPECT(find(html.str(), "%5C%5Cserver") < 0);
+
+  // Live document model is left intact (export sanitization is copy-on-write).
+  const model::Node* js_img = nth_node_of_type(doc, "image", 3);
+  REQUIRE(js_img);
+  EXPECT_EQ(js_img->attr("src").str(), "javascript:alert(1)");
+}
+
+TEST(editor_app_media_blocks_unc_and_executable_attachments) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3b_sec");
+  REQUIRE(write_file(dir.at("run.bat"), "@echo hi\n"));
+  REQUIRE(write_file(dir.at("tool.exe"), "MZ"));
+  REQUIRE(write_file(dir.at("script.sh"), "#!/bin/sh\necho hi\n"));
+  REQUIRE(write_file(dir.at("notes.pdf"), "PDF"));
+
+  // Direct helper checks: UNC paths are rejected before any stat/open/URL conversion.
+  String out, err;
+  EXPECT(!editor_app::media_resolve_path(dir.path.str(), "\\\\server\\share\\a.png", &out));
+  EXPECT(!editor_app::media_resolve_path(dir.path.str(), "//server/share/a.png", &out));
+  EXPECT(!editor_app::media_resolve_path(dir.path.str(), "%5C%5Cserver%5Cshare%5Ca.png", &out));
+  EXPECT(!editor_app::media_resolve_path(dir.path.str(), "file://server/share/a.png", &out));
+  EXPECT(!editor_app::media_resolve_path("\\\\server\\share", "a.png", &out));
+  EXPECT(!editor_app::media_stat_file("\\\\server\\share\\a.png"));
+  EXPECT(!editor_app::media_stat_file("//server/share/a.png"));
+  EXPECT(!editor_app::media_path_to_file_url("\\\\server\\share\\a.png", &out));
+  EXPECT(!editor_app::media_path_to_file_url("//server/share/a.png", &out));
+  EXPECT(!editor_app::media_make_stored_path(dir.path.str(), "\\\\server\\share\\a.png", &out));
+  EXPECT(!editor_app::media_validate_insert_src("\\\\server\\share\\a.png", &out, &err));
+  EXPECT(find(err.str(), "Network share") >= 0);
+  EXPECT(!editor_app::media_validate_insert_src("//server/share/a.png", &out, &err));
+  EXPECT(find(err.str(), "Network share") >= 0);
+
+  // Executable/script/shortcut extensions are blocked case-insensitively (including trailing dots).
+  EXPECT(editor_app::media_is_blocked_executable("run.bat"));
+  EXPECT(editor_app::media_is_blocked_executable("TOOL.EXE"));
+  EXPECT(editor_app::media_is_blocked_executable("evil.exe."));
+  EXPECT(editor_app::media_is_blocked_executable("install.ps1"));
+  EXPECT(editor_app::media_is_blocked_executable("shortcut.lnk"));
+  EXPECT(editor_app::media_is_blocked_executable("script.sh"));
+  EXPECT(editor_app::media_is_blocked_executable("bundle.app"));
+  EXPECT(editor_app::media_is_blocked_executable("app.jar"));
+  EXPECT(editor_app::media_is_blocked_executable("launch.desktop"));
+  EXPECT(!editor_app::media_is_blocked_executable("notes.pdf"));
+  EXPECT(!editor_app::media_is_blocked_executable("photo.png"));
+
+  const Str path = dir.at("sec.md");
+  REQUIRE(write_file(path,
+                     "![UNC Win](\\\\\\\\server\\\\share\\\\a.png)\n\n"
+                     "![UNC Slash](//server/share/a.png)\n\n"
+                     "![UNC Enc](%5C%5Cserver%5Cshare%5Ca.png)\n\n"
+                     "[UNC Doc](\\\\\\\\server\\\\share\\\\doc.pdf){.attachment}\n\n"
+                     "[Batch](run.bat){.attachment}\n\n"
+                     "[Binary](tool.exe){.attachment}\n\n"
+                     "[Shell](script.sh){.attachment}\n\n"
+                     "[Safe PDF](notes.pdf){.attachment}\n"));
+
+  Fixture f(path);
+  const model::Node* unc_img0 = nth_node_of_type(f.app.ed.state()->doc.get(), "image", 0);
+  REQUIRE(unc_img0);
+  EXPECT_EQ(unc_img0->attr("src").str(), "\\\\server\\share\\a.png");
+
+  Array<String> opened_files, revealed_files;
+  f.app.host.open_file = [&opened_files](Str p) -> bool {
+    opened_files.push(String(p));
+    return true;
+  };
+  f.app.host.reveal_file = [&revealed_files](Str p) -> bool {
+    revealed_files.push(String(p));
+    return true;
+  };
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  // All three UNC images render crisp blocked fallback without network I/O.
+  Array<Element*> frames;
+  collect_slot_els(box, "image-frame", &frames);
+  REQUIRE_EQ(frames.len, 3u);
+  for (Element* fr : frames) {
+    EXPECT_EQ(ui::find_attr(fr, "data-status")->value, "fallback");
+    Element* detail = find_slot_el(fr, "image-fallback-detail");
+    REQUIRE(detail);
+    EXPECT(find(ui::testing::text_content(detail).str(), "Blocked") >= 0);
+  }
+
+  Array<Element*> cards;
+  collect_slot_els(box, "attachment-card", &cards);
+  REQUIRE_EQ(cards.len, 5u);
+
+  // UNC attachment Open is blocked.
+  f.s.click(find_slot_el(cards[0], "attachment-open"));
+  EXPECT_EQ(opened_files.len, 0u);
+  EXPECT(find(f.status().str(), "Blocked") >= 0);
+
+  // Executable attachments (.bat, .exe, .sh) refuse direct Open but still allow Reveal in folder.
+  for (u32 i = 1; i <= 3; ++i) {
+    f.s.click(find_slot_el(cards[i], "attachment-open"));
+    EXPECT_EQ(opened_files.len, 0u);
+    EXPECT(find(f.status().str(), "Blocked") >= 0);
+    EXPECT(find(f.status().str(), "Reveal") >= 0);
+  }
+  f.s.click(find_slot_el(cards[1], "attachment-reveal"));
+  REQUIRE_EQ(revealed_files.len, 1u);
+  EXPECT(ends_with(revealed_files[0].str(), "run.bat"));
+
+  // Safe non-executable PDF still opens normally.
+  f.s.click(find_slot_el(cards[4], "attachment-open"));
+  REQUIRE_EQ(opened_files.len, 1u);
+  EXPECT(ends_with(opened_files[0].str(), "notes.pdf"));
+}
+
+TEST(editor_app_table_malformed_colliding_spans_do_not_crash) {
+  ArenaScope scope(scratch());
+  Fixture f;
+  const model::Schema* schema = f.app.ed.state()->schema();
+  REQUIRE(schema);
+  const model::NodeType* doc_t = schema->node_type("doc");
+  const model::NodeType* table_t = schema->node_type("table");
+  const model::NodeType* row_t = schema->node_type("table_row");
+  const model::NodeType* cell_t = schema->node_type("table_cell");
+  const model::NodeType* para_t = schema->node_type("paragraph");
+  REQUIRE(doc_t && table_t && row_t && cell_t && para_t);
+
+  auto make_cell = [&](Str label, i32 colspan, i32 rowspan, Slice<const i32> widths) -> model::NodeRef {
+    model::NodeRef txt = model::text_node(schema, label);
+    model::NodeRef p = para_t->create_with(nullptr, txt.get());
+    Array<model::Value> cw_vals;
+    for (i32 w : widths) cw_vals.push(model::Value((f64)w));
+    const model::AttrInit init[] = {
+        {"colspan", model::Value((f64)colspan)},
+        {"rowspan", model::Value((f64)rowspan)},
+        {"colwidth", cw_vals.len ? model::Value::array(cw_vals.slice()) : model::Value()},
+    };
+    model::AttrsRef a = cell_t->compute_attrs({init, 3});
+    return cell_t->create_with(a.get(), p.get());
+  };
+
+  // Construct a colliding table (row 0 col 1 has rowspan=2; row 1 has colspan=2 colliding into it,
+  // with colwidth attributes on the colliding cell) and install directly via set_state so fix_tables
+  // has not rewritten it yet.
+  const i32 w1[1] = {120};
+  const i32 w2[2] = {140, 110};
+  model::NodeRef r0c0 = make_cell("A", 1, 1, {});
+  model::NodeRef r0c1 = make_cell("B", 1, 2, {w1, 1});
+  const model::Node* r0_cells[2] = {r0c0.get(), r0c1.get()};
+  model::Fragment r0_frag = model::Fragment::from_array({r0_cells, 2});
+  model::NodeRef row0 = row_t->create(nullptr, &r0_frag);
+
+  model::NodeRef r1c0 = make_cell("Collide", 2, 1, {w2, 2});
+  model::NodeRef r1c1 = make_cell("Extra", 1, 3, {w1, 1});
+  const model::Node* r1_cells[2] = {r1c0.get(), r1c1.get()};
+  model::Fragment r1_frag = model::Fragment::from_array({r1_cells, 2});
+  model::NodeRef row1 = row_t->create(nullptr, &r1_frag);
+
+  const model::Node* rows[2] = {row0.get(), row1.get()};
+  model::Fragment tbl_frag = model::Fragment::from_array({rows, 2});
+  model::NodeRef tbl = table_t->create(nullptr, &tbl_frag);
+  model::NodeRef bad_doc = doc_t->create_with(nullptr, tbl.get());
+
+  model::TableMapRef map = model::table_map(tbl.get());
+  REQUIRE(map && map->problems.len > 0);
+  bool has_collision = false;
+  for (const model::TableProblem& pr : map->problems)
+    if (pr.kind == model::TableProblemKind::Collision) has_collision = true;
+  EXPECT(has_collision);
+
+  model::StateRef st = editor_app::new_state(&f.app, bad_doc.get());
+  f.app.ed.set_state(st);
+  f.s.act();
+
+  // Render + exercise column resize handles across every cell without panicking.
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  Array<Element*> handles;
+  collect_slot_els(box, "table-col-resize", &handles);
+  REQUIRE(handles.len > 0);
+  for (Element* h : handles) {
+    const Rect r = ui::element_box(h, &f.s.doc).border;
+    const V2 mid{(r.x0 + r.x1) * 0.5f, (r.y0 + r.y1) * 0.5f};
+    f.s.pointer_down(mid);
+    f.s.pointer_move({mid.x + 24.0f, mid.y});
+    f.s.pointer_up({mid.x + 24.0f, mid.y});
+  }
+  EXPECT(nth_node_of_type(f.app.ed.state()->doc.get(), "table") != nullptr);
+}
+
+TEST(editor_app_media_ime_guards_dialog_and_inline_meta) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3b_ime");
+  REQUIRE(write_test_png(dir.at("pic.png"), 120, 60));
+  const Str path = dir.at("ime.md");
+  REQUIRE(write_file(path, "Intro\n"));
+
+  Fixture f(path);
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  // 1. MediaDialog: Enter and Escape during active IME composition do NOT submit or dismiss.
+  f.s.click(trigger(f.s, "Insert"));
+  Element* img_entry = entry(f.s, "Image...");
+  REQUIRE(img_entry);
+  f.s.click(img_entry);
+  REQUIRE(f.app.media_open == editor_app::MediaKind::Image);
+
+  Element* src_in = f.s.get_by_test_id("editor-media-src");
+  REQUIRE(src_in);
+  f.s.click(src_in);
+  type_text(f.s, "pic.png");
+
+  f.s.rt.input({.kind = platform::EventKind::CompositionStart, .time = f.s.clock});
+  f.s.rt.input({.kind = platform::EventKind::CompositionUpdate, .time = f.s.clock, .text = "a", .caret = 1});
+  f.s.act();
+  REQUIRE(src_in->text_field() && src_in->text_field()->ime.active);
+
+  f.s.key(Key::Enter);
+  EXPECT(f.app.media_open == editor_app::MediaKind::Image);
+  EXPECT(nth_node_of_type(f.app.ed.state()->doc.get(), "image") == nullptr);
+
+  f.s.key(Key::Escape);
+  EXPECT(f.app.media_open == editor_app::MediaKind::Image);
+
+  f.s.rt.input({.kind = platform::EventKind::CompositionEnd, .time = f.s.clock});
+  f.s.act();
+  REQUIRE(src_in->text_field() && !src_in->text_field()->ime.active);
+
+  // After IME composition ends, Enter submits normally.
+  f.s.key(Key::Enter);
+  EXPECT(f.app.media_open == editor_app::MediaKind::None);
+  REQUIRE(nth_node_of_type(f.app.ed.state()->doc.get(), "image") != nullptr);
+
+  // 2. Inline image Alt & Caption inputs: Enter and Escape during IME do NOT save or cancel.
+  Element* edit_btn = find_slot_el(box, "image-edit-meta");
+  REQUIRE(edit_btn);
+  f.s.click(edit_btn);
+  Element* alt_in = f.s.get_by_test_id("image-alt-input");
+  Element* cap_in = f.s.get_by_test_id("image-caption-input");
+  REQUIRE(alt_in && cap_in);
+
+  f.s.click(alt_in);
+  type_text(f.s, "DraftAlt");
+  f.s.rt.input({.kind = platform::EventKind::CompositionStart, .time = f.s.clock});
+  f.s.rt.input({.kind = platform::EventKind::CompositionUpdate, .time = f.s.clock, .text = "k", .caret = 1});
+  f.s.act();
+  REQUIRE(alt_in->text_field() && alt_in->text_field()->ime.active);
+
+  f.s.key(Key::Enter);
+  EXPECT(f.s.query_by_test_id("image-alt-input") != nullptr);
+  EXPECT_EQ(nth_node_of_type(f.app.ed.state()->doc.get(), "image")->attr("alt").str(), "");
+
+  f.s.key(Key::Escape);
+  EXPECT(f.s.query_by_test_id("image-alt-input") != nullptr);
+
+  f.s.rt.input({.kind = platform::EventKind::CompositionEnd, .time = f.s.clock});
+  f.s.act();
+
+  // Same check for image-caption-input.
+  f.s.click(cap_in);
+  type_text(f.s, "DraftCap");
+  f.s.rt.input({.kind = platform::EventKind::CompositionStart, .time = f.s.clock});
+  f.s.rt.input({.kind = platform::EventKind::CompositionUpdate, .time = f.s.clock, .text = "c", .caret = 1});
+  f.s.act();
+  REQUIRE(cap_in->text_field() && cap_in->text_field()->ime.active);
+
+  f.s.key(Key::Enter);
+  EXPECT(f.s.query_by_test_id("image-caption-input") != nullptr);
+  EXPECT(nth_node_of_type(f.app.ed.state()->doc.get(), "image")->attr("title").is_null());
+
+  f.s.key(Key::Escape);
+  EXPECT(f.s.query_by_test_id("image-caption-input") != nullptr);
+
+  f.s.rt.input({.kind = platform::EventKind::CompositionEnd, .time = f.s.clock});
+  f.s.act();
+
+  // After composition ends, Enter saves Alt and Caption and closes inline editor.
+  f.s.key(Key::Enter);
+  EXPECT(f.s.query_by_test_id("image-alt-input") == nullptr);
+  const model::Node* saved = nth_node_of_type(f.app.ed.state()->doc.get(), "image");
+  REQUIRE(saved);
+  EXPECT_EQ(saved->attr("alt").str(), "DraftAlt");
+  EXPECT_EQ(saved->attr("title").str(), "DraftCap");
+}
+
+TEST(editor_app_set_state_clears_table_and_image_interaction_state) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3b_swap");
+  REQUIRE(write_test_png(dir.at("swap.png"), 160, 80));
+  const Str path = dir.at("swap.md");
+  REQUIRE(write_file(path,
+                     "| A | B |\n"
+                     "| --- | --- |\n"
+                     "| 1 | 2 |\n\n"
+                     "![Swap](swap.png)\n"));
+
+  Fixture f(path);
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  auto parse_fresh_state = [&](Str md) -> model::StateRef {
+    const model::StateRef cur = f.app.ed.state();
+    format::MdSource src;
+    format::Decoded d = format::markdown_decode_source(cur->config.get(), md, &src);
+    return editor_app::new_state(&f.app, d.doc.get());
+  };
+
+  // 1. Table actions menu closes cleanly on set_state with a new document.
+  Element* menu_btn = find_slot_el(box, "table-menu-trigger");
+  REQUIRE(menu_btn);
+  f.s.click(menu_btn);
+  REQUIRE(menu_item_by_label(f.s, "Delete table") != nullptr);
+  f.app.ed.set_state(parse_fresh_state("| X | Y |\n| --- | --- |\n| 3 | 4 |\n\n![Swap](swap.png)\n"));
+  f.s.act();
+  EXPECT(menu_item_by_label(f.s, "Delete table") == nullptr);
+
+  // 2. Active table column resize is cancelled on set_state; subsequent pointer-up does not mutate new table.
+  Element* col_handle = find_slot_el(box, "table-col-resize");
+  REQUIRE(col_handle);
+  const Rect cr = ui::element_box(col_handle, &f.s.doc).border;
+  const V2 cmid{(cr.x0 + cr.x1) * 0.5f, (cr.y0 + cr.y1) * 0.5f};
+  f.s.pointer_down(cmid);
+  f.s.pointer_move({cmid.x + 80.0f, cmid.y});
+  f.app.ed.set_state(parse_fresh_state("| P | Q |\n| --- | --- |\n| 5 | 6 |\n\n![Swap](swap.png)\n"));
+  f.s.act();
+  f.s.pointer_move({cmid.x + 110.0f, cmid.y});
+  f.s.pointer_up({cmid.x + 110.0f, cmid.y});
+
+  const model::Node* new_tbl = nth_node_of_type(f.app.ed.state()->doc.get(), "table");
+  REQUIRE(new_tbl);
+  const model::Node* first_hdr = new_tbl->child(0)->child(0);
+  EXPECT(first_hdr->attr("colwidth").is_null());
+
+  // 3. Active image resize is cancelled on set_state; badge clears and pointer-up does not mutate new image.
+  Element* img_handle = find_attr_el(box, "data-side", "right");
+  REQUIRE(img_handle);
+  const Rect ir = ui::element_box(img_handle, &f.s.doc).border;
+  const V2 imid{(ir.x0 + ir.x1) * 0.5f, (ir.y0 + ir.y1) * 0.5f};
+  f.s.pointer_down(imid);
+  f.s.pointer_move({imid.x + 70.0f, imid.y});
+  REQUIRE(find_slot_el(box, "image-width-badge") != nullptr);
+
+  f.app.ed.set_state(parse_fresh_state("Fresh body\n\n![Fresh](swap.png)\n"));
+  f.s.act();
+  EXPECT(find_slot_el(box, "image-width-badge") == nullptr);
+
+  f.s.pointer_move({imid.x + 100.0f, imid.y});
+  f.s.pointer_up({imid.x + 100.0f, imid.y});
+  const model::Node* new_img = nth_node_of_type(f.app.ed.state()->doc.get(), "image");
+  REQUIRE(new_img);
+  EXPECT(new_img->attr("width").is_null());
+}
+
+TEST(editor_app_media_image_formats_route_unsupported_to_attachments) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3b_fmt");
+  REQUIRE(write_test_png(dir.at("a.png"), 64, 32));
+  REQUIRE(write_file(dir.at("b.jpg"), "JPEG placeholder"));
+  REQUIRE(write_file(dir.at("c.jpeg"), "JPEG placeholder"));
+  REQUIRE(write_file(dir.at("d.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"));
+  REQUIRE(write_file(dir.at("e.gif"), "GIF89a"));
+  REQUIRE(write_file(dir.at("f.webp"), "RIFFWEBP"));
+  REQUIRE(write_file(dir.at("g.bmp"), "BM"));
+
+  // Picker filter and media_is_image_file advertise only codec-supported PNG/JPEG formats.
+  EXPECT_EQ(editor_app::kImageFiles[0].patterns, "*.png;*.jpg;*.jpeg");
+  EXPECT(editor_app::media_is_image_file("a.png"));
+  EXPECT(editor_app::media_is_image_file("B.JPG"));
+  EXPECT(editor_app::media_is_image_file("c.jpeg"));
+  EXPECT(!editor_app::media_is_image_file("d.svg"));
+  EXPECT(!editor_app::media_is_image_file("e.gif"));
+  EXPECT(!editor_app::media_is_image_file("f.webp"));
+  EXPECT(!editor_app::media_is_image_file("g.bmp"));
+
+  const Str path = dir.at("fmts.md");
+  REQUIRE(write_file(path, "Drop zone\n"));
+  Fixture f(path);
+
+  Str files[7] = {
+      dir.at("a.png"),  dir.at("b.jpg"),  dir.at("c.jpeg"),
+      dir.at("d.svg"),  dir.at("e.gif"),  dir.at("f.webp"),
+      dir.at("g.bmp"),
+  };
+  platform::TransferData td{};
+  td.files = {files, 7};
+  platform::Event drop{};
+  drop.kind = platform::EventKind::Drop;
+  drop.formats = platform::FormatFiles;
+  drop.data = &td;
+  platform::DropEffect effect = platform::DropNone;
+  EXPECT(editor_app::handle_drop_event(&f.app, drop, &effect));
+  EXPECT(effect == platform::DropCopy);
+  f.s.act();
+
+  const model::Node* doc = f.app.ed.state()->doc.get();
+  // PNG, JPG, JPEG -> image blocks (3 total).
+  const model::Node* i0 = nth_node_of_type(doc, "image", 0);
+  const model::Node* i1 = nth_node_of_type(doc, "image", 1);
+  const model::Node* i2 = nth_node_of_type(doc, "image", 2);
+  REQUIRE(i0 && i1 && i2);
+  EXPECT(nth_node_of_type(doc, "image", 3) == nullptr);
+  EXPECT_EQ(i0->attr("src").str(), "a.png");
+  EXPECT_EQ(i1->attr("src").str(), "b.jpg");
+  EXPECT_EQ(i2->attr("src").str(), "c.jpeg");
+
+  // SVG, GIF, WEBP, BMP -> attachment cards (4 total) with accurate MIME metadata.
+  const model::Node* a0 = nth_node_of_type(doc, "attachment", 0);
+  const model::Node* a1 = nth_node_of_type(doc, "attachment", 1);
+  const model::Node* a2 = nth_node_of_type(doc, "attachment", 2);
+  const model::Node* a3 = nth_node_of_type(doc, "attachment", 3);
+  REQUIRE(a0 && a1 && a2 && a3);
+  EXPECT(nth_node_of_type(doc, "attachment", 4) == nullptr);
+  EXPECT_EQ(a0->attr("href").str(), "d.svg");
+  EXPECT_EQ(a0->attr("mime").str(), "image/svg+xml");
+  EXPECT_EQ(a1->attr("href").str(), "e.gif");
+  EXPECT_EQ(a1->attr("mime").str(), "image/gif");
+  EXPECT_EQ(a2->attr("href").str(), "f.webp");
+  EXPECT_EQ(a2->attr("mime").str(), "image/webp");
+  EXPECT_EQ(a3->attr("href").str(), "g.bmp");
+  EXPECT_EQ(a3->attr("mime").str(), "image/bmp");
 }
 }  // namespace iw::test_editor_app

@@ -463,11 +463,14 @@ int main(int argc, char** argv) {
     return pf::open_url(safe.str());
   };
   app->host.open_file = [](Str path) {
+    if (media_is_unc(path) || media_is_blocked_executable(path)) return false;
     String file_url;
     if (!media_path_to_file_url(path, &file_url)) return false;
     return pf::open_url(file_url.str());
   };
-  app->host.reveal_file = [](Str path) { return path.len() > 0 && pf::reveal_path(path); };
+  app->host.reveal_file = [](Str path) {
+    return path.len() > 0 && !media_is_unc(path) && pf::reveal_path(path);
+  };
   app->host.copy_text = [](Str text) { return pf::clipboard_write(pf::TransferData{.text = text}); };
   if (settings_file.len()) {
     app->settings_file = move(settings_file);

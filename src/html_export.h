@@ -4,6 +4,7 @@
 // styles (light and dark color schemes, zero external dependencies).
 #include "base/base.h"
 #include "format/html.h"
+#include "media.h"
 #include "platform/fs.h"
 
 namespace editor_app {
@@ -227,6 +228,49 @@ span.ink-page-link { color: var(--accent); font-weight: 500; }
 }
 )CSS";
 
+// Copy-on-write sanitization of image[src] and attachment[href] before HTML rendering so unsafe
+// URI schemes or network-share targets are omitted rather than written into standalone HTML.
+inline model::NodeRef html_export_sanitize_node(const model::Node* node) {
+  if (!node) return {};
+  if (node->is_text()) return model::NodeRef(node);
+  model::AttrsRef next_attrs;
+  if (node->type->name == "image") {
+    const model::Value& v = node->attr("src");
+    if (v.is_string() && v.str().len() && !media_is_safe_export_url(v.str(), true))
+      next_attrs = node->type->with_attr(node->attrs(), "src", model::Value::string(""));
+  } else if (node->type->name == "attachment") {
+    const model::Value& v = node->attr("href");
+    if (v.is_string() && v.str().len() && !media_is_safe_export_url(v.str(), false))
+      next_attrs = node->type->with_attr(node->attrs(), "href", model::Value::string(""));
+  }
+  bool child_changed = false;
+  Array<model::NodeRef> owned;
+  Array<const model::Node*> ptrs;
+  const i32 n = node->child_count();
+  if (n > 0) {
+    owned.reserve((u32)n);
+    ptrs.reserve((u32)n);
+    for (i32 i = 0; i < n; ++i) {
+      const model::Node* ch = node->child(i);
+      model::NodeRef clean = html_export_sanitize_node(ch);
+      if (clean && clean.get() != ch) {
+        child_changed = true;
+        ptrs.push(clean.get());
+        owned.push(move(clean));
+      } else {
+        ptrs.push(ch);
+      }
+    }
+  }
+  if (!next_attrs && !child_changed) return model::NodeRef(node);
+  const model::Attrs* a = next_attrs ? next_attrs.get() : node->attrs();
+  if (child_changed) {
+    const model::Fragment frag = model::Fragment::from_array(ptrs.slice());
+    return node->type->create(a, &frag, node->marks);
+  }
+  return node->type->create(a, &node->content(), node->marks);
+}
+
 // Serializes doc to a standalone UTF-8 HTML5 document with embedded styles.
 inline void export_document_html(const model::Node* doc, Str title, String& out, format::LossLog* losses = nullptr) {
   out.clear();
@@ -237,7 +281,8 @@ inline void export_document_html(const model::Node* doc, Str title, String& out,
   out.append(kExportHtmlStyle);
   out.append("</style>\n</head>\n<body>\n<main class=\"ink-doc\">\n");
   if (doc) {
-    format::render_html(out, doc, losses);
+    const model::NodeRef clean = html_export_sanitize_node(doc);
+    format::render_html(out, clean ? clean.get() : doc, losses);
     if (out.len() && out.str()[out.len() - 1] != '\n') out.append('\n');
   }
   out.append("</main>\n</body>\n</html>\n");

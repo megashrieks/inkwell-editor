@@ -1541,13 +1541,15 @@ inline void editor_table_colwidths(const model::Node* table, Array<i32>& widths,
       const model::Value& cw = cell->attr("colwidth");
       if (cw.kind == model::ValueKind::Array) {
         const Slice<const model::Value> items = cw.items();
-        const model::TableRect rect = map->find_cell(cpos);
-        const i32 span = rect.right - rect.left;
-        if (span > 0 && (i32)items.len == span) {
-          for (i32 k = 0; k < span; ++k) {
-            const i32 w = items[(u32)k].int_or(0);
-            if (w > 0 && rect.left + k < map->width && widths[(u32)(rect.left + k)] == 0)
-              widths[(u32)(rect.left + k)] = clamp(w, kTableMinColWidth, kTableMaxColWidth);
+        model::TableRect rect{};
+        if (map->find_cell(cpos, &rect)) {
+          const i32 span = rect.right - rect.left;
+          if (span > 0 && (i32)items.len == span) {
+            for (i32 k = 0; k < span; ++k) {
+              const i32 w = items[(u32)k].int_or(0);
+              if (w > 0 && rect.left + k < map->width && widths[(u32)(rect.left + k)] == 0)
+                widths[(u32)(rect.left + k)] = clamp(w, kTableMinColWidth, kTableMaxColWidth);
+            }
           }
         }
       }
@@ -1600,9 +1602,9 @@ inline void editor_table_measure_widths(EditorCore* c, u32 table_slot, const mod
           i32 cpos = rpos + 1;
           for (i32 ci = 0; ci < row->child_count(); ++ci) {
             const model::Node* cell = row->child(ci);
-            const model::TableRect rect = map->find_cell(cpos);
-            if (rect.right - rect.left == 1 && rect.left >= 0 && rect.left < map->width &&
-                widths[(u32)rect.left] == 0) {
+            model::TableRect rect{};
+            if (map->find_cell(cpos, &rect) && rect.right - rect.left == 1 && rect.left >= 0 &&
+                rect.left < map->width && widths[(u32)rect.left] == 0) {
               if (const u32* cs = c->slot_of_key.find(rb.shown.keys[(u32)ci]); cs && c->slots[*cs].live) {
                 if (ui::Element* cel = c->slots[*cs].element.get()) {
                   const f32 w = ui::element_box(cel, doc).border.w();
@@ -1659,7 +1661,8 @@ inline void editor_table_resize_begin(EditorCore* c, u32 cell_slot, ui::Event& e
   if (cell_pos <= table_pos || cell_pos >= table_pos + table->node_size()) return;
   const model::TableMapRef map = model::table_map(table);
   if (!map || map->width <= 0) return;
-  const model::TableRect rect = map->find_cell(cell_pos - (table_pos + 1));
+  model::TableRect rect{};
+  if (!map->find_cell(cell_pos - (table_pos + 1), &rect)) return;
   const i32 col = rect.right - 1;
   if (col < 0 || col >= map->width) return;
   if (c->table_menu_slot != kEditorNoSlot) editor_set_table_menu(c, c->table_menu_slot, false);
@@ -3454,12 +3457,16 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
       bool fdir = false;
       exists_file = editor_app::media_stat_file(resolved.str(), &fsz, &fdir) && !fdir;
     }
+    const bool is_blocked =
+        !src.empty() && !is_remote &&
+        (editor_app::media_is_unc_or_decoded(src) || editor_app::media_has_scheme_prefix(src));
     Str headline;
     Str detail;
     if (!alt.empty()) {
       headline = ui.str(alt);
       if (is_remote) detail = ui.fmt("Remote image: %.*s", (int)src.len(), src.ptr);
       else if (src.empty()) detail = "Empty image source";
+      else if (is_blocked) detail = "Blocked unsafe image source";
       else if (!can_decode) detail = ui.fmt("Save document to resolve %.*s", (int)src.len(), src.ptr);
       else if (exists_file) detail = ui.fmt("Could not decode image: %.*s", (int)src.len(), src.ptr);
       else detail = ui.fmt("Image not found: %.*s", (int)src.len(), src.ptr);
@@ -3468,6 +3475,8 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
       detail = ui.str(src);
     } else if (src.empty()) {
       headline = "Image missing source";
+    } else if (is_blocked) {
+      headline = "Blocked unsafe image source";
     } else if (!can_decode) {
       headline = "Save document to load relative image";
       detail = ui.str(src);
@@ -3649,6 +3658,8 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
             ->aria("label", "Alt text")
             ->test_id("image-alt-input")
             ->on(ui::EventType::KeyDown, [core, slot, meta](ui::Event& e) {
+              if (e.prevented || e.mods || (e.target && e.target->text_field() && e.target->text_field()->ime.active))
+                return;
               if (e.key == platform::Key::Enter) {
                 e.prevent_default();
                 e.stop_propagation();
@@ -3676,6 +3687,8 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
             ->aria("label", "Caption")
             ->test_id("image-caption-input")
             ->on(ui::EventType::KeyDown, [core, slot, meta](ui::Event& e) {
+              if (e.prevented || e.mods || (e.target && e.target->text_field() && e.target->text_field()->ime.active))
+                return;
               if (e.key == platform::Key::Enter) {
                 e.prevent_default();
                 e.stop_propagation();
@@ -4894,6 +4907,9 @@ struct EditorHandle {
     if (old->doc.get() != c->view.state->doc.get()) {
       ++c->doc_changes;
       detail::editor_hover_clear(c);
+      if (c->table_resize.active) detail::editor_table_resize_cancel(c);
+      if (c->table_menu_slot != detail::kEditorNoSlot) detail::editor_set_table_menu(c, c->table_menu_slot, false);
+      if (c->image_resize.active) detail::editor_image_resize_cancel(c);
       // During a replay the input before ring_next replayed already, and the rest goes on into
       // the new document (editor_replay).
       if (!c->replaying) detail::editor_ring_clear(c);
