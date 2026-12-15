@@ -4784,4 +4784,71 @@ TEST(editor_app_divider_select_move_and_delete) {
   EXPECT_EQ(f.app.ed.state()->doc->child_count(), 2);
   EXPECT(!find_slot_el(box, "horizontal-rule"));
 }
+
+// Issue #8: Blockquotes (border-l-2 border-border, pl-4, my-4, text-muted-foreground, nested stacked borders).
+TEST(editor_app_blockquote_styling_and_nested_geometry) {
+  ArenaScope scope(scratch());
+  TempDir dir("edbq08");
+  const Str path = dir.at("quote.md");
+  REQUIRE(write_file(path, "Plain body\n\n> Outer quote\n>\n> > Inner quote\n"));
+  Fixture f(path);
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  Array<Element*> quotes;
+  collect_slot_els(box, "blockquote", &quotes);
+  REQUIRE_EQ(quotes.len, 2u);
+
+  Element* outer = quotes[0];
+  Element* inner = quotes[1];
+  REQUIRE(outer->style && inner->style);
+  EXPECT_EQ(ui::role_of(outer), Role::Blockquote);
+  EXPECT_EQ(ui::role_of(inner), Role::Blockquote);
+
+  // Outer blockquote: 2px left border, 16px left padding, 16px vertical spacing on row wrapper.
+  EXPECT(fabsf(outer->style->layout.border[ui::SideLeft] - 2.0f) < 0.01f);
+  EXPECT(fabsf(outer->style->layout.padding[ui::SideLeft].px - 16.0f) < 0.1f);
+  Element* outer_row = outer->parent;
+  REQUIRE(outer_row && outer_row->style);
+  EXPECT(fabsf(outer_row->style->layout.padding[ui::SideTop].px - 16.0f) < 0.1f);
+  EXPECT(fabsf(outer_row->style->layout.padding[ui::SideBottom].px - 16.0f) < 0.1f);
+
+  // Nested blockquote: stacked 2px left border, 16px left padding, 16px vertical margin (my-4),
+  // shifted right by outer border (2px) + outer padding (16px) = 18px.
+  EXPECT(fabsf(inner->style->layout.border[ui::SideLeft] - 2.0f) < 0.01f);
+  EXPECT(fabsf(inner->style->layout.padding[ui::SideLeft].px - 16.0f) < 0.1f);
+  EXPECT(fabsf(inner->style->layout.margin[ui::SideTop].px - 16.0f) < 0.1f);
+  EXPECT(fabsf(inner->style->layout.margin[ui::SideBottom].px - 16.0f) < 0.1f);
+  const Rect outer_box = ui::element_box(outer, &f.s.doc).border;
+  const Rect inner_box = ui::element_box(inner, &f.s.doc).border;
+  EXPECT(fabsf((inner_box.x0 - outer_box.x0) - 18.0f) < 0.5f);
+
+  // Quoted paragraphs inherit text-muted-foreground (distinct from plain body text-foreground/90).
+  Element* plain_p = f.s.get_by_text("Plain body");
+  Element* outer_p = f.s.get_by_text("Outer quote");
+  Element* inner_p = f.s.get_by_text("Inner quote");
+  REQUIRE(plain_p && outer_p && inner_p);
+  REQUIRE(plain_p->style && outer_p->style && inner_p->style);
+  EXPECT(outer_p->style->text.color == outer->style->text.color);
+  EXPECT(inner_p->style->text.color == inner->style->text.color);
+  EXPECT(!(outer_p->style->text.color == plain_p->style->text.color));
+
+  // Caret and pointer hit-testing inside the nested blockquote preserve exact indented geometry.
+  const Rect inner_p_box = ui::element_box(inner_p, &f.s.doc).border;
+  f.s.click_at({inner_p_box.x0 + 4.0f, (inner_p_box.y0 + inner_p_box.y1) * 0.5f});
+  const i32 head = f.app.ed.state()->selection.head();
+  const model::ResolvedPos rp = model::resolve(f.app.ed.state()->doc.get(), head);
+  EXPECT_EQ(rp.parent()->text_content().str(), "Inner quote");
+  const Rect caret = f.app.ed.coords_at_pos(head);
+  const Rect view_box = ui::element_box(box, &f.s.doc).border;
+  EXPECT(view_box.x0 + caret.x0 >= inner_box.x0 + 17.0f);
+
+  // Dragging across outer -> inner quote selects text cleanly across nested blockquote boundaries.
+  const Rect outer_p_box = ui::element_box(outer_p, &f.s.doc).border;
+  const V2 start_pt{outer_p_box.x0 + 2.0f, (outer_p_box.y0 + outer_p_box.y1) * 0.5f};
+  const V2 end_pt{inner_p_box.x0 + 60.0f, (inner_p_box.y0 + inner_p_box.y1) * 0.5f};
+  f.s.drag_at(start_pt, {end_pt.x - start_pt.x, end_pt.y - start_pt.y});
+  EXPECT(!f.app.ed.state()->selection.empty());
+  EXPECT(f.app.ed.state()->selection.to() > f.app.ed.state()->selection.from() + 10);
+}
 }  // namespace iw::test_editor_app
