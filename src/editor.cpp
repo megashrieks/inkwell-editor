@@ -472,6 +472,12 @@ int main(int argc, char** argv) {
     return path.len() > 0 && !media_is_unc(path) && pf::reveal_path(path);
   };
   app->host.copy_text = [](Str text) { return pf::clipboard_write(pf::TransferData{.text = text}); };
+  app->host.clipboard_write = [](const pf::TransferData& data) { return pf::clipboard_write(data); };
+  app->host.clipboard_read = [](Arena& a, u32 formats, Slice<const Str> custom, pf::TransferData* out) {
+    return pf::clipboard_read(a, out, (u8)formats, custom);
+  };
+  app->host.clipboard_formats = [] { return pf::clipboard_formats(); };
+  app->host.clipboard_has = [](Str mime) { return pf::clipboard_has(mime); };
   if (settings_file.len()) {
     app->settings_file = move(settings_file);
     app->host.save_settings = [app](const EditorSettings& s) { settings_save(app->settings_file.str(), s); };
