@@ -997,8 +997,8 @@ TEST(editor_app_menu_items) {
   {
     MenuDoc d;
     d.type("/");
-    EXPECT_EQ(d.items().str(), "Table|Divider|Toggle|Callout|Heading 1|Heading 2|Heading 3|Bulleted list|Numbered list|Task "
-                               "list|Quote|Code block");
+    EXPECT_EQ(d.items().str(), "Table|Divider|Toggle|Callout|Warning callout|Tip callout|Danger callout|Note callout|"
+                               "Heading 1|Heading 2|Heading 3|Bulleted list|Numbered list|Task list|Quote|Code block");
   }
   {
     MenuDoc d(false);
@@ -1123,7 +1123,7 @@ TEST(editor_app_menu_slash) {
   f.s.key(Key::Down);
   EXPECT(starts_with(menu_rows(f.s).str(), "Table|[Divider]|Toggle|"));
   type_text(f.s, "t");
-  EXPECT_EQ(menu_rows(f.s).str(), "[Table]|Toggle|Heading 1|Task list");
+  EXPECT_EQ(menu_rows(f.s).str(), "[Table]|Toggle|Tip callout|Heading 1|Task list");
   type_text(f.s, "a");
   EXPECT_EQ(menu_rows(f.s).str(), "[Table]|Task list");
   f.s.key(Key::Down);
@@ -2976,7 +2976,7 @@ TEST(editor_app_screenshot_routes) {
       const String rows = menu_rows(s);
       u32 bars = 0;
       for (usize i = 0; i < rows.len(); ++i) bars += rows.str()[i] == '|';
-      EXPECTF(starts_with(rows.str(), "[Table]|") && bars == 11, "%s", rows.c_str());
+      EXPECTF(starts_with(rows.str(), "[Table]|") && bars == 15, "%s", rows.c_str());
     } else if (name == "link") {
       REQUIRE(link_field(s));
       EXPECT(link_field(s)->text == Str("example.com"));
@@ -4850,5 +4850,186 @@ TEST(editor_app_blockquote_styling_and_nested_geometry) {
   f.s.drag_at(start_pt, {end_pt.x - start_pt.x, end_pt.y - start_pt.y});
   EXPECT(!f.app.ed.state()->selection.empty());
   EXPECT(f.app.ed.state()->selection.to() > f.app.ed.state()->selection.from() + 10);
+}
+
+static Element* first_with_slot(Element* root, Str slot) {
+  if (!root) return nullptr;
+  if (const ui::Attr* a = ui::find_attr(root, "data-slot"))
+    if (a->value == slot) return root;
+  for (Element* c = root->first; c; c = c->next)
+    if (Element* hit = first_with_slot(c, slot)) return hit;
+  return nullptr;
+}
+
+static void collect_with_slot(Element* root, Str slot, Array<Element*>& out) {
+  if (!root) return;
+  if (const ui::Attr* a = ui::find_attr(root, "data-slot"))
+    if (a->value == slot) out.push(root);
+  for (Element* c = root->first; c; c = c->next) collect_with_slot(c, slot, out);
+}
+
+// Callout cards render the dashed-border card spec with 2px solid variant left accent bars,
+// size-5 icons, sharp corners, and distinct heading vs muted body styling.
+TEST(editor_app_callout_variants_and_card_styling) {
+  ArenaScope scope(scratch());
+  TempDir dir("edcallout");
+  const Str path = dir.at("callouts.md");
+  REQUIRE(write_file(path,
+                     "> [!info]\n"
+                     "> ### Info title\n"
+                     "> Info body text\n"
+                     "\n"
+                     "> [!warning]\n"
+                     "> Warning body\n"
+                     "\n"
+                     "> [!tip]\n"
+                     "> Tip body\n"
+                     "\n"
+                     "> [!danger]\n"
+                     "> Danger body\n"
+                     "\n"
+                     "> [!note]\n"
+                     "> Note body\n"));
+  Fixture f(path);
+
+  Element* box = f.s.get_by_role(Role::Textbox, "Document");
+  EXPECT_EQ(f.s.within(box).get_all_by_role(Role::Note).len, 5u);
+  Array<Element*> cards;
+  collect_with_slot(box, "callout", cards);
+  REQUIRE_EQ(cards.len, 5u);
+
+  const Str want_variants[] = {"info", "warning", "success", "error", "note"};
+  const Color want_accents[] = {rgb(0x3B82F6), rgb(0xF59E0B), rgb(0x10B981), rgb(0xEF4444), rgb(0x3B82F6)};
+  for (u32 i = 0; i < 5u; ++i) {
+    Element* card = cards[i];
+    REQUIRE(card && card->style);
+    const ui::Attr* var = ui::find_attr(card, "data-variant");
+    REQUIRE(var);
+    EXPECT_EQ(var->value, want_variants[i]);
+    EXPECT_EQ(card->style->radius[0], 0.0f);
+    EXPECT_EQ(card->style->border_style, ui::LineStyle::Dashed);
+    EXPECT(fabsf(card->style->layout.border[ui::SideTop] - 1.0f) < 0.1f);
+    EXPECT(fabsf(card->style->layout.padding[ui::SideTop].px - 16.0f) < 0.1f);
+    EXPECT(card->style->background.a > 0);
+    EXPECT(card->style->shadows != nullptr);
+
+    Element* accent = first_with_slot(card, "callout-accent");
+    REQUIRE(accent && accent->style);
+    EXPECT(accent->style->background == want_accents[i]);
+    const Rect abox = ui::element_box(accent, &f.s.doc).border;
+    EXPECT(fabsf((abox.x1 - abox.x0) - 2.0f) < 0.1f);
+
+    Element* switcher = first_with_slot(card, "callout-variant");
+    REQUIRE(switcher);
+    const Rect sbox = ui::element_box(switcher, &f.s.doc).border;
+    EXPECT(fabsf((sbox.x1 - sbox.x0) - 20.0f) < 0.5f);
+    EXPECT(fabsf((sbox.y1 - sbox.y0) - 20.0f) < 0.5f);
+    EXPECT(first_with_slot(card, "callout-unwrap") != nullptr);
+  }
+
+  // Distinct heading vs body typography inside a callout.
+  Element* title_el = f.s.get_by_text("Info title");
+  Element* body_el = f.s.get_by_text("Info body text");
+  REQUIRE(title_el && body_el && title_el->style && body_el->style);
+  EXPECT_EQ(title_el->style->text.size, 14.0f);
+  EXPECT(title_el->style->text.weight >= 600);
+  EXPECT_EQ(body_el->style->text.size, 14.0f);
+  EXPECT_EQ(body_el->style->text.weight, 400);
+  EXPECT(!(title_el->style->text.color == body_el->style->text.color));
+}
+
+// Callout variant switcher cycles variants with undo, unwrap removes the callout even when the
+// caret is outside it, and slash insert variants (/callout, /warning, /tip, /danger, /note)
+// round-trip cleanly through Markdown save/load.
+TEST(editor_app_callout_switch_unwrap_and_slash_roundtrip) {
+  ArenaScope scope(scratch());
+  TempDir dir("edcallout2");
+  const Str path = dir.at("edit.md");
+  REQUIRE(write_file(path, "> [!info]\n> First note\n\nOutside paragraph\n"));
+  {
+    Fixture f(path);
+
+    Element* box = f.s.get_by_role(Role::Textbox, "Document");
+    Element* card = first_with_slot(box, "callout");
+    REQUIRE(card);
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->attr("variant").str(), "info");
+
+    // Click variant switcher cycles info -> warning -> success -> error -> note -> info.
+    const Str cycle[] = {"warning", "success", "error", "note", "info"};
+    for (Str want : cycle) {
+      Element* btn = first_with_slot(box, "callout-variant");
+      REQUIRE(btn);
+      f.s.click(btn);
+      EXPECT_EQ(f.app.ed.state()->doc->child(0)->attr("variant").str(), want);
+    }
+    // Undo restores the previous variant immediately without losing editor focus.
+    f.s.key(Key::Z, kMod);
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->attr("variant").str(), "note");
+
+    // Move caret outside the callout, then click Unwrap; callout lifts to plain paragraph and undoes.
+    Element* outside = f.s.get_by_text("Outside paragraph");
+    REQUIRE(outside);
+    const Rect obox = ui::element_box(outside, &f.s.doc).border;
+    f.s.click_at({obox.x0 + 4.0f, (obox.y0 + obox.y1) * 0.5f});
+    Element* unwrap_btn = first_with_slot(box, "callout-unwrap");
+    REQUIRE(unwrap_btn);
+    f.s.click(unwrap_btn);
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->type->name, "paragraph");
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "First note");
+    f.s.key(Key::Z, kMod);
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->type->name, "callout");
+  }
+
+  // Slash insert variants (/callout, /warning, /tip, /danger, /note) and Markdown round-trip.
+  const Str slash_path = dir.at("slash.md");
+  REQUIRE(write_file(slash_path, ""));
+  struct SlashCase {
+    Str query;
+    Str want_variant;
+    Str body;
+  };
+  const SlashCase cases[] = {
+      {"/callout", "info", "Alpha"},
+      {"/warning", "warning", "Beta"},
+      {"/tip", "success", "Gamma"},
+      {"/danger", "error", "Delta"},
+      {"/note", "note", "Epsilon"},
+  };
+  {
+    Fixture sfix(slash_path);
+    for (u32 i = 0; i < IW_COUNT(cases); ++i) {
+      type_text(sfix.s, cases[i].query);
+      sfix.s.key(Key::Enter);
+      type_text(sfix.s, cases[i].body);
+      const model::Node* node = sfix.app.ed.state()->doc->child((i32)i);
+      REQUIRE_EQ(node->type->name, "callout");
+      EXPECT_EQ(node->attr("variant").str(), cases[i].want_variant);
+      if (i + 1 < IW_COUNT(cases)) {
+        // Exit callout into a new top-level paragraph for the next slash command.
+        sfix.s.key(Key::Enter);
+        sfix.s.key(Key::Enter);
+      }
+    }
+    sfix.s.key(Key::S, kMod);
+    REQUIRE(sfix.saved());
+  }
+  String saved;
+  REQUIRE(read_file(slash_path, &saved));
+  EXPECT(find(saved.str(), "> [!info]") >= 0);
+  EXPECT(find(saved.str(), "> [!warning]") >= 0);
+  EXPECT(find(saved.str(), "> [!success]") >= 0);
+  EXPECT(find(saved.str(), "> [!error]") >= 0);
+  EXPECT(find(saved.str(), "> [!note]") >= 0);
+
+  {
+    Fixture reloaded(slash_path);
+    REQUIRE_EQ(reloaded.app.ed.state()->doc->child_count(), 5);
+    for (u32 i = 0; i < IW_COUNT(cases); ++i) {
+      const model::Node* node = reloaded.app.ed.state()->doc->child((i32)i);
+      EXPECT_EQ(node->type->name, "callout");
+      EXPECT_EQ(node->attr("variant").str(), cases[i].want_variant);
+      EXPECT_EQ(node->text_content().str(), cases[i].body);
+    }
+  }
 }
 }  // namespace iw::test_editor_app
