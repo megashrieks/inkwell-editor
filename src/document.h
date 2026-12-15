@@ -167,6 +167,7 @@ struct App {
   fs::Listing* pages_listing = nullptr;
   // Persisted settings and in-app theme switcher dialog (theme_dialog.h).
   EditorSettings settings = settings_default();
+  String settings_file;
   bool theme_open = false;
   bool theme_cancel_keyboard = false;
   ui::StateHandle<u32> theme_tick;
@@ -202,7 +203,6 @@ struct App {
   bool loading = false;
   u64 gen = 0;  // the read in flight; a newer one drops older results
   String load_target;
-  bool load_from_recent = false;
   OpenTimes opened;
   u32 saving = 0;
   u32 exporting = 0;
@@ -237,7 +237,7 @@ struct App {
   Then ask = Then::None;         // the unsaved changes dialog is open, for this
   Then after_save = Then::None;  // the dialog's Save: then this
   String pending_open_path;      // Then::OpenPath target (recent file or dropped file)
-  bool pending_open_recent = false;
+  bool file_drag = false;        // an OS file drag is currently over the window
   bool dialog = false;           // a file dialog is open
   bool leaving = false;          // the window closes
   bool stopped = false;
@@ -466,10 +466,7 @@ inline void clear_recent_files(App* app) {
   bump(app);
 }
 
-inline void clear_pending_open(App* app) {
-  app->pending_open_path.clear();
-  app->pending_open_recent = false;
-}
+inline void clear_pending_open(App* app) { app->pending_open_path.clear(); }
 
 // ---------------------------------------------------------------------------------------------
 // The file plugin: the file commands (fileNew, fileOpen, fileSave, fileSaveAs, for the menus and
@@ -594,9 +591,9 @@ inline bool find_on_hit(const App* app, const model::EditorState& state) {
          sel.to() == app->find_hit.to;
 }
 
-// Top-level block range [first, last) intersecting the document viewport (padded by overscan
-// blocks on each side). Binary searches block_top in O(log N).
-inline void find_visible_blocks(const App* app, const model::Node* doc, u32 overscan, u32* first, u32* last) {
+// Top-level block range [first, last) intersecting the document viewport padded by overscan_px
+// pixels above and below. Binary searches block_top in O(log N).
+inline void find_visible_blocks(const App* app, const model::Node* doc, f32 overscan_px, u32* first, u32* last) {
   const u32 total = doc ? (u32)doc->child_count() : 0;
   *first = 0;
   *last = 0;
@@ -604,15 +601,16 @@ inline void find_visible_blocks(const App* app, const model::Node* doc, u32 over
   const f32 scroll_y = app->ed.scroll_offset();
   ui::Element* col = app->column.get();
   const f32 view_h = col && col->rect.h() > 0.0f ? col->rect.h() : 900.0f;
-  const f32 bottom_y = scroll_y + view_h;
-  // First block whose top is > scroll_y (then step back 1 so the block straddling scroll_y is included).
+  const f32 top_y = max(0.0f, scroll_y - overscan_px);
+  const f32 bottom_y = scroll_y + view_h + overscan_px;
+  // First block whose top is > top_y (then step back 1 so the block straddling top_y is included).
   u32 lo = 0, hi = total;
   while (lo < hi) {
     const u32 mid = lo + (hi - lo) / 2;
-    if (app->ed.block_top(mid) <= scroll_y) lo = mid + 1;
+    if (app->ed.block_top(mid) <= top_y) lo = mid + 1;
     else hi = mid;
   }
-  u32 start = lo ? lo - 1 : 0;
+  const u32 start = lo ? lo - 1 : 0;
   // First block whose top is >= bottom_y.
   lo = start;
   hi = total;
@@ -621,11 +619,8 @@ inline void find_visible_blocks(const App* app, const model::Node* doc, u32 over
     if (app->ed.block_top(mid) < bottom_y) lo = mid + 1;
     else hi = mid;
   }
-  u32 end = lo;
-  start = start > overscan ? start - overscan : 0;
-  end = end + overscan < total ? end + overscan : total;
   *first = start;
-  *last = end;
+  *last = lo;
 }
 
 inline model::RcRef find_field_init(const model::Plugin* plugin, const model::StateInit& config, const model::EditorState&) {
@@ -635,14 +630,13 @@ inline model::RcRef find_field_init(const model::Plugin* plugin, const model::St
 }
 
 inline model::RcRef find_field_apply(const model::Plugin* plugin, const model::Transaction& tr, const model::RcObject* value,
-                                     const model::EditorState& prev, const model::EditorState& next) {
+                                     const model::EditorState&, const model::EditorState& next) {
   App* app = (App*)plugin->spec.data;
   bool touched_match = false;
   model::RcRef out = finds_next(value, tr, app->find_runs, app->find_text, &app->find_work, &touched_match);
   const bool hit_changed = app->find_open && find_on_hit(app, next) != app->find_shown_on;
   if (out.get() != value || hit_changed) find_bump(app);
-  if (out.get() != value || hit_changed || touched_match ||
-      (app->find_open && app->find_needle.len() && tr.doc_changed() && tr.doc->child_count() != prev.doc->child_count()))
+  if (out.get() != value || hit_changed || touched_match || (app->find_open && app->find_needle.len() && tr.doc_changed()))
     find_hl_bump(app);
   return out;
 }
@@ -680,7 +674,7 @@ inline void find_deco_changed(const model::EditorState& before, const model::Edi
   if (qa == qb && oa == ob) return;
   App* app = (App*)data;
   u32 first = 0, last = 0;
-  find_visible_blocks(app, after.doc.get(), 8, &first, &last);
+  find_visible_blocks(app, after.doc.get(), 512.0f, &first, &last);
   each_textblock_in(after.doc.get(), first, last, [&](const model::Node* block, i32 pos, u32) {
     bool hit = false;
     if (qa.len()) hit = textblock_matches(block, qa, app->find_deco_text, oa) > 0;
@@ -773,10 +767,10 @@ inline void find_replace_one(App* app) {
   tr.set_meta_obj(&kFindKey, finds_make(app->find_needle.str(), n, app->find_opts));
   if (next_hit.number) tr.set_selection(model::text_selection(tr.doc.get(), next_hit.from, next_hit.to));
   else tr.set_selection(model::text_selection(tr.doc.get(), after_pos));
+  if (!app->ed.dispatch(tr)) return;
   app->find_hit = next_hit;
-  app->find_doc = tr.doc;
-  app->ed.dispatch(tr);
   if (const model::StateRef after = app->ed.state()) app->find_doc = after->doc;
+  else app->find_doc = {};
   if (next_hit.number) app->ed.scroll_to_block(next_hit.block, ui::ScrollAlign::Nearest);
   find_bump(app);
   find_hl_bump(app);
@@ -806,9 +800,14 @@ inline void find_replace_all(App* app) {
                           &app->find_work, app->find_opts);
   tr.set_meta_obj(&kFindKey, finds_make(app->find_needle.str(), n, app->find_opts));
   tr.set_selection(model::text_selection(tr.doc.get(), after_first));
+  if (!app->ed.dispatch(tr)) return;
   app->find_hit = FindHit();
   app->find_doc = {};
-  app->ed.dispatch(tr);
+  if (const model::StateRef after = app->ed.state()) {
+    model::Transaction close_after = after->tr();
+    model::close_history(close_after);
+    app->ed.dispatch(close_after);
+  }
   find_bump(app);
   find_hl_bump(app);
 }
@@ -1234,6 +1233,16 @@ inline void reset_file(App* app) {
   app->rewrite_ok = false;
 }
 
+// Discards in-flight external-change checks and sibling page listings when switching files.
+inline void reset_file_switch(App* app) {
+  ++app->check_gen;
+  app->checking = false;
+  app->recheck = false;
+  app->reload_next = false;
+  pages_stop(app);
+  app->pages.clear();
+}
+
 // The document of data: the front matter goes to front, and the markdown after it is read into
 // source. "---\ntitle: Notes\n---\n\n# Notes" gives the one heading.
 inline format::Decoded decode_file(const model::EditorState& state, Slice<const u8> data, const Scan& scan, String& front,
@@ -1274,6 +1283,8 @@ inline void install(App* app, Slice<const u8> data) {
   app->opened.decoded = time_ns();
   const model::StateRef state = new_state(app, doc.get());
   app->opened.state = time_ns();
+  app->find_hit = FindHit();
+  app->find_doc = {};
   if (!mounted) {
     app->first = state;
     mark_saved(app, *state);
@@ -1285,6 +1296,7 @@ inline void install(App* app, Slice<const u8> data) {
   outline_bump(app);
   count_bump(app);
   find_bump(app);
+  find_hl_bump(app);
   link_bump(app);
 }
 
@@ -1323,9 +1335,9 @@ inline void loaded_existing(App* app, u64 gen, const fs::FileResult& r) {
   app->opened.read_done = time_ns();
   app->opened.bytes = r.data.len;
   const String target = move(app->load_target);
-  app->load_from_recent = false;
   if (r.error == fs::Error::None) {
     stop_watch(app);
+    reset_file_switch(app);
     app->path.clear();
     app->path.append(target.str());
     ++app->name_rev;
@@ -1354,12 +1366,11 @@ inline void loaded_existing(App* app, u64 gen, const fs::FileResult& r) {
 }
 
 // Reads an existing file into the document without disturbing the current document on failure.
-inline void load_existing(App* app, Str path, bool from_recent) {
+inline void load_existing(App* app, Str path) {
   if (!path.len() || app->stopped) return;
   app->loading = true;
   app->load_target.clear();
   app->load_target.append(path);
-  app->load_from_recent = from_recent;
   app->opened = {.read = time_ns()};
   const u64 gen = ++app->gen;
   fs::read_file(app->load_target.str(), [app, gen](const fs::FileResult& r) { loaded_existing(app, gen, r); });
@@ -1461,8 +1472,15 @@ inline void reload(App* app, const fs::FileResult& r) {
 }
 
 inline void checked(App* app, u64 gen, const fs::FileResult& r) {
+  if (gen != app->check_gen) {
+    if (!app->stopped && app->recheck && !app->checking && !app->loading && !app->saving) {
+      app->recheck = false;
+      check(app);
+    }
+    return;
+  }
   app->checking = false;
-  if (gen != app->check_gen || app->stopped) return;
+  if (app->stopped) return;
   if (app->loading || app->saving) {
     app->recheck = true;
     return;
@@ -1648,6 +1666,7 @@ inline void save_done(App* app, const fs::FileResult& r) {
   app->status.clear();
   if (r.error == fs::Error::None) {
     if (!(app->pending_path.str() == app->path.str())) {  // Save As: the window follows the file
+      reset_file_switch(app);
       app->path.clear();
       app->path.append(app->pending_path.str());
       ++app->name_rev;
@@ -1712,6 +1731,7 @@ inline void drop_cancel(App* app) {
 
 inline void open_path(App* app, Str path) {
   stop_watch(app);
+  reset_file_switch(app);
   app->path.clear();
   app->path.append(path);
   ++app->name_rev;
@@ -1737,6 +1757,7 @@ inline void new_document(App* app) {
   ++app->gen;  // a read in flight is dropped
   app->loading = false;
   stop_watch(app);
+  reset_file_switch(app);
   app->path.clear();
   ++app->name_rev;
   reset_file(app);
@@ -1755,9 +1776,7 @@ inline void proceed(App* app, Then then) {
     case Then::Open: open_dialog(app); break;
     case Then::OpenPath: {
       const String target = move(app->pending_open_path);
-      const bool from_recent = app->pending_open_recent;
-      app->pending_open_recent = false;
-      if (target.len()) load_existing(app, target.str(), from_recent);
+      if (target.len()) load_existing(app, target.str());
       break;
     }
   }
@@ -1771,22 +1790,22 @@ inline void request(App* app, Then then) {
 }
 
 inline bool file_busy(const App* app) {
-  return app->loading || app->saving || app->leaving || app->stopped || app->dialog || app->ask != Then::None || app->drop_open;
+  return app->loading || app->saving || app->leaving || app->stopped || app->dialog || app->ask != Then::None ||
+         app->drop_open || app->theme_open;
 }
 
 // Opens an existing path (from Recent Files or drag-and-drop), asking first when dirty.
-inline void request_open_path(App* app, Str path, bool from_recent = false) {
+inline void request_open_path(App* app, Str path) {
   if (!path.len() || file_busy(app)) return;
   app->pending_open_path.clear();
   app->pending_open_path.append(path);
-  app->pending_open_recent = from_recent;
   request(app, Then::OpenPath);
 }
 
 inline void open_recent(App* app, usize index) {
   if (index >= app->settings.recent.len) return;
   const String target = app->settings.recent[index].clone();
-  request_open_path(app, target.str(), true);
+  request_open_path(app, target.str());
 }
 
 // Opens the first supported Markdown or text file from a drop payload, prompting if dirty.
@@ -1794,7 +1813,7 @@ inline bool handle_file_drop(App* app, Slice<const Str> files) {
   if (file_busy(app)) return false;
   for (const Str& path : files) {
     if (is_supported_drop_file(path)) {
-      request_open_path(app, path, false);
+      request_open_path(app, path);
       return true;
     }
   }
@@ -1808,19 +1827,32 @@ inline bool handle_file_drop(App* app, Slice<const Str> files) {
   return false;
 }
 
-// Routes native window drag-and-drop events. Returns true when handled.
+// Routes native window file drag-and-drop events. Returns false for non-file drags so text or
+// internal drags continue through the UI runtime untouched.
 inline bool handle_drop_event(App* app, const pf::Event& e, pf::DropEffect* out_effect = nullptr) {
   if (e.kind == pf::EventKind::DragEnter || e.kind == pf::EventKind::DragOver) {
-    const bool ok = (e.formats & pf::FormatFiles) != 0 && !file_busy(app);
+    if ((e.formats & pf::FormatFiles) == 0) return false;
+    app->file_drag = true;
+    const bool ok = !file_busy(app);
     if (out_effect) *out_effect = ok ? pf::DropCopy : pf::DropNone;
     return true;
   }
   if (e.kind == pf::EventKind::DragLeave) {
+    if (!app->file_drag) return false;
+    app->file_drag = false;
     if (out_effect) *out_effect = pf::DropNone;
     return true;
   }
   if (e.kind == pf::EventKind::Drop) {
-    const bool ok = (e.formats & pf::FormatFiles) != 0 && e.data && handle_file_drop(app, e.data->files);
+    const bool has_files = (e.formats & pf::FormatFiles) != 0;
+    const bool was_file_drag = app->file_drag;
+    app->file_drag = false;
+    if (!has_files) {
+      if (!was_file_drag) return false;
+      if (out_effect) *out_effect = pf::DropNone;
+      return true;
+    }
+    const bool ok = e.data && handle_file_drop(app, e.data->files);
     if (out_effect) *out_effect = ok ? pf::DropCopy : pf::DropNone;
     return true;
   }
@@ -1883,6 +1915,10 @@ inline void export_html_dialog(App* app) {
 inline bool request_close(App* app) {
   if (app->leaving || app->stopped) return true;
   if (app->dialog || app->ask != Then::None || app->drop_open || app->exporting) return false;
+  if (app->theme_open) {
+    theme_close(app, false);
+    return false;
+  }
   if (app->saving) {
     app->after_save = Then::Close;
     return false;
@@ -1919,7 +1955,9 @@ inline bool file_command(const model::Command& self, const model::EditorState&, 
                          model::ViewLike*) {
   App* app = (App*)self.p;
   const FileAct act = (FileAct)self.a;
-  if (app->loading || app->leaving || app->stopped || app->dialog || app->ask != Then::None || app->drop_open) return false;
+  if (app->loading || app->leaving || app->stopped || app->dialog || app->ask != Then::None || app->drop_open ||
+      app->theme_open)
+    return false;
   if (app->saving && act != FileAct::Save) return false;
   if (!dispatch) return true;
   switch (act) {

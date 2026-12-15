@@ -56,6 +56,7 @@
 #include "ui/components/popover.h"
 #include "ui/components/titlebar.h"
 #include "ui/components/tooltip.h"
+#include "ui/layout.h"
 #include "ui/text_input.h"
 #include "document.h"
 #include "theme_dialog.h"
@@ -780,7 +781,7 @@ inline void compute_find_highlights(App* app, Array<App::FindHighlightRect>* out
   Element* col = app->column.get();
   const f32 col_h = col ? col->rect.h() : 0.0f;
   u32 first = 0, last = 0;
-  find_visible_blocks(app, state->doc.get(), 2, &first, &last);
+  find_visible_blocks(app, state->doc.get(), 64.0f, &first, &last);
   const bool has_active = find_on_hit(app, *state);
   const usize qlen = f->query.len();
   const auto push_if_visible = [&](f32 x0, f32 y0, f32 x1, f32 y1, bool active) {
@@ -793,6 +794,8 @@ inline void compute_find_highlights(App* app, Array<App::FindHighlightRect>* out
   each_textblock_in(state->doc.get(), first, last, [&](const model::Node* block, i32 pos, u32) {
     find_text(block, app->find_hl_text, f->opts.match_case);
     const Str text = app->find_hl_text.str();
+    Rect r_block{};
+    bool has_block_left = false;
     each_match(
         text, f->query.str(),
         [&](usize i) {
@@ -810,6 +813,10 @@ inline void compute_find_highlights(App* app, Array<App::FindHighlightRect>* out
             return;
           }
           // Wrapped match spanning multiple visual lines: step by UTF-8 codepoint boundaries.
+          if (!has_block_left) {
+            r_block = app->ed.coords_at_pos(pos + 1);
+            has_block_left = true;
+          }
           f32 lx0 = r0.x0, lx1 = r0.x0, ly0 = r0.y0, ly1 = r0.y1;
           for (usize off = i; off < i + qlen;) {
             usize next_off = off + 1;
@@ -824,6 +831,8 @@ inline void compute_find_highlights(App* app, Array<App::FindHighlightRect>* out
                 const Rect rs = app->ed.coords_at_pos(pos + 1 + (i32)off);
                 if (rs.y1 > rs.y0 && fabsf(rs.y0 - rn.y0) <= 1.0f && rn.x0 >= rs.x0) {
                   lx0 = rs.x0;
+                } else if (r_block.y1 > r_block.y0 && r_block.x0 <= rn.x0) {
+                  lx0 = r_block.x0;
                 } else {
                   lx0 = min(r0.x0, rn.x0);
                 }
@@ -852,7 +861,28 @@ inline Node* FindHighlights(Ui& ui, const FindHighlightsProps& p) {
   app->find_hl_tick = ui.use_state<u32>(0);
   const StateHandle<u32> drawn_rev = ui.use_state<u32>(0);
   const Ref<u32> retried_tick = ui.use_ref<u32>(0);
+  const Ref<Element*> observed_col = ui.use_ref<Element*>(nullptr);
   const u32 tick = app->find_hl_tick.get();
+  ui.use_layout_effect(
+      [app, observed_col] {
+        Element* col = app->column.get();
+        if (observed_col.get() != col) {
+          if (Element* prev = observed_col.get()) layout_observe(prev, nullptr);
+          observed_col.set(col);
+          if (col) {
+            layout_observe(col, [app](Element*) {
+              if (app->find_open && app->find_needle.len()) find_hl_bump(app);
+            });
+          }
+        }
+        return [observed_col] {
+          if (Element* prev = observed_col.get()) {
+            layout_observe(prev, nullptr);
+            observed_col.set(nullptr);
+          }
+        };
+      },
+      app);
   ui.use_layout_effect(
       [app, drawn_rev, retried_tick, tick] {
         Array<App::FindHighlightRect> next;
@@ -1062,7 +1092,14 @@ inline Node* FindBar(Ui& ui, const FindBarProps& p) {
                            "bg-popover p-1 text-popover-foreground shadow-lg"),
            find_row, replace_row)
       ->role("search")
-      ->test_id("editor-find");
+      ->test_id("editor-find")
+      ->on(EventType::KeyDown, [app, doc](Event& e) {
+        if (e.prevented || e.mods || e.key != platform::Key::Escape) return;
+        if (e.target && e.target->text_field() && e.target->text_field()->ime.active) return;
+        e.prevent_default();
+        find_close(app);
+        focus_document(app, doc, true);
+      });
 }
 
 // ---------------------------------------------------------------------------------------------

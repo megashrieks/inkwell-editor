@@ -4120,4 +4120,422 @@ TEST(editor_app_html_export_all_blocks_and_marks) {
   EXPECT(find(written.str(), "data-page-link=\"Roadmap\"") >= 0);
   EXPECT(find(written.str(), "data-unknown") < 0);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Review regression tests (H1-H5, M1-M5, L2, L4)
+
+TEST(editor_app_file_switch_cancels_stale_check) {
+  ArenaScope scope(scratch());
+  TempDir dir("edstalechk");
+  const Str file_a = dir.at("a.md");
+  const Str file_b = dir.at("b.md");
+  REQUIRE(write_file(file_a, "File A body\n"));
+  REQUIRE(write_file(file_b, "File B body\n"));
+
+  Fixture f(file_a);
+  EXPECT_EQ(f.blocks().str(), "File A body");
+
+  // Simulate an in-flight external-change check and cached sibling pages on File A.
+  f.app.pages.push(String("Sibling"));
+  f.app.checking = true;
+  f.app.recheck = true;
+  f.app.reload_next = true;
+  const u64 stale_gen = f.app.check_gen;
+
+  // Switching to File B via Recent/Drop path resets check_gen, flags, and sibling pages.
+  editor_app::load_existing(&f.app, file_b);
+  REQUIRE(f.until([&] { return !f.app.loading; }));
+  EXPECT_EQ(title(f.s).str(), "b.md");
+  EXPECT_EQ(f.blocks().str(), "File B body");
+  EXPECT(f.app.check_gen != stale_gen);
+  EXPECT(!f.app.checking);
+  EXPECT(!f.app.recheck);
+  EXPECT(!f.app.reload_next);
+  EXPECT_EQ(f.app.pages.len, 0u);
+
+  // Late completion of File A's check must NOT overwrite File B or clobber a newer check's state.
+  f.app.checking = true;
+  fs::FileResult late{};
+  late.error = fs::Error::None;
+  const Str a_new = "File A updated on disk\n";
+  late.data = {(const u8*)a_new.ptr, a_new.len()};
+  editor_app::checked(&f.app, stale_gen, late);
+  EXPECT(f.app.checking);
+  EXPECT_EQ(f.blocks().str(), "File B body");
+  EXPECT(f.app.banner == editor_app::Banner::None);
+  f.app.checking = false;
+
+  // new_document() and open_path() also advance check_gen and clear sibling pages/flags.
+  const u64 gen_b = f.app.check_gen;
+  f.app.pages.push(String("Other"));
+  f.app.recheck = true;
+  f.app.reload_next = true;
+  editor_app::new_document(&f.app);
+  EXPECT(f.app.check_gen != gen_b);
+  EXPECT(!f.app.recheck);
+  EXPECT(!f.app.reload_next);
+  EXPECT_EQ(f.app.pages.len, 0u);
+
+  const u64 gen_new = f.app.check_gen;
+  f.app.pages.push(String("Other2"));
+  f.app.recheck = true;
+  editor_app::open_path(&f.app, file_a);
+  REQUIRE(f.until([&] { return !f.app.loading; }));
+  EXPECT(f.app.check_gen != gen_new);
+  EXPECT(!f.app.recheck);
+  EXPECT_EQ(f.app.pages.len, 0u);
+}
+
+TEST(editor_app_find_highlights_resize_switch_wrap_and_overscan) {
+  ArenaScope scope(scratch());
+  TempDir dir("edfindreg");
+  const Str file_a = dir.at("a.md");
+  const Str file_b = dir.at("b.md");
+  REQUIRE(write_file(
+      file_a,
+      "Intro words padding padding padding padding padding alpha beta gamma delta epsilon zeta eta theta iota kappa "
+      "lambda mu nu xi omicron.\n\n"
+      "Second paragraph target.\n"));
+  REQUIRE(write_file(file_b, "Brand new doc target.\n"));
+
+  {
+    Fixture f(file_a);
+    f.s.key(Key::F, kMod);
+    type_text(f.s, "target");
+    EXPECT_EQ(find_count(f.s).str(), "1 of 1");
+    REQUIRE_EQ(f.app.find_hl_rects.len, 1u);
+    const f32 y_before_edit = f.app.find_hl_rects[0].y;
+
+    // Edit above the match without changing doc->child_count() (soft break Shift+Enter) refreshes highlights.
+    f.s.focus(document_box(f.s));
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 6));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    const u32 child_count = f.app.ed.state()->doc->child_count();
+    f.s.key(Key::Enter, platform::ModShift);
+    EXPECT_EQ(f.app.ed.state()->doc->child_count(), child_count);
+    REQUIRE_EQ(f.app.find_hl_rects.len, 1u);
+    EXPECT(f.app.find_hl_rects[0].y > y_before_edit);
+
+    // Resizing the window narrower triggers layout_observe and re-measures highlights.
+    const f32 y_wide = f.app.find_hl_rects[0].y;
+    f.s.resize({360, 600});
+    f.s.act();
+    REQUIRE_EQ(f.app.find_hl_rects.len, 1u);
+    EXPECT(f.app.find_hl_rects[0].y > y_wide);
+
+    // Wrapped multi-line match highlight: starts mid-line, wraps onto the next visual line,
+    // continuation line starts at the block's left content edge with non-zero width on every line.
+    f.s.key(Key::F, kMod);
+    type_text(f.s, "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda");
+    EXPECT_EQ(find_count(f.s).str(), "1 of 1");
+    REQUIRE(f.app.find_hl_rects.len >= 2u);
+    const Rect block_start = f.app.ed.coords_at_pos(1);
+    REQUIRE(block_start.y1 > block_start.y0);
+    for (const auto& r : f.app.find_hl_rects) {
+      EXPECT(r.w > 1.0f && r.h > 1.0f);
+    }
+    EXPECT(fabsf(f.app.find_hl_rects[1].x - block_start.x0) <= 1.5f);
+
+    // Switching documents clears stale find_hit/find_doc and refreshes highlights for the new document.
+    f.s.key(Key::F, kMod);
+    type_text(f.s, "target");
+    REQUIRE_EQ(f.app.find_hl_rects.len, 1u);
+    editor_app::open_path(&f.app, file_b);
+    REQUIRE(f.until([&] { return !f.app.loading; }));
+    EXPECT_EQ(f.app.find_hit.number, 0u);
+    EXPECT(!f.app.find_doc);
+    REQUIRE_EQ(f.app.find_hl_rects.len, 1u);
+    EXPECT(f.app.find_hl_rects[0].y < y_wide);
+  }
+
+  // Pixel overscan in find_deco_changed covers mounted short paragraphs beyond 8 blocks.
+  String many;
+  for (int i = 0; i < 20; ++i) many.appendf("row %d %s\n\n", i, i == 15 ? "needle" : "plain");
+  const Str many_path = dir.at("many.md");
+  REQUIRE(write_file(many_path, many.str()));
+  Fixture fm(many_path);
+  fm.s.resize({960, 260});
+  fm.s.act();
+  fm.s.key(Key::F, kMod);
+  type_text(fm.s, "needle");
+  EXPECT_EQ(find_count(fm.s).str(), "1 of 1");
+  // Scroll back to block 0 so block 15 is below the short viewport (> 8 blocks away) yet inside
+  // the 512 px pixel overscan window.
+  fm.app.ed.scroll_to_block(0);
+  fm.s.act();
+  const model::StateRef with_q = fm.app.ed.state();
+  model::Transaction clear_tr = with_q->tr();
+  clear_tr.set_meta_obj(&editor_app::kFindKey, editor_app::finds_make("", 0));
+  const model::StateRef without_q = with_q->apply(clear_tr);
+  Array<i32> dirty;
+  editor_app::find_deco_changed(*with_q, *without_q, &dirty, &fm.app);
+  const i32 pos15 = without_q->doc->content().offset_at(15) + 1;
+  bool saw_15 = false;
+  for (i32 p : dirty) {
+    if (p == pos15) saw_15 = true;
+  }
+  EXPECT(saw_15);
+}
+
+TEST(editor_app_drop_non_files_and_theme_busy_guards) {
+  Fixture f;
+  // Non-file DragEnter/DragOver/DragLeave/Drop must return false so internal/text drags pass through.
+  platform::Event ev{};
+  ev.formats = platform::FormatText;
+  platform::DropEffect effect = platform::DropCopy;
+  ev.kind = platform::EventKind::DragEnter;
+  EXPECT(!editor_app::handle_drop_event(&f.app, ev, &effect));
+  ev.kind = platform::EventKind::DragOver;
+  EXPECT(!editor_app::handle_drop_event(&f.app, ev, &effect));
+  ev.kind = platform::EventKind::DragLeave;
+  EXPECT(!editor_app::handle_drop_event(&f.app, ev, &effect));
+  ev.kind = platform::EventKind::Drop;
+  EXPECT(!editor_app::handle_drop_event(&f.app, ev, &effect));
+
+  // Active file drag handles DragLeave once, then returns false on subsequent DragLeave.
+  ev.formats = platform::FormatFiles;
+  ev.kind = platform::EventKind::DragEnter;
+  EXPECT(editor_app::handle_drop_event(&f.app, ev, &effect));
+  EXPECT(effect == platform::DropCopy);
+  ev.formats = 0;
+  ev.kind = platform::EventKind::DragLeave;
+  EXPECT(editor_app::handle_drop_event(&f.app, ev, &effect));
+  EXPECT(effect == platform::DropNone);
+  EXPECT(!editor_app::handle_drop_event(&f.app, ev, &effect));
+
+  // Open ThemeDialog: file_busy is true, file drops advertise DropNone, File commands disabled,
+  // and request_close closes ThemeDialog instead of closing the window.
+  f.s.click(f.s.get_by_test_id("editor-theme-button"));
+  REQUIRE(f.app.theme_open);
+  EXPECT(editor_app::file_busy(&f.app));
+  ev.formats = platform::FormatFiles;
+  ev.kind = platform::EventKind::DragOver;
+  EXPECT(editor_app::handle_drop_event(&f.app, ev, &effect));
+  EXPECT(effect == platform::DropNone);
+  {
+    model::Command cmd{};
+    cmd.p = &f.app;
+    cmd.a = (i32)editor_app::FileAct::New;
+    EXPECT(!editor_app::file_command(cmd, *f.app.ed.state(), nullptr, nullptr));
+  }
+  EXPECT(!editor_app::request_close(&f.app));
+  f.s.act();
+  EXPECT(!f.app.theme_open);
+  EXPECT(!editor_app::file_busy(&f.app));
+  EXPECT(editor_app::request_close(&f.app));
+}
+
+TEST(editor_app_html_export_no_vendor_prefix_and_page_link_parse) {
+  Fixture f;
+  f.s.type(document_box(f.s), "hello");
+  String html;
+  editor_app::export_document_html(f.app.ed.state()->doc.get(), "Clean", html);
+  EXPECT(find(html.str(), "font-smoothing") < 0);
+
+  // Plain <span> does not parse into a page_link; only <span data-page-link="..."> does.
+  const model::Schema* schema = f.app.ed.state()->schema();
+  const model::NodeRef parsed =
+      format::parse_html("<p><span>plain</span> <span data-page-link=\"Notes\">Notes</span></p>", schema);
+  REQUIRE(parsed && parsed->child_count() == 1);
+  const model::Node* para = parsed->child(0);
+  u32 page_links = 0;
+  for (i32 i = 0; i < para->child_count(); ++i) {
+    if (para->child(i)->type->name == Str("page_link")) {
+      ++page_links;
+      EXPECT_EQ(para->child(i)->attr("title").str(), Str("Notes"));
+    }
+  }
+  EXPECT_EQ(page_links, 1u);
+}
+
+TEST(editor_app_find_whole_word_unicode_boundaries) {
+  const auto count = [](Str text, Str needle, bool whole_word) {
+    u32 n = 0;
+    editor_app::each_match(text, needle, [&](usize) { ++n; }, whole_word);
+    return n;
+  };
+  // Curly quotes, NBSP, guillemets, em dash, CJK corner brackets, and inline-leaf sentinel (0x01)
+  // are all non-word boundaries around "cat".
+  EXPECT_EQ(count("\xE2\x80\x9C" "cat\xE2\x80\x9D", "cat", true), 1u);
+  EXPECT_EQ(count("\xC2\xA0" "cat\xC2\xA0", "cat", true), 1u);
+  EXPECT_EQ(count("\xC2\xAB" "cat\xC2\xBB", "cat", true), 1u);
+  EXPECT_EQ(count("foo\xE2\x80\x94" "cat\xE2\x80\x94" "bar", "cat", true), 1u);
+  EXPECT_EQ(count("\xE3\x80\x8C" "cat\xE3\x80\x8D", "cat", true), 1u);
+  EXPECT_EQ(count("\x01" "cat\x01", "cat", true), 1u);
+
+  // Adjacent Unicode letters (e-acute U+00E9) remain word characters and block Whole Word matches.
+  EXPECT_EQ(count("\xC3\xA9" "cat", "cat", true), 0u);
+  EXPECT_EQ(count("cat\xC3\xA9", "cat", true), 0u);
+  EXPECT_EQ(count("cat\xC3\xA9", "cat", false), 1u);
+}
+
+TEST(editor_app_settings_bom_control_rejection_and_atomic_save) {
+  ArenaScope scope(scratch());
+  TempDir dir("edsetreg");
+  const Str path = dir.at("settings.txt");
+
+  // UTF-8 BOM prefix is stripped; %00 and ASCII control bytes in encoded values are rejected.
+  const Str raw =
+      "\xEF\xBB\xBF"
+      "theme=blue\n"
+      "mode=dark\n"
+      "recent=C:/bad%00path.md\n"
+      "recent=C:/bad%0Aline.md\n"
+      "recent=C:/bad%1Fctrl.md\n"
+      "recent=C:/bad%7Fdel.md\n"
+      "recent=C:/valid%20notes.md\n";
+  editor_app::EditorSettings parsed;
+  editor_app::settings_parse(raw, &parsed);
+  REQUIRE(parsed.theme != nullptr);
+  EXPECT_EQ(cstr(parsed.theme->id), Str("blue"));
+  EXPECT(parsed.mode == ui::ThemeMode::Dark);
+  REQUIRE_EQ(parsed.recent.len, 1u);
+  EXPECT(ends_with(parsed.recent[0].str(), "valid notes.md"));
+
+  // Atomic overwrite leaves no leftover .tmp files in the settings directory.
+  REQUIRE(editor_app::settings_save(path, parsed));
+  parsed.mode = ui::ThemeMode::Light;
+  REQUIRE(editor_app::settings_save(path, parsed));
+  editor_app::EditorSettings reloaded;
+  REQUIRE(editor_app::settings_load(path, &reloaded));
+  EXPECT(reloaded.mode == ui::ThemeMode::Light);
+  {
+    Fixture f;
+    bool done = false;
+    u32 entry_count = 0;
+    fs::Listing* listing = fs::list({.path = dir.path.str(),
+                                     .details = false,
+                                     .on_done =
+                                         [&](fs::Listing* l, const fs::ListResult&) {
+                                           entry_count = (u32)fs::list_sorted(l).len;
+                                           fs::list_close(l);
+                                           done = true;
+                                         },
+                                     .sorted = true});
+    REQUIRE(listing != nullptr);
+    REQUIRE(f.until([&] { return done; }));
+    EXPECT_EQ(entry_count, 1u);
+  }
+
+#if IW_OS_WINDOWS
+  // Case-variant of recent[0] is treated as the same path on Windows.
+  editor_app::EditorSettings win_s = editor_app::settings_default();
+  EXPECT(editor_app::settings_add_recent(&win_s, "C:\\Docs\\Notes.md"));
+  EXPECT(!editor_app::settings_add_recent(&win_s, "c:\\docs\\notes.md"));
+  EXPECT_EQ(win_s.recent.len, 1u);
+#endif
+}
+
+TEST(editor_app_find_replace_refused_dispatch_undo_boundary_and_escape) {
+  ArenaScope scope(scratch());
+  TempDir dir("edfindm4l2");
+  const Str path = dir.at("doc.md");
+  REQUIRE(write_file(path, "foo bar foo baz\n"));
+
+  // M4: when dispatch(tr) is refused by a plugin filter, find_replace_one leaves find_hit/find_doc intact.
+  {
+    Fixture f(path);
+    f.s.key(Key::H, kMod);
+    type_text(f.s, "foo");
+    EXPECT_EQ(find_count(f.s).str(), "1 of 2");
+    const editor_app::FindHit hit_before = f.app.find_hit;
+    const model::NodeRef doc_before = f.app.find_doc;
+    {
+      const model::StateRef st = f.app.ed.state();
+      Array<model::PluginRef> plugins;
+      for (const model::PluginRef& p : st->config->plugins) plugins.push(p);
+      model::PluginSpec reject{};
+      reject.name = "test-reject-edits";
+      reject.filter_transaction = [](const model::Plugin*, const model::Transaction& tr, const model::EditorState&) {
+        return !tr.doc_changed();
+      };
+      plugins.push(model::plugin_create(reject));
+      f.app.ed.set_state(st->reconfigure(plugins.slice()));
+      f.s.act();
+    }
+    editor_app::find_set_replace(&f.app, "qux");
+    editor_app::find_replace_one(&f.app);
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "foo bar foo baz");
+    EXPECT_EQ(f.app.find_hit.from, hit_before.from);
+    EXPECT_EQ(f.app.find_hit.to, hit_before.to);
+    EXPECT_EQ(f.app.find_hit.number, hit_before.number);
+    EXPECT(f.app.find_doc.get() == doc_before.get());
+  }
+
+  // L2: typing immediately after Replace All starts a separate undo step.
+  Fixture f2(path);
+  f2.s.key(Key::H, kMod);
+  type_text(f2.s, "foo");
+  f2.s.key(Key::H, kMod);
+  type_text(f2.s, "qux");
+  f2.s.click(f2.s.get_by_test_id("editor-replace-all"));
+  EXPECT_EQ(f2.app.ed.state()->doc->child(0)->text_content().str(), "qux bar qux baz");
+  f2.s.focus(document_box(f2.s));
+  type_text(f2.s, "XYZ");
+  EXPECT_EQ(f2.app.ed.state()->doc->child(0)->text_content().str(), "quxXYZ bar qux baz");
+  // First Mod+Z undoes only "XYZ", keeping Replace All intact.
+  f2.s.key(Key::Z, kMod);
+  EXPECT_EQ(f2.app.ed.state()->doc->child(0)->text_content().str(), "qux bar qux baz");
+  // Second Mod+Z undoes Replace All cleanly.
+  f2.s.key(Key::Z, kMod);
+  EXPECT_EQ(f2.app.ed.state()->doc->child(0)->text_content().str(), "foo bar foo baz");
+
+  // L4: Escape while focus is on a FindBar toggle button closes FindBar and focuses the document.
+  f2.s.focus(f2.s.get_by_test_id("editor-find-case"));
+  f2.s.key(Key::Escape);
+  EXPECT(f2.s.query_by_test_id("editor-find") == nullptr);
+  EXPECT(f2.s.doc.focus == document_box(f2.s));
+}
+
+TEST(editor_app_theme_dialog_zero_match_filter_reverts_preview) {
+  Fixture f;
+  u32 saves = 0;
+  editor_app::EditorSettings persisted;
+  f.app.host.save_settings = [&](const editor_app::EditorSettings& st) {
+    ++saves;
+    persisted = st;
+  };
+  const ui::ThemeRow* initial = &f.s.rt.theme.row();
+  const ui::ThemeMode initial_mode = f.s.rt.theme.mode();
+
+  f.s.click(f.s.get_by_test_id("editor-theme-button"));
+  Element* search = f.s.get_by_test_id("editor-theme-search");
+  REQUIRE(search);
+
+  // Arrow down previews a different theme.
+  f.s.key(Key::Down);
+  const ui::ThemeRow* previewed = &f.s.rt.theme.row();
+  REQUIRE(previewed != initial);
+
+  // Filter to 0 matches: live preview reverts to committed theme and Apply is disabled.
+  type_text(f.s, "zzzznotatheme");
+  EXPECT(&f.s.rt.theme.row() == initial);
+  Element* apply_btn = f.s.get_by_test_id("editor-theme-apply");
+  REQUIRE(apply_btn);
+  EXPECT(ui::testing::is_disabled(apply_btn));
+  f.s.key(Key::Enter);
+  EXPECT(f.s.query_by_test_id("editor-theme-dialog") != nullptr);
+  EXPECT_EQ(saves, 0u);
+
+  // Changing mode while filter has 0 matches enables Apply and commits initial theme + new mode,
+  // never the hidden previously previewed theme.
+  Element* dialog = f.s.get_by_test_id("editor-theme-dialog");
+  const ui::ThemeMode target_mode = initial_mode == ui::ThemeMode::Dark ? ui::ThemeMode::Light : ui::ThemeMode::Dark;
+  const Str target_label = target_mode == ui::ThemeMode::Dark ? Str("Dark") : Str("Light");
+  f.s.click(f.s.within(dialog).get_by_role(Role::Radio, target_label));
+  apply_btn = f.s.get_by_test_id("editor-theme-apply");
+  REQUIRE(apply_btn);
+  EXPECT(!ui::testing::is_disabled(apply_btn));
+  f.s.click(apply_btn);
+  EXPECT(f.s.query_by_test_id("editor-theme-dialog") == nullptr);
+  EXPECT(&f.s.rt.theme.row() == initial);
+  EXPECT(f.s.rt.theme.mode() == target_mode);
+  EXPECT_EQ(saves, 1u);
+  EXPECT(persisted.theme == initial);
+  EXPECT(persisted.mode == target_mode);
+}
 }  // namespace iw::test_editor_app

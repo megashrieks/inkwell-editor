@@ -88,7 +88,6 @@ body {
   font-family: system-ui, sans-serif;
   font-size: 16px;
   line-height: 1.65;
-  -webkit-font-smoothing: antialiased;
 }
 main.ink-doc { max-width: 48rem; margin: 0 auto; }
 main.ink-doc > :first-child { margin-top: 0; }

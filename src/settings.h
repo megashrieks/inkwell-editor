@@ -1,11 +1,18 @@
 #pragma once
 // Persisted user settings for Inkwell Editor: theme ID, Light/Dark/System mode, and Recent Files.
 // Stored as UTF-8 key=value lines in the platform config directory
-// (<Config>/inkwell-editor/settings.txt, matching inkwell-files conventions).
+// (<Config>/inkwell-editor/settings.txt).
 #include "base/base.h"
 #include "platform/fs.h"
 #include "platform/platform.h"
 #include "ui/theme.h"
+
+#if IW_OS_WINDOWS
+#include <windows.h>
+#else
+#include <stdio.h>
+#include <unistd.h>
+#endif
 
 namespace editor_app {
 
@@ -121,7 +128,7 @@ inline bool settings_add_recent(EditorSettings* s, Str path) {
   String norm;
   settings_normalize_path(path, norm);
   if (!norm.len()) return false;
-  if (s->recent.len && s->recent[0].str() == norm.str()) return false;
+  if (s->recent.len && settings_same_path(s->recent[0].str(), norm.str())) return false;
   Array<String> next;
   next.reserve(min(s->recent.len + 1, kMaxRecentFiles));
   next.push(move(norm));
@@ -132,25 +139,6 @@ inline bool settings_add_recent(EditorSettings* s, Str path) {
   }
   s->recent = move(next);
   return true;
-}
-
-inline bool settings_remove_recent(EditorSettings* s, Str path) {
-  if (!s || !path.len() || !s->recent.len) return false;
-  String norm;
-  settings_normalize_path(path, norm);
-  if (!norm.len()) return false;
-  Array<String> next;
-  next.reserve(s->recent.len);
-  bool removed = false;
-  for (String& existing : s->recent) {
-    if (settings_same_path(existing.str(), norm.str())) {
-      removed = true;
-      continue;
-    }
-    next.push(move(existing));
-  }
-  if (removed) s->recent = move(next);
-  return removed;
 }
 
 inline bool settings_clear_recent(EditorSettings* s) {
@@ -189,20 +177,26 @@ inline void settings_encode_value(Str value, String& out) {
   }
 }
 
-inline void settings_decode_value(Str encoded, String& out) {
+// Decodes percent-encoded settings values. Rejects NUL (%00) and ASCII control bytes.
+inline bool settings_decode_value(Str encoded, String& out) {
   out.clear();
   for (usize i = 0; i < encoded.len(); ++i) {
-    if (encoded[i] == '%' && i + 2 < encoded.len()) {
+    u8 b = (u8)encoded[i];
+    if (b == '%' && i + 2 < encoded.len()) {
       const int hi = settings_hex_value(encoded[i + 1]);
       const int lo = settings_hex_value(encoded[i + 2]);
       if (hi >= 0 && lo >= 0) {
-        out.append((char)((hi << 4) | lo));
+        b = (u8)((hi << 4) | lo);
         i += 2;
-        continue;
       }
     }
-    out.append(encoded[i]);
+    if (b < 0x20 || b == 0x7F) {
+      out.clear();
+      return false;
+    }
+    out.append((char)b);
   }
+  return true;
 }
 
 // Parses settings text into out (preserving defaults for missing or invalid keys).
@@ -211,6 +205,7 @@ inline void settings_parse(Str text, EditorSettings* out) {
   *out = settings_default();
   String decoded;
   usize i = 0;
+  if (text.len() >= 3 && (u8)text[0] == 0xEF && (u8)text[1] == 0xBB && (u8)text[2] == 0xBF) i = 3;
   while (i < text.len()) {
     usize end = i;
     while (end < text.len() && text[end] != '\n') ++end;
@@ -224,7 +219,7 @@ inline void settings_parse(Str text, EditorSettings* out) {
     if (eq == 0 || eq >= line.len()) continue;
     const Str key = sub(line, 0, eq);
     const Str raw = sub(line, eq + 1);
-    settings_decode_value(raw, decoded);
+    if (!settings_decode_value(raw, decoded)) continue;
     if (key == Str("theme")) {
       if (const ui::ThemeRow* row = ui::theme_find(decoded.str())) out->theme = row;
     } else if (key == Str("mode")) {
@@ -282,7 +277,42 @@ inline bool settings_save(Str path, const EditorSettings& s) {
   if (parent.len() && !dir_create(parent)) return false;
   String text;
   settings_format(s, text);
-  return fs::write_file(path, Slice<const u8>{(const u8*)text.c_str(), text.len()});
+
+  static u64 s_tmp_seq = 0;
+  String tmp;
+  tmp.append(path);
+#if IW_OS_WINDOWS
+  tmp.appendf(".tmp.%lu.%llu", (unsigned long)GetCurrentProcessId(), (unsigned long long)(++s_tmp_seq));
+#else
+  tmp.appendf(".tmp.%lu.%llu", (unsigned long)getpid(), (unsigned long long)(++s_tmp_seq));
+#endif
+  if (!fs::write_file(tmp.str(), Slice<const u8>{(const u8*)text.c_str(), text.len()})) {
+    ArenaScope scope(scratch());
+#if IW_OS_WINDOWS
+    DeleteFileW(utf8_to_wide(scratch(), tmp.str()));
+#else
+    ::unlink(tmp.c_str());
+#endif
+    return false;
+  }
+
+  ArenaScope scope(scratch());
+#if IW_OS_WINDOWS
+  const wchar_t* wtmp = utf8_to_wide(scratch(), tmp.str());
+  const wchar_t* wdst = utf8_to_wide(scratch(), path);
+  if (!MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DeleteFileW(wtmp);
+    return false;
+  }
+  return true;
+#else
+  String dst_z(path);
+  if (::rename(tmp.c_str(), dst_z.c_str()) != 0) {
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  return true;
+#endif
 }
 
 }  // namespace editor_app
