@@ -5032,4 +5032,163 @@ TEST(editor_app_callout_switch_unwrap_and_slash_roundtrip) {
     }
   }
 }
+
+// Toggle blocks render a clickable disclosure chevron beside an editable toggle_summary, hide
+// body blocks when collapsed, indent nested toggle bodies cleanly, and round-trip <details>.
+TEST(editor_app_toggle_disclosure_collapse_and_nested_indent) {
+  ArenaScope scope(scratch());
+  TempDir dir("edtoggle");
+  const Str path = dir.at("toggle.md");
+  REQUIRE(write_file(path,
+                     "<details open>\n"
+                     "<summary>Outer summary</summary>\n\n"
+                     "Outer body\n\n"
+                     "<details open>\n"
+                     "<summary>Inner summary</summary>\n\n"
+                     "Inner body\n\n"
+                     "</details>\n\n"
+                     "</details>\n\n"
+                     "After toggle\n"));
+  {
+    Fixture f(path);
+    Element* box = f.s.get_by_role(Role::Textbox, "Document");
+    Array<Element*> toggles;
+    collect_with_slot(box, "toggle", toggles);
+    REQUIRE_EQ(toggles.len, 2u);
+    Element* outer = toggles[0];
+    Element* inner = toggles[1];
+
+    // Nested toggle and its body content indent progressively from the outer toggle.
+    Element* outer_body = first_with_slot(outer, "toggle-body");
+    Element* inner_body = first_with_slot(inner, "toggle-body");
+    Element* inner_text = f.s.get_by_text("Inner body");
+    REQUIRE(outer_body && inner_body && inner_text);
+    const Rect outer_box = ui::element_box(outer, &f.s.doc).border;
+    const Rect inner_box = ui::element_box(inner, &f.s.doc).border;
+    const Rect inner_body_box = ui::element_box(inner_body, &f.s.doc).border;
+    const Rect inner_text_box = ui::element_box(inner_text, &f.s.doc).border;
+    EXPECT(inner_box.x0 > outer_box.x0 + 20.0f);
+    EXPECT(inner_body_box.x0 >= inner_box.x0 + 8.0f);
+    EXPECT(inner_text_box.x0 > inner_box.x0 + 20.0f);
+
+    // Put caret inside the open body, then click the outer chevron: body hides and caret escapes
+    // to toggle_summary rather than staying trapped in hidden content.
+    Element* outer_body_p = f.s.get_by_text("Outer body");
+    REQUIRE(outer_body_p);
+    const Rect bp_box = ui::element_box(outer_body_p, &f.s.doc).border;
+    f.s.click_at({bp_box.x0 + 4.0f, (bp_box.y0 + bp_box.y1) * 0.5f});
+    EXPECT_EQ(model::resolve(f.app.ed.state()->doc.get(), f.app.ed.state()->selection.head()).parent()->text_content().str(),
+              "Outer body");
+
+    const f32 open_h = outer_box.y1 - outer_box.y0;
+    Element* outer_chev = first_with_slot(outer, "toggle-chevron");
+    REQUIRE(outer_chev);
+    const ui::Attr* exp_before = ui::find_attr(outer_chev, "aria-expanded");
+    REQUIRE(exp_before);
+    EXPECT_EQ(exp_before->value, "true");
+
+    f.s.click(outer_chev);
+    EXPECT(!f.app.ed.state()->doc->child(0)->attr("open").truthy());
+    EXPECT(f.s.query_by_text("Outer body") == nullptr);
+    EXPECT(f.s.query_by_text("Inner summary") == nullptr);
+    EXPECT(f.s.query_by_text("Inner body") == nullptr);
+
+    Element* collapsed = first_with_slot(box, "toggle");
+    REQUIRE(collapsed);
+    const Rect closed_box = ui::element_box(collapsed, &f.s.doc).border;
+    EXPECT(closed_box.y1 - closed_box.y0 < open_h * 0.5f);
+    const ui::Attr* exp_after = ui::find_attr(first_with_slot(collapsed, "toggle-chevron"), "aria-expanded");
+    REQUIRE(exp_after);
+    EXPECT_EQ(exp_after->value, "false");
+
+    // Caret escaped into toggle_summary, and summary remains editable while collapsed.
+    EXPECT_EQ(model::resolve(f.app.ed.state()->doc.get(), f.app.ed.state()->selection.head()).parent()->type->name,
+              "toggle_summary");
+    type_text(f.s, " edited");
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->first_child()->text_content().str(), "Outer summary edited");
+    EXPECT(f.s.query_by_text("Outer body") == nullptr);
+
+    // Save while collapsed, then re-expand and verify undo re-collapses.
+    f.s.key(Key::S, kMod);
+    REQUIRE(f.saved());
+
+    f.s.click(first_with_slot(box, "toggle-chevron"));
+    EXPECT(f.app.ed.state()->doc->child(0)->attr("open").truthy());
+    EXPECT(f.s.query_by_text("Outer body") != nullptr);
+    EXPECT(f.s.query_by_text("Inner body") != nullptr);
+
+    f.s.key(Key::Z, kMod);
+    EXPECT(!f.app.ed.state()->doc->child(0)->attr("open").truthy());
+    EXPECT(f.s.query_by_text("Outer body") == nullptr);
+  }
+
+  // Reloading preserves collapsed state and edited summary.
+  {
+    Fixture reloaded(path);
+    const model::Node* tog = reloaded.app.ed.state()->doc->child(0);
+    REQUIRE_EQ(tog->type->name, "toggle");
+    EXPECT(!tog->attr("open").truthy());
+    EXPECT_EQ(tog->first_child()->text_content().str(), "Outer summary edited");
+    EXPECT(reloaded.s.query_by_text("Outer body") == nullptr);
+  }
+}
+
+// Vertical and horizontal keyboard navigation skips collapsed toggle bodies (including block atoms
+// and consecutive collapsed toggles) cleanly without trapping the caret.
+TEST(editor_app_toggle_collapsed_keyboard_navigation) {
+  ArenaScope scope(scratch());
+  TempDir dir("edtoggle2");
+  const Str path = dir.at("nav.md");
+  REQUIRE(write_file(path,
+                     "Above line\n\n"
+                     "<details>\n"
+                     "<summary>Closed one</summary>\n\n"
+                     "Hidden paragraph one\n\n"
+                     "---\n\n"
+                     "Hidden paragraph two\n\n"
+                     "</details>\n\n"
+                     "<details>\n"
+                     "<summary>Closed two</summary>\n\n"
+                     "Hidden two\n\n"
+                     "</details>\n\n"
+                     "Below line\n"));
+  Fixture f(path);
+
+  auto caret_text = [&]() -> String {
+    const model::StateRef st = f.app.ed.state();
+    return model::resolve(st->doc.get(), st->selection.head()).parent()->text_content();
+  };
+
+  // Start in "Above line" and press Down through both collapsed toggles to "Below line".
+  Element* above = f.s.get_by_text("Above line");
+  REQUIRE(above);
+  const Rect ab = ui::element_box(above, &f.s.doc).border;
+  f.s.click_at({ab.x0 + 4.0f, (ab.y0 + ab.y1) * 0.5f});
+  EXPECT_EQ(caret_text().str(), "Above line");
+
+  f.s.key(Key::Down);
+  EXPECT_EQ(caret_text().str(), "Closed one");
+  f.s.key(Key::Down);
+  EXPECT_EQ(caret_text().str(), "Closed two");
+  f.s.key(Key::Down);
+  EXPECT_EQ(caret_text().str(), "Below line");
+
+  // Press Up back through both collapsed toggles to "Above line".
+  f.s.key(Key::Up);
+  EXPECT_EQ(caret_text().str(), "Closed two");
+  f.s.key(Key::Up);
+  EXPECT_EQ(caret_text().str(), "Closed one");
+  f.s.key(Key::Up);
+  EXPECT_EQ(caret_text().str(), "Above line");
+
+  // Horizontal Right/Left across a collapsed toggle jumps cleanly between summary end and next block.
+  f.s.key(Key::Down);
+  f.s.key(Key::Down);
+  EXPECT_EQ(caret_text().str(), "Closed two");
+  f.s.key(Key::End);
+  f.s.key(Key::Right);
+  EXPECT_EQ(caret_text().str(), "Below line");
+  f.s.key(Key::Left);
+  EXPECT_EQ(caret_text().str(), "Closed two");
+}
 }  // namespace iw::test_editor_app
