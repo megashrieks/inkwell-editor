@@ -695,19 +695,29 @@ inline void editor_hover_move(EditorCore* c, ui::Event& e) {
     }
     tmp.clear();
   };
+  auto link_mark = [](const model::MarkSet* marks) -> const model::Mark* {
+    if (!marks) return nullptr;
+    for (u32 i = 0; i < marks->count; ++i)
+      if ((*marks)[i]->type->name == Str("link")) return (*marks)[i];
+    return nullptr;
+  };
+  Str link_href;
   block->for_each([&](const model::Node* child, i32 offset, i32) {
     if (editor_texty(child)) {
       const u32 len = child->is_text() ? (u32)child->text().len() : 1u;
-      const bool link = child->is_text() && editor_has_mark_named(child->marks, "link");
-      if (link && !in_link) {
-        in_link = true;
-        link_seg_from = seg_byte;
-        link_off_from = offset;
-      } else if (!link && in_link) {
+      const model::Mark* lm = child->is_text() ? link_mark(child->marks) : nullptr;
+      const Str href = lm ? lm->attr("href").str() : Str();
+      if (in_link && (!lm || href != link_href)) {
         test_link(kid, link_seg_from, seg_byte, link_off_from, link_off_to);
         in_link = false;
       }
-      if (link) link_off_to = offset + child->node_size();
+      if (lm && !in_link) {
+        in_link = true;
+        link_href = href;
+        link_seg_from = seg_byte;
+        link_off_from = offset;
+      }
+      if (lm) link_off_to = offset + child->node_size();
       seg_byte += len;
       return;
     }

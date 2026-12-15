@@ -50,6 +50,46 @@ inline Slice<const model::KeyBinding> app_keys() {
   return {keys, IW_COUNT(keys)};
 }
 
+// Cycles the variant of the innermost callout containing the selection.
+inline bool cycle_enclosing_callout_run(const model::Command&, const model::EditorState& state,
+                                        const model::DispatchFn* dispatch, model::ViewLike* view) {
+  const model::NodeType* type = state.schema()->node_type("callout");
+  if (!type) return false;
+  const model::ResolvedPos& from = state.selection.from_pos();
+  for (i32 d = from.depth; d > 0; --d) {
+    if (from.node(d)->type == type) {
+      if (!dispatch) return model::run_command(model::cycle_callout(from.before(d), 1), state, nullptr, view);
+      const model::DispatchFn wrapped = [dispatch](model::Transaction& tr) {
+        model::close_history(tr);
+        (*dispatch)(tr);
+      };
+      return model::run_command(model::cycle_callout(from.before(d), 1), state, &wrapped, view);
+    }
+  }
+  return false;
+}
+
+inline constexpr model::Command cycle_enclosing_callout() {
+  return model::Command{.run = cycle_enclosing_callout_run};
+}
+
+// Exposes keyboard shortcuts and named command for cycling/unwrapping the enclosing callout.
+inline model::PluginRef callout_actions_plugin() {
+  static const model::NamedCommand commands[] = {{"cycleCallout", cycle_enclosing_callout()}};
+  static const model::KeyBinding keys[] = {
+      {"Mod-Alt-v", cycle_enclosing_callout()},
+      {"Mod-Alt-u", model::unset_callout()},
+  };
+  model::PluginRef keymap =
+      model::keymap_plugin({keys, IW_COUNT(keys)}, {.name = "callout-actions-keymap", .priority = 106, .edit_only = true});
+  model::PluginSpec spec;
+  spec.name = "editor-app-callout-actions";
+  spec.plugins = {&keymap, 1};
+  spec.commands = {commands, IW_COUNT(commands)};
+  spec.edit_only = true;
+  return model::plugin_create(spec);
+}
+
 // The plugins of a set, in the order they run.
 inline void make_plugins(PluginSet set, Array<model::PluginRef>& out) {
   out.push(model::blocks_plugin());
@@ -64,6 +104,7 @@ inline void make_plugins(PluginSet set, Array<model::PluginRef>& out) {
     out.push(model::code_block_plugin());
     out.push(editor::code_highlight_plugin());
     out.push(model::toggle_callout_plugin());
+    out.push(callout_actions_plugin());
     out.push(model::images_plugin());
     out.push(model::tables_plugin());
     out.push(model::links_plugin());

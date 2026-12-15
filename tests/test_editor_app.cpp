@@ -5370,4 +5370,437 @@ TEST(editor_app_task_list_checkboxes_undo_and_markdown_roundtrip) {
     EXPECT(tl->child(1)->child(1)->child(0)->attr("checked").truthy());
   }
 }
+
+// Regression (review #1): clicking any in-block control commits active IME composition BEFORE
+// resolving the clicked slot's document position, even when the IME commit shrinks a multi-char
+// selection in an earlier paragraph and shifts every following block offset left.
+TEST(editor_app_controls_commit_ime_before_resolving_pos) {
+  ArenaScope scope(scratch());
+  TempDir dir("edime1");
+  const Str path = dir.at("ime.md");
+  const Str md =
+      "TwentyEightCharsToShiftDoc!!\n\n"
+      "<details open>\n<summary>Toggle head</summary>\n\nToggle body\n\n</details>\n\n"
+      "- [ ] Task target\n\n"
+      "> [!info]\n> Callout target\n";
+  REQUIRE(write_file(path, md));
+  Fixture f(path);
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  auto start_ime_over_first_para = [&](Str preedit) {
+    // Restore 28 chars in paragraph 0 so every step shifts following blocks by -23 bytes on commit.
+    {
+      model::StateRef st = f.app.ed.state();
+      model::Transaction tr = st->tr();
+      const i32 end0 = 1 + st->doc->child(0)->content_size();
+      tr.insert_text("TwentyEightCharsToShiftDoc!!", 1, end0);
+      tr.set_selection(model::text_selection(tr.doc.get(), 1, 25));  // 24 chars selected before all subsequent blocks
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    f.s.focus(box);
+    platform::Event start{.kind = platform::EventKind::CompositionStart};
+    start.time = f.s.clock;
+    f.s.rt.input(start);
+    f.s.act();
+    platform::Event upd{.kind = platform::EventKind::CompositionUpdate};
+    upd.text = preedit;
+    upd.caret = (u32)preedit.len();
+    upd.time = f.s.clock;
+    f.s.rt.input(upd);
+    f.s.act();
+  };
+
+  // 1. Toggle chevron during active IME composition.
+  start_ime_over_first_para("Z");
+  Element* chevron = find_slot_el(box, "toggle-chevron");
+  REQUIRE(chevron);
+  f.s.click(chevron);
+  EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "Zoc!!");
+  EXPECT_EQ(f.app.ed.state()->doc->child(1)->type->name, "toggle");
+  EXPECT(!f.app.ed.state()->doc->child(1)->attr("open").truthy());
+
+  // 2. Task checkbox during active IME composition.
+  start_ime_over_first_para("Y");
+  Element* check = find_slot_el(box, "task-checkbox");
+  REQUIRE(check);
+  f.s.click(check);
+  EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "Yoc!!");
+  EXPECT_EQ(f.app.ed.state()->doc->child(2)->type->name, "task_list");
+  EXPECT(f.app.ed.state()->doc->child(2)->child(0)->attr("checked").truthy());
+
+  // 3. Callout variant switcher during active IME composition.
+  start_ime_over_first_para("X");
+  Element* variant = find_slot_el(box, "callout-variant");
+  REQUIRE(variant);
+  f.s.click(variant);
+  EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "Xoc!!");
+  EXPECT_EQ(f.app.ed.state()->doc->child(3)->type->name, "callout");
+  EXPECT_EQ(f.app.ed.state()->doc->child(3)->attr("variant").str(), "warning");
+
+  // 4. Callout unwrap during active IME composition (would have crashed on stale pos + 1).
+  start_ime_over_first_para("W");
+  Element* unwrap = find_slot_el(box, "callout-unwrap");
+  REQUIRE(unwrap);
+  f.s.click(unwrap);
+  EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "Woc!!");
+  EXPECT_EQ(f.app.ed.state()->doc->child(3)->type->name, "paragraph");
+  EXPECT_EQ(f.app.ed.state()->doc->child(3)->text_content().str(), "Callout target");
+}
+
+// Regression (review #3 and #4): clicking task-checkbox or callout-unwrap preserves the user's
+// existing selection in another paragraph, and clicking Unwrap on an outer nested callout lifts
+// only the outer callout while keeping the inner callout intact.
+TEST(editor_app_controls_preserve_selection_and_nested_callout_unwrap) {
+  ArenaScope scope(scratch());
+  TempDir dir("ednest34");
+  const Str path = dir.at("nested.md");
+  REQUIRE(write_file(path,
+                     "Keep this selection intact\n\n"
+                     "- [ ] Checkbox item\n\n"
+                     "> [!info]\n"
+                     "> Outer line\n"
+                     ">\n"
+                     "> > [!warning]\n"
+                     "> > Inner line\n\n"
+                     "Tail selection paragraph\n"));
+  Fixture f(path);
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  // Select "selection" in paragraph 0: offsets [11, 20).
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 11, 20));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  EXPECT_EQ(f.app.ed.state()->selection.from(), 11);
+  EXPECT_EQ(f.app.ed.state()->selection.to(), 20);
+
+  // Click task checkbox: toggles checked WITHOUT disturbing the selection in paragraph 0.
+  Element* check = find_slot_el(box, "task-checkbox");
+  REQUIRE(check);
+  f.s.click(check);
+  EXPECT(f.app.ed.state()->doc->child(1)->child(0)->attr("checked").truthy());
+  EXPECT_EQ(f.app.ed.state()->selection.from(), 11);
+  EXPECT_EQ(f.app.ed.state()->selection.to(), 20);
+
+  // Verify two nested callouts exist (outer info, inner warning) and locate the outer Unwrap button.
+  auto find_callout_unwrap = [&](Str variant) -> Element* {
+    Array<Element*> unwraps;
+    collect_with_slot(box, "callout-unwrap", unwraps);
+    for (Element* u : unwraps) {
+      const ui::Attr* v = u->parent ? ui::find_attr(u->parent, "data-variant") : nullptr;
+      if (v && v->value == variant) return u;
+    }
+    return nullptr;
+  };
+  Element* outer_unwrap = find_callout_unwrap("info");
+  REQUIRE(outer_unwrap && find_callout_unwrap("warning"));
+  REQUIRE_EQ(f.app.ed.state()->doc->child(2)->type->name, "callout");
+  REQUIRE_EQ(f.app.ed.state()->doc->child(2)->attr("variant").str(), "info");
+  REQUIRE_EQ(f.app.ed.state()->doc->child(2)->child(1)->type->name, "callout");
+  REQUIRE_EQ(f.app.ed.state()->doc->child(2)->child(1)->attr("variant").str(), "warning");
+
+  // Click the OUTER callout's Unwrap button while paragraph 0's selection is active.
+  f.s.click(outer_unwrap);
+  const model::Node* doc = f.app.ed.state()->doc.get();
+  // Paragraph 0 untouched + selection preserved.
+  EXPECT_EQ(f.app.ed.state()->selection.from(), 11);
+  EXPECT_EQ(f.app.ed.state()->selection.to(), 20);
+  // Outer callout unwrapped: "Outer line" is now a top-level paragraph, inner warning callout intact.
+  REQUIRE_EQ(doc->child_count(), 5);
+  EXPECT_EQ(doc->child(2)->type->name, "paragraph");
+  EXPECT_EQ(doc->child(2)->text_content().str(), "Outer line");
+  EXPECT_EQ(doc->child(3)->type->name, "callout");
+  EXPECT_EQ(doc->child(3)->attr("variant").str(), "warning");
+  EXPECT_EQ(doc->child(3)->child(0)->text_content().str(), "Inner line");
+  EXPECT_EQ(doc->child(4)->text_content().str(), "Tail selection paragraph");
+
+  // Mod+Z restores the outer callout cleanly; now select "Tail" in the trailing paragraph and
+  // verify unwrapping maps the trailing selection cleanly too.
+  f.s.key(Key::Z, kMod);
+  REQUIRE_EQ(f.app.ed.state()->doc->child(2)->type->name, "callout");
+  {
+    const model::Node* d = f.app.ed.state()->doc.get();
+    const i32 tail_start = d->content().offset_at(3) + 1;
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), tail_start, tail_start + 4));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  outer_unwrap = find_callout_unwrap("info");
+  REQUIRE(outer_unwrap);
+  f.s.click(outer_unwrap);
+  {
+    const model::Node* d = f.app.ed.state()->doc.get();
+    const model::Selection& sel = f.app.ed.state()->selection;
+    EXPECT_EQ(d->text_between(sel.from(), sel.to(), "").str(), "Tail");
+  }
+}
+
+// Regression (review #2): Find Next and Replace auto-expand collapsed toggles containing a match
+// so navigation advances through all matches without looping and Replace mutates hidden hits.
+TEST(editor_app_find_and_replace_reveals_collapsed_toggle) {
+  ArenaScope scope(scratch());
+  TempDir dir("edfindtog");
+  const Str path = dir.at("toggle_find.md");
+  REQUIRE(write_file(path,
+                     "Lead target\n\n"
+                     "<details>\n"
+                     "<summary>Closed section</summary>\n\n"
+                     "Hidden target inside toggle\n\n"
+                     "</details>\n\n"
+                     "Tail target after toggle\n"));
+  Fixture f(path);
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  // Toggle starts collapsed.
+  REQUIRE_EQ(f.app.ed.state()->doc->child(1)->type->name, "toggle");
+  REQUIRE(!f.app.ed.state()->doc->child(1)->attr("open").truthy());
+
+  // Mod+F and type "target": lands on match 1 ("Lead target"); toggle stays collapsed.
+  f.s.key(Key::F, kMod);
+  type_text(f.s, "target");
+  EXPECT_EQ(find_count(f.s).str(), "1 of 3");
+  EXPECT(!f.app.ed.state()->doc->child(1)->attr("open").truthy());
+
+  // Enter (Find Next): reveals the collapsed toggle and lands on match 2 inside its body.
+  f.s.key(Key::Enter);
+  EXPECT(f.app.ed.state()->doc->child(1)->attr("open").truthy());
+  EXPECT_EQ(find_count(f.s).str(), "2 of 3");
+  {
+    const model::Selection& sel = f.app.ed.state()->selection;
+    EXPECT_EQ(f.app.ed.state()->doc->text_between(sel.from(), sel.to(), "").str(), "target");
+    EXPECT(sel.from() > f.app.ed.state()->doc->content().offset_at(1));
+  }
+
+  // Enter again: advances past the toggle to match 3 ("Tail target") without looping.
+  f.s.key(Key::Enter);
+  EXPECT_EQ(find_count(f.s).str(), "3 of 3");
+  EXPECT(f.app.ed.state()->selection.from() > f.app.ed.state()->doc->content().offset_at(2));
+
+  // Collapse the toggle again, place caret at the start of match 1, and test Replace across it.
+  f.s.key(Key::Escape);
+  Element* chevron = find_slot_el(box, "toggle-chevron");
+  REQUIRE(chevron);
+  f.s.click(chevron);
+  REQUIRE(!f.app.ed.state()->doc->child(1)->attr("open").truthy());
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 1, 1));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+
+  // Mod+H opens Replace with existing query "target", jumping to match 1 ("Lead target").
+  f.s.key(Key::H, kMod);
+  EXPECT_EQ(find_count(f.s).str(), "1 of 3");
+  EXPECT(!f.app.ed.state()->doc->child(1)->attr("open").truthy());
+  type_text(f.s, "GOAL");
+
+  // First click replaces "Lead target" -> "Lead GOAL" and auto-expands the collapsed toggle for match 2.
+  f.s.click(f.s.get_by_test_id("editor-replace-one"));
+  EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "Lead GOAL");
+  EXPECT(f.app.ed.state()->doc->child(1)->attr("open").truthy());
+  EXPECT_EQ(find_count(f.s).str(), "1 of 2");
+
+  // Collapse the toggle again while Replace is open and place caret before it so Replace must
+  // first reveal the hidden match via find_go and then replace it on the next click.
+  chevron = find_slot_el(box, "toggle-chevron");
+  REQUIRE(chevron);
+  f.s.click(chevron);
+  REQUIRE(!f.app.ed.state()->doc->child(1)->attr("open").truthy());
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), 1, 1));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  f.s.click(f.s.get_by_test_id("editor-replace-one"));
+  EXPECT(f.app.ed.state()->doc->child(1)->attr("open").truthy());
+  EXPECT_EQ(find_count(f.s).str(), "1 of 2");
+
+  // Next click replaces the revealed match inside the toggle and advances cleanly to Tail.
+  f.s.click(f.s.get_by_test_id("editor-replace-one"));
+  EXPECT_EQ(f.app.ed.state()->doc->child(1)->child(1)->text_content().str(),
+            "Hidden GOAL inside toggle");
+  EXPECT_EQ(find_count(f.s).str(), "1 of 1");
+  EXPECT(f.app.ed.state()->selection.from() > f.app.ed.state()->doc->content().offset_at(2));
+}
+
+// Regression (review #5): inline code pill height scales proportionally with heading line height
+// instead of clipping to a hardcoded 19px ceiling in H1/H2 headings.
+TEST(editor_app_h1_inline_code_pill_scales_with_line_height) {
+  ArenaScope scope(scratch());
+  TempDir dir("edpill5");
+  const Str path = dir.at("pill.md");
+  REQUIRE(write_file(path, "# Heading `code`\n\nBody `code`\n"));
+  Fixture f(path);
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  Array<Element*> pills;
+  collect_with_slot(box, "inline-code", pills);
+  REQUIRE_EQ(pills.len, 2u);
+
+  const Rect h1_rect = ui::element_box(pills[0], &f.s.doc).border;
+  const Rect body_rect = ui::element_box(pills[1], &f.s.doc).border;
+  const f32 h1_h = h1_rect.y1 - h1_rect.y0;
+  const f32 body_h = body_rect.y1 - body_rect.y0;
+
+  // Body pill stays tight around 14px body text; H1 pill scales with the 30px heading line.
+  EXPECT(body_h >= 16.0f && body_h <= 23.0f);
+  EXPECT(h1_h > 26.0f);
+  EXPECT(h1_h > body_h + 6.0f);
+}
+
+// Regression (review #6 and #8): adjacent links with distinct hrefs get independent hover
+// underlines; callout variant/unwrap commands work via keyboard and Insert menu with undo/redo;
+// read-only mode disables all four in-block control buttons and drops pointer hover affordances.
+TEST(editor_app_adjacent_links_callout_commands_and_readonly_controls) {
+  ArenaScope scope(scratch());
+  TempDir dir("edrev68");
+
+  // Part A (review #8): adjacent links with different hrefs underline independently on hover.
+  {
+    const Str path = dir.at("adj_links.md");
+    REQUIRE(write_file(path, "[One](https://a.example)[Two](https://b.example)\n"));
+    Fixture f(path);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+
+    Element* txt = nullptr;
+    auto find_text = [&](auto&& self, Element* e) -> void {
+      if (!e || txt) return;
+      if (e->tag == ui::Tag::Text && find(e->text, "OneTwo") >= 0) {
+        txt = e;
+        return;
+      }
+      for (Element* c = e->first; c; c = c->next) self(self, c);
+    };
+    find_text(find_text, box);
+    REQUIRE(txt);
+
+    auto range_underlined = [&](u32 from, u32 to) {
+      ui::TextRuns* tr = txt->text_runs();
+      if (!tr) return false;
+      const text::ColorRun* runs = tr->data();
+      for (u32 i = 0; i < tr->len; ++i) {
+        if (runs[i].from <= from && runs[i].to >= to) return runs[i].underline != 0;
+      }
+      return false;
+    };
+
+    const Rect view_box = ui::element_box(box, &f.s.doc).border;
+    const Rect r0 = f.app.ed.coords_at_pos(1);
+    const Rect r1 = f.app.ed.coords_at_pos(4);
+    const Rect r2 = f.app.ed.coords_at_pos(7);
+    const V2 over_one{view_box.x0 + (r0.x0 + r1.x0) * 0.5f, view_box.y0 + (r0.y0 + r0.y1) * 0.5f};
+    const V2 over_two{view_box.x0 + (r1.x0 + r2.x0) * 0.5f, view_box.y0 + (r1.y0 + r1.y1) * 0.5f};
+
+    f.s.pointer_move(over_one);
+    EXPECT(range_underlined(0, 3));
+    EXPECT(!range_underlined(3, 6));
+
+    f.s.pointer_move(over_two);
+    EXPECT(!range_underlined(0, 3));
+    EXPECT(range_underlined(3, 6));
+  }
+
+  // Part B (review #6): keyboard shortcuts + Insert menu for callout cycle & unwrap + undo/redo.
+  {
+    const Str path = dir.at("callout_cmd.md");
+    REQUIRE(write_file(path, "> [!info]\n> Inside callout\n\nOutside paragraph\n"));
+    Fixture f(path);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+
+    // Caret outside callout: menu items exist and are disabled.
+    {
+      const i32 out_pos = f.app.ed.state()->doc->content().offset_at(1) + 1;
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), out_pos, out_pos));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    f.s.click(trigger(f.s, "Insert"));
+    Element* cycle_item = entry(f.s, "Cycle Callout Variant");
+    Element* unwrap_item = entry(f.s, "Unwrap Callout");
+    REQUIRE(cycle_item && unwrap_item);
+    EXPECT(ui::find_attr(cycle_item, "aria-disabled") != nullptr);
+    EXPECT(ui::find_attr(unwrap_item, "aria-disabled") != nullptr);
+    f.s.key(Key::Escape);
+
+    // Move caret inside the callout; Mod+Alt+V cycles info -> warning.
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 2, 2));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    f.s.focus(box);
+    f.s.key(Key::V, kMod | platform::ModAlt);
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->attr("variant").str(), "warning");
+
+    // Insert > Cycle Callout Variant cycles warning -> success.
+    f.s.click(trigger(f.s, "Insert"));
+    Element* cycle_enabled = entry(f.s, "Cycle Callout Variant");
+    REQUIRE(cycle_enabled);
+    f.s.click(cycle_enabled);
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->attr("variant").str(), "success");
+
+    // Mod+Alt+U unwraps the enclosing callout cleanly, and undo/redo round-trips it.
+    f.s.focus(box);
+    f.s.key(Key::U, kMod | platform::ModAlt);
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->type->name, "paragraph");
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->text_content().str(), "Inside callout");
+
+    f.s.key(Key::Z, kMod);
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->type->name, "callout");
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->attr("variant").str(), "success");
+
+    if (model::kMacKeys) f.s.key(Key::Z, kMod | platform::ModShift);
+    else f.s.key(Key::Y, kMod);
+    EXPECT_EQ(f.app.ed.state()->doc->child(0)->type->name, "paragraph");
+  }
+
+  // Part C (review #6): read-only document disables all four in-block control buttons.
+  {
+    const Str path = dir.at("ro_controls.md");
+    // Invalid UTF-8 byte opens the file read-only with lossy decoding, matching app read-only tests.
+    const char raw[] =
+        "Invalid \xFF prefix\n\n"
+        "<details open>\n<summary>RO toggle</summary>\n\nBody\n\n</details>\n\n"
+        "- [ ] RO task\n\n"
+        "> [!info]\n> RO callout\n";
+    REQUIRE(write_file(path, Str{raw, sizeof(raw) - 1}));
+    Fixture f(path);
+    REQUIRE(f.app.read_only.len() > 0);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+
+    const Str slots[] = {"toggle-chevron", "task-checkbox", "callout-variant", "callout-unwrap"};
+    for (Str slot : slots) {
+      Element* btn = find_slot_el(box, slot);
+      REQUIRE(btn);
+      EXPECT(ui::find_attr(btn, "disabled") != nullptr);
+      const ui::Attr* ad = ui::find_attr(btn, "aria-disabled");
+      REQUIRE(ad);
+      EXPECT_EQ(ad->value, "true");
+      EXPECT(btn->style->cursor != ui::CursorKind::Pointer);
+      f.s.click(btn);
+    }
+
+    // All blocks remain completely unchanged after clicking disabled buttons.
+    const model::Node* doc = f.app.ed.state()->doc.get();
+    EXPECT(doc->child(1)->attr("open").truthy());
+    EXPECT(!doc->child(2)->child(0)->attr("checked").truthy());
+    EXPECT_EQ(doc->child(3)->type->name, "callout");
+    EXPECT_EQ(doc->child(3)->attr("variant").str(), "info");
+  }
+}
 }  // namespace iw::test_editor_app
