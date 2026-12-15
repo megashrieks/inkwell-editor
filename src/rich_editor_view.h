@@ -1918,6 +1918,7 @@ inline bool editor_mark_kids(ui::Ui& ui, const ui::Ref<EditorCore>& core, Editor
 // Plain paragraphs return empty to avoid extra elements on the hot typing path.
 inline Str editor_row_spacing(const model::Node* block) {
   if (block->type->code) return "py-2";
+  if (block->type->name == "horizontal_rule") return "py-4";
   if (block->type->name == "heading") {
     const i32 level = block->attr("level").int_or(1);
     if (level <= 1) return "pb-4";
@@ -2182,9 +2183,29 @@ inline ui::Node* editor_block_body(ui::Ui& ui, ui::Ref<EditorCore> core, EditorC
     editor_set_has_code(c, slot, false);
     ui::Node** kids = ui.alloc<ui::Node*>(1 + marks);
     u32 k = 0;
-    kids[k++] = editor_chip(ui, c, block, false, false);
-    const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
-    n = ui.div(marked ? Str("relative isolate min-h-6") : Str("min-h-6"), Slice<ui::Node*>(kids, k));
+    if (block->type->name == "horizontal_rule") {
+      const bool framed = editor_framed(c->slots[slot].drawn.data, marks, -1) != nullptr;
+      kids[k++] = ui.div(framed ? Str("h-px w-full border-t border-primary") : Str("h-px w-full border-t border-border"))
+                      ->data("slot", "horizontal-rule-line")
+                      ->aria("hidden", "true");
+      const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
+      Str cls;
+      if (nested) {
+        cls = framed ? Str("relative isolate my-4 flex items-center bg-(--iw-sel) py-2")
+              : marked ? Str("relative isolate my-4 flex items-center py-2")
+                       : Str("my-4 flex items-center py-2");
+      } else {
+        cls = framed ? Str("relative isolate flex items-center bg-(--iw-sel) py-2")
+              : marked ? Str("relative isolate flex items-center py-2")
+                       : Str("flex items-center py-2");
+      }
+      n = ui.div(cls, Slice<ui::Node*>(kids, k))->role("separator")->data("slot", "horizontal-rule");
+      if (framed) n->data("selected", "true");
+    } else {
+      kids[k++] = editor_chip(ui, c, block, false, false);
+      const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
+      n = ui.div(marked ? Str("relative isolate min-h-6") : Str("min-h-6"), Slice<ui::Node*>(kids, k));
+    }
     c->slots[slot].shown.keys.clear();
   } else {
     editor_set_has_code(c, slot, false);
