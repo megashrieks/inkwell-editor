@@ -11020,8 +11020,10 @@ TEST(editor_app_resize_reanchors_overlays_and_toggles_visibility) {
         "Lead one\n\nLead two\n\nLead three\n\n"
         "Alpha01 Alpha02 Alpha03 Alpha04 Alpha05 Alpha06 Alpha07 Alpha08 Alpha09 Alpha10 "
         "Alpha11 Alpha12 Alpha13 Alpha14 Alpha15 Alpha16 Alpha17 Alpha18 TARGET\n"));
+    // Height 860 leaves enough vertical headroom below the wrapped paragraph for the 288 px
+    // SuggestMenu without triggering viewport bottom-clamping across OS font metrics.
     Fixture f(path);
-    f.s.resize({1000, 560});
+    f.s.resize({1000, 860});
     Element* box = document_box(f.s);
     REQUIRE(box);
     f.s.focus(box);
@@ -11041,7 +11043,7 @@ TEST(editor_app_resize_reanchors_overlays_and_toggles_visibility) {
     const Rect bar_wide = overlay_box(fmt_wide);
     EXPECT(bar_wide.y1 <= sel_wide.y0);
 
-    f.s.resize({360, 560});
+    f.s.resize({360, 860});
     Element* fmt_narrow = f.s.query_by_test_id("editor-fmt-bar");
     REQUIRE(fmt_narrow);
     const Rect sel_narrow = f.app.ed.selection_bounds();
@@ -11052,12 +11054,12 @@ TEST(editor_app_resize_reanchors_overlays_and_toggles_visibility) {
     EXPECT(bar_narrow.x0 >= 0.0f && bar_narrow.x1 <= 360.0f);
 
     // LinkBar also tracks width rewrap.
-    f.s.resize({1000, 560});
+    f.s.resize({1000, 860});
     f.s.key(Key::K, kMod);
     Element* lb_wide = f.s.query_by_test_id("editor-link");
     REQUIRE(lb_wide);
     const Rect lb_box_wide = overlay_box(lb_wide);
-    f.s.resize({360, 560});
+    f.s.resize({360, 860});
     Element* lb_narrow = f.s.query_by_test_id("editor-link");
     REQUIRE(lb_narrow);
     const Rect lb_box_narrow = overlay_box(lb_narrow);
@@ -11068,7 +11070,7 @@ TEST(editor_app_resize_reanchors_overlays_and_toggles_visibility) {
     f.s.key(Key::Escape);
 
     // SuggestMenu ('@') also tracks width rewrap.
-    f.s.resize({1000, 560});
+    f.s.resize({1000, 860});
     f.s.focus(document_box(f.s));
     {
       model::Transaction tr = f.app.ed.state()->tr();
@@ -11080,7 +11082,7 @@ TEST(editor_app_resize_reanchors_overlays_and_toggles_visibility) {
     Element* sm_wide = f.s.query_by_test_id("editor-menu");
     REQUIRE(sm_wide);
     const Rect sm_box_wide = overlay_box(sm_wide);
-    f.s.resize({360, 560});
+    f.s.resize({360, 860});
     Element* sm_narrow = f.s.query_by_test_id("editor-menu");
     REQUIRE(sm_narrow);
     const Rect sm_box_narrow = overlay_box(sm_narrow);
