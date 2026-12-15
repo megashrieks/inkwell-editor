@@ -6436,4 +6436,574 @@ TEST(editor_app_page_link_navigation_create_and_guards) {
     EXPECT_EQ(fs::path_name(f.app.path.str()), "Target.md");
   }
 }
+
+static Element* first_text_descendant(Element* el) {
+  if (!el) return nullptr;
+  if (el->tag == ui::Tag::Text) return el;
+  for (Element* c = el->first; c; c = c->next) {
+    if (Element* hit = first_text_descendant(c)) return hit;
+  }
+  return nullptr;
+}
+
+static void collect_buttons(Element* el, Array<Element*>* out) {
+  if (!el) return;
+  if (el->tag == ui::Tag::Button) out->push(el);
+  for (Element* c = el->first; c; c = c->next) collect_buttons(c, out);
+}
+
+struct HighlightStatsGuard {
+  editor::CodeHighlightStats stats{};
+  editor::CodeHighlightStats* prev = nullptr;
+  HighlightStatsGuard() {
+    prev = editor_app::code_highlight_stats_hook();
+    editor_app::code_highlight_stats_hook() = &stats;
+  }
+  ~HighlightStatsGuard() { editor_app::code_highlight_stats_hook() = prev; }
+  void reset() { stats = {}; }
+};
+
+TEST(editor_app_code_block_frame_header_and_copy) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_code_hdr");
+  const Str path = dir.at("code.md");
+  REQUIRE(write_file(path,
+                     "```cpp\nint answer = 42;\nreturn answer;\n```\n\n"
+                     "```\nplain line\n```\n"));
+  {
+    Fixture f(path);
+    Array<String> copied;
+    f.app.host.copy_text = [&copied](Str text) -> bool {
+      copied.push(String(text));
+      return true;
+    };
+
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    Array<Element*> blocks;
+    collect_slot_els(box, "code-block", &blocks);
+    REQUIRE_EQ(blocks.len, 2u);
+
+    // 1. Sharp-cornered container (0px radius, 1px border, bg-card, full content width).
+    Element* cpp_blk = blocks[0];
+    REQUIRE(cpp_blk && cpp_blk->style);
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_EQ(cpp_blk->style->radius[i], 0.0f);
+      EXPECT_EQ(cpp_blk->style->layout.border[i], 1.0f);
+      EXPECT(cpp_blk->style->border_color[i].a > 0);
+    }
+    EXPECT(cpp_blk->style->background.a > 0);
+    EXPECT(cpp_blk->rect.w() > 300.0f);
+
+    // Card background adapts between Light and Dark themes.
+    f.s.rt.theme.set_mode(ui::ThemeMode::Light);
+    f.s.act();
+    const Color card_light = cpp_blk->style->background;
+    f.s.rt.theme.set_mode(ui::ThemeMode::Dark);
+    f.s.act();
+    const Color card_dark = cpp_blk->style->background;
+    EXPECT(card_light.r != card_dark.r || card_light.g != card_dark.g || card_light.b != card_dark.b);
+    f.s.rt.theme.set_mode(ui::ThemeMode::Light);
+    f.s.act();
+
+    // 2. Compact transparent header with 14px FileCode icon, read-only lowercase mono label, NO picker dropdown.
+    Element* header = find_slot_el(cpp_blk, "code-block-header");
+    REQUIRE(header && header->style);
+    EXPECT_EQ(header->style->background.a, 0);
+    EXPECT_EQ(header->style->layout.border[2], 1.0f);
+    EXPECT_EQ(header->style->layout.padding[0].px, 3.0f);
+    EXPECT_EQ(header->style->layout.padding[1].px, 7.0f);
+    EXPECT_EQ(header->style->layout.padding[2].px, 3.0f);
+    EXPECT_EQ(header->style->layout.padding[3].px, 10.0f);
+
+    Element* lang_el = find_slot_el(cpp_blk, "code-block-lang");
+    REQUIRE(lang_el && lang_el->style);
+    EXPECT_EQ(lang_el->text, "cpp");
+    EXPECT_EQ(lang_el->style->text.size, 11.0f);
+    EXPECT(lang_el->style->text.family == ui::FontFamily::Mono);
+    EXPECT(lang_el->style->text.letter_spacing > 0.0f);
+
+    // Header has no combobox/listbox/select/menu trigger: only the single 20x20 Copy button.
+    EXPECT(f.s.within(header).query_by_role(Role::Combobox) == nullptr);
+    EXPECT(f.s.within(header).query_by_role(Role::ListBox) == nullptr);
+    Array<Element*> hdr_btns;
+    collect_buttons(header, &hdr_btns);
+    REQUIRE_EQ(hdr_btns.len, 1u);
+
+    Element* copy_btn = find_slot_el(cpp_blk, "code-block-copy");
+    REQUIRE(copy_btn && copy_btn == hdr_btns[0] && copy_btn->style);
+    EXPECT_EQ(copy_btn->rect.w(), 20.0f);
+    EXPECT_EQ(copy_btn->rect.h(), 20.0f);
+    EXPECT_EQ(copy_btn->style->radius[0], 0.0f);
+    EXPECT_EQ(ui::find_attr(copy_btn, "data-copied")->value, "false");
+
+    // Untagged code block shows read-only "plain" label.
+    Element* plain_lang = find_slot_el(blocks[1], "code-block-lang");
+    REQUIRE(plain_lang);
+    EXPECT_EQ(plain_lang->text, "plain");
+
+    // 3. Copy button copies the full plain code text, shows brief Copied feedback, and preserves editor selection.
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 1, 4));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    const i32 sel_from = f.app.ed.state()->selection.from();
+    const i32 sel_to = f.app.ed.state()->selection.to();
+    f.s.click(copy_btn);
+    REQUIRE_EQ(copied.len, 1u);
+    EXPECT_EQ(copied[0].str(), "int answer = 42;\nreturn answer;");
+    EXPECT_EQ(f.app.ed.state()->selection.from(), sel_from);
+    EXPECT_EQ(f.app.ed.state()->selection.to(), sel_to);
+    EXPECT_EQ(ui::find_attr(copy_btn, "data-copied")->value, "true");
+    EXPECT_EQ(ui::find_attr(copy_btn, "aria-label")->value, "Copied");
+
+    // Feedback resets after timeout.
+    f.s.advance(1600);
+    EXPECT_EQ(ui::find_attr(copy_btn, "data-copied")->value, "false");
+    EXPECT_EQ(ui::find_attr(copy_btn, "aria-label")->value, "Copy code");
+  }
+
+  // 4. Copy button stays enabled and functional in read-only mode.
+  {
+    const Str ro_path = dir.at("ro_code.md");
+    const char raw[] = "Bad \xFF byte\n\n```json\n{\"ok\": true}\n```\n";
+    REQUIRE(write_file(ro_path, Str{raw, sizeof(raw) - 1}));
+    Fixture f(ro_path);
+    REQUIRE(f.app.read_only.len() > 0);
+    Array<String> copied;
+    f.app.host.copy_text = [&copied](Str text) -> bool {
+      copied.push(String(text));
+      return true;
+    };
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    Element* copy_btn = find_slot_el(box, "code-block-copy");
+    REQUIRE(copy_btn);
+    EXPECT(ui::find_attr(copy_btn, "disabled") == nullptr);
+    f.s.click(copy_btn);
+    REQUIRE_EQ(copied.len, 1u);
+    EXPECT_EQ(copied[0].str(), "{\"ok\": true}");
+    EXPECT_EQ(ui::find_attr(copy_btn, "data-copied")->value, "true");
+  }
+}
+
+TEST(editor_app_code_block_gutter_overflow_and_hit_testing) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_code_gut");
+  const Str path = dir.at("gutter.md");
+  REQUIRE(write_file(path, "```cpp\nalpha\nbeta\ngamma\n```\n"));
+  Fixture f(path);
+
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  Element* blk = find_slot_el(box, "code-block");
+  Element* gutter = find_slot_el(blk, "code-block-gutter");
+  Element* scroller = find_slot_el(blk, "code-block-scroll");
+  Element* content = find_slot_el(blk, "code-block-content");
+  REQUIRE(blk && gutter && scroller && content && gutter->style && content->style);
+
+  // Non-selectable right-aligned gutter with 1px right divider.
+  EXPECT(gutter->style->user_select == ui::UserSelect::None);
+  EXPECT(gutter->style->pointer_events == ui::PointerEvents::None);
+  EXPECT_EQ(gutter->style->layout.border[1], 1.0f);
+  EXPECT(gutter->style->text.align == ui::TextAlign::Right);
+  EXPECT(gutter->style->text.family == ui::FontFamily::Mono);
+  EXPECT_EQ(gutter->style->text.size, 13.0f);
+  EXPECT_EQ(gutter->style->text.line_height, 20.0f);
+  Element* gutter_txt = first_text_descendant(gutter);
+  REQUIRE(gutter_txt);
+  EXPECT_EQ(gutter_txt->text, "1\n2\n3");
+
+  // Code surface padding (12px 16px) and typography (13px / 20px).
+  EXPECT_EQ(content->style->layout.padding[0].px, 12.0f);
+  EXPECT_EQ(content->style->layout.padding[1].px, 16.0f);
+  EXPECT_EQ(content->style->layout.padding[2].px, 12.0f);
+  EXPECT_EQ(content->style->layout.padding[3].px, 16.0f);
+  EXPECT(content->style->text.family == ui::FontFamily::Mono);
+  EXPECT_EQ(content->style->text.size, 13.0f);
+  EXPECT_EQ(content->style->text.line_height, 20.0f);
+
+  // Clicking line 3 inside the code surface lands on line 3 (after "alpha\nbeta\n", offset >= 11).
+  const Rect cbox = ui::element_box(content, &f.s.doc).border;
+  const f32 line3_y = cbox.y0 + 12.0f + 2.0f * 20.0f + 10.0f;
+  f.s.click_at({cbox.x0 + 16.0f + 16.0f, line3_y});
+  const i32 pos_line3 = f.app.ed.state()->selection.from();
+  EXPECT(pos_line3 >= 1 + 11 && pos_line3 <= 1 + 16);
+
+  // Clicking line 2 over the gutter clamps cleanly to column 0 of line 2 (offset 6 = start of "beta").
+  const Rect gbox = ui::element_box(gutter, &f.s.doc).border;
+  const f32 line2_y = gbox.y0 + 12.0f + 1.0f * 20.0f + 10.0f;
+  f.s.click_at({(gbox.x0 + gbox.x1) * 0.5f, line2_y});
+  EXPECT_EQ(f.app.ed.state()->selection.from(), 1 + 6);
+
+  // Pressing Enter adds a line and updates the gutter live; Backspace removes it.
+  f.s.key(Key::Enter);
+  gutter_txt = first_text_descendant(find_slot_el(find_slot_el(box, "code-block"), "code-block-gutter"));
+  REQUIRE(gutter_txt);
+  EXPECT_EQ(gutter_txt->text, "1\n2\n3\n4");
+
+  f.s.key(Key::Backspace);
+  gutter_txt = first_text_descendant(find_slot_el(find_slot_el(box, "code-block"), "code-block-gutter"));
+  REQUIRE(gutter_txt);
+  EXPECT_EQ(gutter_txt->text, "1\n2\n3");
+
+  // Long line overflows horizontally inside code-block-scroll without widening the outer frame,
+  // and moving caret to the end auto-scrolls horizontally.
+  const f32 frame_w_before = blk->rect.w();
+  String long_line;
+  for (u32 i = 0; i < 200; ++i) long_line.append('x');
+  {
+    const model::StateRef st = f.app.ed.state();
+    model::Transaction tr = st->tr();
+    const i32 end = 1 + st->doc->child(0)->content_size();
+    tr.insert_text(long_line.str(), end);
+    const i32 new_end = end + (i32)long_line.len();
+    tr.set_selection(model::text_selection(tr.doc.get(), new_end, new_end));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  blk = find_slot_el(box, "code-block");
+  scroller = find_slot_el(blk, "code-block-scroll");
+  content = find_slot_el(blk, "code-block-content");
+  REQUIRE(blk && scroller && content);
+  EXPECT_EQ(blk->rect.w(), frame_w_before);
+  EXPECT(content->rect.w() > scroller->rect.w() + 100.0f);
+  EXPECT(scroller->scroll().x > 0.0f);
+}
+
+TEST(editor_app_code_block_fence_and_markdown_roundtrip) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_code_md");
+  const Str path = dir.at("fences.md");
+  REQUIRE(write_file(path, "\n"));
+  {
+    Fixture f(path);
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    f.s.click(box);
+
+    // Create a ```cpp block via Enter fence, then exit with Mod+Enter.
+    type_text(f.s, "```cpp");
+    f.s.key(Key::Enter);
+    type_text(f.s, "int n = 7;");
+    f.s.key(Key::Enter, kMod);
+
+    // Create a ```sql block via Space fence, then exit with Mod+Enter.
+    type_text(f.s, "```sql ");
+    type_text(f.s, "SELECT 1;");
+    f.s.key(Key::Enter, kMod);
+
+    // Create ```yaml, ```toml, and plain ``` blocks.
+    type_text(f.s, "```yaml");
+    f.s.key(Key::Enter);
+    type_text(f.s, "port: 8080");
+    f.s.key(Key::Enter, kMod);
+
+    type_text(f.s, "```toml");
+    f.s.key(Key::Enter);
+    type_text(f.s, "enabled = true");
+    f.s.key(Key::Enter, kMod);
+
+    type_text(f.s, "```");
+    f.s.key(Key::Enter);
+    type_text(f.s, "raw text");
+
+    // Verify header labels before saving.
+    Array<Element*> blocks;
+    collect_slot_els(box, "code-block", &blocks);
+    REQUIRE_EQ(blocks.len, 5u);
+    const Str want_labels[5] = {"cpp", "sql", "yaml", "toml", "plain"};
+    for (u32 i = 0; i < 5; ++i) {
+      Element* l = find_slot_el(blocks[i], "code-block-lang");
+      REQUIRE(l);
+      EXPECT_EQ(l->text, want_labels[i]);
+    }
+
+    // Save to disk and verify Markdown fence syntax.
+    editor_app::save(&f.app);
+    REQUIRE(f.until([&] { return !f.app.saving && !editor_app::is_dirty(&f.app); }));
+    String disk;
+    REQUIRE(read_file(path, &disk));
+    EXPECT(find(disk.str(), "```cpp\nint n = 7;\n```") >= 0);
+    EXPECT(find(disk.str(), "```sql\nSELECT 1;\n```") >= 0);
+    EXPECT(find(disk.str(), "```yaml\nport: 8080\n```") >= 0);
+    EXPECT(find(disk.str(), "```toml\nenabled = true\n```") >= 0);
+    EXPECT(find(disk.str(), "```\nraw text\n```") >= 0);
+  }
+
+  // Reopen and verify clean round-trip of every language attribute, header label, and text.
+  {
+    Fixture f(path);
+    const model::Node* doc = f.app.ed.state()->doc.get();
+    REQUIRE_EQ(doc->child_count(), 5);
+    const Str want_attr[5] = {"cpp", "sql", "yaml", "toml", ""};
+    const Str want_text[5] = {"int n = 7;", "SELECT 1;", "port: 8080", "enabled = true", "raw text"};
+    const Str want_labels[5] = {"cpp", "sql", "yaml", "toml", "plain"};
+    for (i32 i = 0; i < 5; ++i) {
+      const model::Node* cb = doc->child(i);
+      EXPECT_EQ(cb->type->name, "code_block");
+      EXPECT_EQ(cb->attr("language").str(), want_attr[i]);
+      EXPECT_EQ(cb->text_content().str(), want_text[i]);
+    }
+    Array<Element*> blocks;
+    collect_slot_els(document_box(f.s), "code-block", &blocks);
+    REQUIRE_EQ(blocks.len, 5u);
+    for (u32 i = 0; i < 5; ++i) {
+      Element* l = find_slot_el(blocks[i], "code-block-lang");
+      REQUIRE(l);
+      EXPECT_EQ(l->text, want_labels[i]);
+    }
+  }
+}
+
+TEST(editor_app_code_block_syntax_languages_and_incremental_retokenize) {
+  ArenaScope scope(scratch());
+  TempDir dir("edw3a_code_hl");
+
+  // 1. All required languages produce theme-aware ColorRuns; plain produces none.
+  {
+    struct Sample {
+      Str lang;
+      Str code;
+      bool expect_runs;
+    };
+    const Sample samples[] = {
+        {"cpp", "int main() { return 0; }", true},
+        {"c", "static int x = 1;", true},
+        {"js", "const fn = (a) => a + 1;", true},
+        {"ts", "interface Box { n: number }", true},
+        {"py", "def add(a, b):\n  return a + b", true},
+        {"rs", "fn main() { let x = 42; }", true},
+        {"go", "func main() { x := 1 }", true},
+        {"json", "{\"key\": [1, true, null]}", true},
+        {"sh", "if [ -f a ]; then echo hi; fi", true},
+        {"bash", "export PATH=\"$HOME/bin\"", true},
+        {"md", "# Heading\n**bold** `code`", true},
+        {"html", "<div class=\"a\">hi</div>", true},
+        {"xml", "<item id=\"1\">ok</item>", true},
+        {"css", ".card { color: #ff00aa; }", true},
+        {"sql", "SELECT count(*) FROM users WHERE active = TRUE;", true},
+        {"yaml", "server:\n  port: 8080\n  tls: true", true},
+        {"toml", "[server]\nport = 8080\ntls = true", true},
+        {"", "just plain unhighlighted words", false},
+    };
+    String md;
+    for (const Sample& s : samples) {
+      md.append("```");
+      md.append(s.lang);
+      md.append('\n');
+      md.append(s.code);
+      md.append("\n```\n\n");
+    }
+    const Str path = dir.at("langs.md");
+    REQUIRE(write_file(path, md.str()));
+    Fixture f(path);
+    // Widen/tall viewport isn't needed for all blocks to lay out if we check visible blocks, so
+    // scroll through or check every block by navigating to it, or inspect directly on a taller window.
+    f.s.resize({1000, 4000});
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    Array<Element*> blocks;
+    collect_slot_els(box, "code-block", &blocks);
+    REQUIRE_EQ(blocks.len, IW_COUNT(samples));
+    for (u32 i = 0; i < IW_COUNT(samples); ++i) {
+      Element* content = find_slot_el(blocks[i], "code-block-content");
+      Element* txt = first_text_descendant(content);
+      REQUIRE(txt);
+      ui::TextRuns* tr = txt->text_runs();
+      if (samples[i].expect_runs) {
+        REQUIRE(tr != nullptr);
+        EXPECT(tr->len > 0);
+        bool has_theme_pair = false;
+        const text::ColorRun* runs = tr->data();
+        for (u32 ri = 0; ri < tr->len; ++ri) {
+          const text::ColorRun& r = runs[ri];
+          if (r.light.a > 0 && r.dark.a > 0 &&
+              (r.light.r != r.dark.r || r.light.g != r.dark.g || r.light.b != r.dark.b)) {
+            has_theme_pair = true;
+            break;
+          }
+        }
+        EXPECT(has_theme_pair);
+      } else {
+        EXPECT(!tr || tr->len == 0u);
+      }
+    }
+  }
+
+  // 2. Incremental re-tokenization for C++ (single-line edit + multiline /* ... */ convergence).
+  {
+    HighlightStatsGuard hg;
+    String md("```cpp\n");
+    for (int i = 0; i < 20; ++i) {
+      if (i == 6) {
+        md.append("int end = 0; /* close */ return end;\n");
+      } else {
+        char buf[32];
+        const int n = snprintf(buf, sizeof(buf), "int v%02d = %d;\n", i, i);
+        md.append(Str(buf, (usize)n));
+      }
+    }
+    md.append("```\n");
+    const Str path = dir.at("inc_cpp.md");
+    REQUIRE(write_file(path, md.str()));
+    Fixture f(path);
+    EXPECT_EQ(hg.stats.lines_scanned, 20u);
+
+    // Edit line 12 only (no end-state change): re-tokenizes ONLY 1 line.
+    hg.reset();
+    const String text = f.app.ed.state()->doc->child(0)->text_content();
+    const isize at12 = find(text.str(), "int v12 = 12;");
+    REQUIRE(at12 >= 0);
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.insert_text("9", 1 + (i32)at12 + 10);
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    EXPECT_EQ(hg.stats.lines_scanned, 1u);
+
+    // Open a multiline block comment on line 3: propagates through lines 3..6 and converges at */.
+    hg.reset();
+    const String text2 = f.app.ed.state()->doc->child(0)->text_content();
+    const isize at3 = find(text2.str(), "int v03 = 3;");
+    REQUIRE(at3 >= 0);
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.insert_text("/* ", 1 + (i32)at3);
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    EXPECT(hg.stats.lines_scanned >= 4u && hg.stats.lines_scanned <= 6u);
+  }
+
+  // 3. Incremental re-tokenization for SQL (single-line edit + multiline /* ... */ convergence).
+  {
+    HighlightStatsGuard hg;
+    String md("```sql\n");
+    for (int i = 0; i < 15; ++i) {
+      if (i == 5) {
+        md.append("SELECT 5 /* close */;\n");
+      } else {
+        char buf[32];
+        const int n = snprintf(buf, sizeof(buf), "SELECT %d FROM t%02d;\n", i, i);
+        md.append(Str(buf, (usize)n));
+      }
+    }
+    md.append("```\n");
+    const Str path = dir.at("inc_sql.md");
+    REQUIRE(write_file(path, md.str()));
+    Fixture f(path);
+    EXPECT_EQ(hg.stats.lines_scanned, 15u);
+
+    hg.reset();
+    const String text = f.app.ed.state()->doc->child(0)->text_content();
+    const isize at9 = find(text.str(), "SELECT 9");
+    REQUIRE(at9 >= 0);
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.insert_text("9", 1 + (i32)at9 + 8);
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    EXPECT_EQ(hg.stats.lines_scanned, 1u);
+
+    hg.reset();
+    const String text2 = f.app.ed.state()->doc->child(0)->text_content();
+    const isize at2 = find(text2.str(), "SELECT 2");
+    REQUIRE(at2 >= 0);
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.insert_text("/* ", 1 + (i32)at2);
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    EXPECT(hg.stats.lines_scanned >= 4u && hg.stats.lines_scanned <= 6u);
+    // Downstream line 3 (`SELECT 3 FROM t03;`) now carries oblique comment styling from the open /*.
+    const String text3 = f.app.ed.state()->doc->child(0)->text_content();
+    const isize at3 = find(text3.str(), "SELECT 3");
+    REQUIRE(at3 >= 0);
+    Element* sql_txt = first_text_descendant(find_slot_el(document_box(f.s), "code-block-content"));
+    REQUIRE(sql_txt && sql_txt->text_runs());
+    bool line3_comment = false;
+    const text::ColorRun* runs = sql_txt->text_runs()->data();
+    for (u32 ri = 0; ri < sql_txt->text_runs()->len; ++ri) {
+      if (runs[ri].from <= (u32)at3 && runs[ri].to >= (u32)at3 + 8 && runs[ri].oblique) {
+        line3_comment = true;
+        break;
+      }
+    }
+    EXPECT(line3_comment);
+  }
+
+  // 4. Multiline string / block scalar convergence for TOML and YAML.
+  {
+    HighlightStatsGuard hg;
+    const Str path = dir.at("inc_toml.md");
+    REQUIRE(write_file(path,
+                       "```toml\n"
+                       "[app]\n"
+                       "s = \"\"\"\n"
+                       "line1\n"
+                       "line2\n"
+                       "\"\"\"\n"
+                       "k4 = 4\n"
+                       "k5 = 5\n"
+                       "k6 = 6\n"
+                       "k7 = 7\n"
+                       "k8 = 8\n"
+                       "k9 = 9\n"
+                       "```\n"));
+    Fixture f(path);
+    EXPECT_EQ(hg.stats.lines_scanned, 11u);
+
+    // Editing inside a TOML multiline string preserves end-state and re-tokenizes ONLY 1 line.
+    hg.reset();
+    const String text = f.app.ed.state()->doc->child(0)->text_content();
+    const isize at1 = find(text.str(), "line1");
+    REQUIRE(at1 >= 0);
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.insert_text("_edit", 1 + (i32)at1 + 5);
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    EXPECT_EQ(hg.stats.lines_scanned, 1u);
+  }
+  {
+    HighlightStatsGuard hg;
+    const Str path = dir.at("inc_yaml.md");
+    REQUIRE(write_file(path,
+                       "```yaml\n"
+                       "root:\n"
+                       "  desc: hello\n"
+                       "    alpha\n"
+                       "    beta\n"
+                       "  k4: 4\n"
+                       "  k5: 5\n"
+                       "  k6: 6\n"
+                       "  k7: 7\n"
+                       "  k8: 8\n"
+                       "  k9: 9\n"
+                       "```\n"));
+    Fixture f(path);
+    EXPECT_EQ(hg.stats.lines_scanned, 10u);
+
+    // Turning `desc: hello` into block scalar `desc: |` propagates through indented lines and
+    // converges cleanly at `k4: 4`, skipping `k5..k9`.
+    hg.reset();
+    const String text = f.app.ed.state()->doc->child(0)->text_content();
+    const isize at_val = find(text.str(), "hello");
+    REQUIRE(at_val >= 0);
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.insert_text("|", 1 + (i32)at_val, 1 + (i32)at_val + 5);
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    EXPECT(hg.stats.lines_scanned >= 3u && hg.stats.lines_scanned <= 5u);
+  }
+}
 }  // namespace iw::test_editor_app

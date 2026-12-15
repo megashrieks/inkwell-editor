@@ -145,7 +145,7 @@ inline bool editor_line_items(EditorCore* c, u32 slot, i32 start, Slice<const Ed
   ui::Document* doc = c->ui ? c->ui->document() : nullptr;
   if (!doc || !doc->runtime || slot >= c->slots.len) return false;
   const EditorBlockSlot& b = c->slots[slot];
-  ui::Element* owner = b.live ? b.element.get() : nullptr;
+  ui::Element* owner = editor_text_owner(b);
   const model::Node* block = b.shown.node.get();
   if (!owner || !block || !block->is_textblock()) return false;
   const EditorPreedit& pe = c->preedit;

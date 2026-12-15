@@ -171,6 +171,12 @@ inline bool editor_hit_row(EditorCore* c, u32 index, V2 p, EditorHit* out) {
     return true;
   }
   const i32 start = before + 1;
+  if (ui::Element* text_el = editor_text_owner(c->slots[slot]); text_el && text_el != el) {
+    const Rect tbox = ui::element_box(text_el, doc).border;
+    x = p.x - tbox.x0;
+    y = p.y - tbox.y0;
+    out->local = {x, y};
+  }
   const EditorLineWant at_y[] = {{.by_y = true, .y = y}};
   if (!editor_line_items(c, slot, start, {at_y, 1})) return false;
   u32 line = 0;
@@ -714,7 +720,7 @@ inline bool editor_link_at_local(EditorCore* c, i32 pos, V2 local, i32* out_from
   i32 start = 0;
   const u32 slot = editor_owner_at(c, pos, &start);
   if (slot == kEditorNoSlot || !c->slots[slot].live) return false;
-  ui::Element* owner = c->slots[slot].element.get();
+  ui::Element* owner = editor_text_owner(c->slots[slot]);
   const model::Node* block = c->slots[slot].shown.node.get();
   i32 ofrom = -1, oto = -1;
   Str href;
@@ -806,7 +812,7 @@ inline void editor_hover_move(EditorCore* c, ui::Event& e) {
       Rect view_rect{};
       if (slot != kEditorNoSlot && c->slots[slot].live) {
         Rect local_rect{};
-        if (editor_chip_rect(c->slots[slot].element.get(), c->slots[slot].shown.node.get(), hit.under - start,
+        if (editor_chip_rect(editor_text_owner(c->slots[slot]), c->slots[slot].shown.node.get(), hit.under - start,
                              &local_rect)) {
           view_rect = editor_in_view(c, slot, local_rect);
         }
@@ -826,7 +832,7 @@ inline void editor_hover_move(EditorCore* c, ui::Event& e) {
     editor_hover_clear(c);
     return;
   }
-  ui::Element* owner = c->slots[slot].element.get();
+  ui::Element* owner = editor_text_owner(c->slots[slot]);
   const model::Node* block = c->slots[slot].shown.node.get();
   i32 ofrom = -1, oto = -1;
   Str href;

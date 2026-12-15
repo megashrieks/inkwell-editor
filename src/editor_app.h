@@ -1572,6 +1572,7 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
             if (app->find_open && app->find_needle.len()) find_hl_bump(app);
           },
       .on_hover_change = [app] { link_hover_changed(app); },
+      .on_copy_code = [app, doc](Str text) { return copy_plain_text(app, doc, text); },
       .editable = editable(app),
       .placeholder = {.text = "Start writing, or type '/' for commands...",
                       .block_text = block_placeholder,

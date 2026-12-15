@@ -246,6 +246,8 @@ struct EditorViewProps {
   Fn<void()> on_scroll{};
   // Called whenever the hovered link or page-link chip changes (or clears).
   Fn<void()> on_hover_change{};
+  // Called by a code block's Copy button to copy plain code text to the clipboard.
+  Fn<bool(Str)> on_copy_code{};
   // false: keys only move the selection (keymaps marked edit_only are skipped, any other document
   // change from a key or typed text is dropped) and typing inserts nothing
   bool editable = true;
@@ -334,6 +336,7 @@ struct EditorMark {
   bool bound = false;   // its component bound box and fill
   bool hidden = false;  // the fill sits outside the box: a caret blinking off or out of focus
   bool extra = false;   // a caret of a multi selection's other part: shown while focused, not blinking
+  bool gap = false;     // a gap cursor bar (owned by the outer block container, not inner code content)
   i32 at = -1;   // a frame's node or a covered mark's first chip: its offset in the block's content (-1: the block)
   i32 end = -1;  // a covered mark's last chip
   u32 look = 0;  // a hash of the classes plugins give it (editor_hooks.h), 0 for the defaults
@@ -348,7 +351,7 @@ struct EditorMark {
 // A drawn mark keeps its component (or its ring, or its chips' classes) for a mark of the same kind
 // and look on the same nodes.
 inline bool editor_mark_same(const EditorMark& a, const EditorMark& b) {
-  return a.kind == b.kind && a.at == b.at && a.end == b.end && a.look == b.look;
+  return a.kind == b.kind && a.gap == b.gap && a.at == b.at && a.end == b.end && a.look == b.look;
 }
 
 // The registry slot of a mounted owner: a row (parent kEditorNoSlot) or a nested block component.
@@ -361,8 +364,9 @@ struct EditorBlockSlot {
   u32 row_pos = kEditorNoSlot;  // a row's place in EditorCore::row_slots
   u32 mark_first = 0;           // the block's marks: EditorCore::marks[mark_first, + mark_count)
   u32 mark_count = 0;
-  ui::StateHandle<u32> tick;      // renders the owner again
-  ui::Ref<ui::Element*> element;  // the block's element, bound by the owner
+  ui::StateHandle<u32> tick;          // renders the owner again
+  ui::Ref<ui::Element*> element;      // the block's outer element, bound by the owner
+  ui::Ref<ui::Element*> text_element; // inner text surface for framed code blocks (null otherwise)
   EditorShown shown;              // what the owner built last
   Array<EditorMark> drawn;        // the marks the owner rendered components for, as last moved
   Array<Rect> code_rects;         // measured inline-code pill rects in the owner's padding box
@@ -531,6 +535,7 @@ struct EditorCore {
   i32 render_hover_from = -1, render_hover_to = -1;  // active hovered link range during editor_textblock
   EditorHover hover;
   Fn<void()> on_hover_change;
+  Fn<bool(Str)> on_copy_code;
   // Drawn-mark buffers of owners that hold no marks: an owner drawing its first mark takes one, so
   // carets moving between blocks and rows scrolling in and out allocate nothing after warm-up.
   Array<Array<EditorMark>> spare_drawn;
@@ -613,6 +618,8 @@ struct EditorCore {
   String seg_text;  // render scratch: the current segment
   Array<text::ColorRun> seg_runs;
   String label;
+  String code_lang;    // render scratch: lowercased language header label
+  String code_gutter;  // render scratch: line numbers for code block gutter
   // The placeholder (EditorPlaceholder), its text kept here for an accessible description too.
   // doc_empty: the document is one empty block of the schema's default type (editor_sync keeps it).
   String placeholder_text;
@@ -695,7 +702,7 @@ inline void editor_tick_key(EditorCore* c, u64 key) {
 
 // The registry and the placer (editor_marks.h, included at the end of this header).
 inline u32 editor_register(EditorCore* c, u64 key, u32 parent, u32 index, const ui::StateHandle<u32>& tick,
-                           const ui::Ref<ui::Element*>& element);
+                           const ui::Ref<ui::Element*>& element, const ui::Ref<ui::Element*>& text_element);
 inline void editor_unregister(EditorCore* c, u64 key, const ui::StateHandle<u32>& tick);
 inline void editor_free_slot(EditorCore* c, u32 s);
 inline void editor_clear_slots(EditorCore* c);
@@ -730,7 +737,7 @@ inline void editor_focus(EditorCore* c, bool focused);
 // The caret rect of a cursor at pos in the textblock slot shows (content starting at start), and a
 // rect in a block's box moved into the view's box (editor_marks.h).
 inline bool editor_caret_rect(EditorCore* c, u32 slot, i32 start, i32 pos, bool upstream, EditorMark* out);
-inline Rect editor_in_view(EditorCore* c, u32 slot, Rect r);
+inline Rect editor_in_view(EditorCore* c, u32 slot, Rect r, bool outer = false);
 inline u32 editor_owner_at(EditorCore* c, i32 pos, i32* start);
 // Moves that read the layout, and input waiting for it (editor_motion.h). The placer reads the
 // visual lines of the textblocks a range covers in part through editor_line_items too.
@@ -1927,8 +1934,9 @@ inline void editor_append_at(EditorCore* c, Str text, const model::MarkSet* mark
   else editor_append(c, text, marks, hover_link);
 }
 
-inline ui::Node* editor_flush(ui::Ui& ui, EditorCore* c) {
-  ui::Node* n = ui.text("whitespace-break-spaces", ui.str(c->seg_text.str()), {c->seg_runs.data, c->seg_runs.len});
+inline ui::Node* editor_flush(ui::Ui& ui, EditorCore* c, bool pre = false) {
+  ui::Node* n = ui.text(pre ? Str("whitespace-pre") : Str("whitespace-break-spaces"), ui.str(c->seg_text.str()),
+                        {c->seg_runs.data, c->seg_runs.len});
   c->seg_text.clear();
   c->seg_runs.clear();
   return n;
@@ -2002,13 +2010,18 @@ inline const EditorMark* editor_covered(const EditorMark* drawn, u32 marks, i32 
 // block as wide as the list would lose an outer ring's sides to the list's clip), appended to
 // kids[*k]. The overlay and the ring take the plugins' classes for block (editor_hooks.h). True when
 // there are any: the block then positions them and isolates their stacking.
+// filter: 0 = all marks (standard blocks), 1 = inner marks (code-block text surface: partial and
+// non-gap caret), 2 = outer marks (code-block frame: full, frame, and gap cursor bar).
 inline bool editor_mark_kids(ui::Ui& ui, const ui::Ref<EditorCore>& core, EditorCore* c, u32 slot, const model::Node* block,
-                             u32 marks, ui::Node** kids, u32* k) {
+                             u32 marks, ui::Node** kids, u32* k, u8 filter = 0) {
   const EditorMark* drawn = c->slots[slot].drawn.data;
   bool any = false;
   for (u32 i = 0; i < marks; ++i) {
     const EditorMarkKind kind = drawn[i].kind;
     if (kind == EditorMarkKind::frame || kind == EditorMarkKind::covered) continue;
+    const bool is_inner = kind == EditorMarkKind::partial || (kind == EditorMarkKind::caret && !drawn[i].gap);
+    if (filter == 1 && !is_inner) continue;
+    if (filter == 2 && is_inner) continue;
     const u64 key = (1ull << 62) | (u64)kind << 16 | i;
     if (kind == EditorMarkKind::full) {
       Str classes = "pointer-events-none absolute inset-0 -z-10 bg-(--iw-sel)";
@@ -2022,15 +2035,102 @@ inline bool editor_mark_kids(ui::Ui& ui, const ui::Ref<EditorCore>& core, Editor
     }
     any = true;
   }
-  if (const EditorMark* frame = editor_framed(drawn, marks, -1)) {
-    Str classes = "pointer-events-none absolute inset-0 rounded-none ring-2 ring-inset ring-ring";
-    const Str look = frame->look ? editor_look(c, EditorMarkKind::frame, block) : Str();
-    if (!look.empty())
-      classes = ui.fmt("pointer-events-none absolute inset-0 rounded-none %.*s", (int)look.len(), look.ptr);
-    kids[(*k)++] = ui.div(classes)->aria("hidden", "true")->key((1ull << 62) | (u64)EditorMarkKind::frame << 16);
-    any = true;
+  if (filter != 1) {
+    if (const EditorMark* frame = editor_framed(drawn, marks, -1)) {
+      Str classes = "pointer-events-none absolute inset-0 rounded-none ring-2 ring-inset ring-ring";
+      const Str look = frame->look ? editor_look(c, EditorMarkKind::frame, block) : Str();
+      if (!look.empty())
+        classes = ui.fmt("pointer-events-none absolute inset-0 rounded-none %.*s", (int)look.len(), look.ptr);
+      kids[(*k)++] = ui.div(classes)->aria("hidden", "true")->key((1ull << 62) | (u64)EditorMarkKind::frame << 16);
+      any = true;
+    }
   }
   return any;
+}
+
+inline void editor_code_lang_label(Str raw, String* out) {
+  out->clear();
+  usize a = 0, b = raw.len();
+  while (a < b && (raw[a] == ' ' || raw[a] == '\t' || raw[a] == '\r' || raw[a] == '\n')) ++a;
+  while (b > a && (raw[b - 1] == ' ' || raw[b - 1] == '\t' || raw[b - 1] == '\r' || raw[b - 1] == '\n')) --b;
+  if (a == b) {
+    out->append("plain");
+    return;
+  }
+  for (usize i = a; i < b; ++i) {
+    const char ch = raw[i];
+    out->append(ch >= 'A' && ch <= 'Z' ? (char)(ch + 32) : ch);
+  }
+}
+
+inline void editor_code_gutter_text(u32 lines, String* out) {
+  out->clear();
+  if (lines == 0) lines = 1;
+  char buf[16];
+  for (u32 i = 1; i <= lines; ++i) {
+    if (i > 1) out->append('\n');
+    u32 v = i, len = 0;
+    do {
+      buf[len++] = (char)('0' + (v % 10));
+      v /= 10;
+    } while (v);
+    while (len) out->append(buf[--len]);
+  }
+}
+
+struct EditorCodeCopyProps {
+  static constexpr bool memo_equal_keeps_references = true;
+  ui::Ref<EditorCore> core;
+  u64 key = 0;
+  bool operator==(const EditorCodeCopyProps& o) const {
+    return core.index == o.core.index && core.gen == o.core.gen && key == o.key;
+  }
+};
+
+inline ui::Node* editor_code_copy_button(ui::Ui& ui, const EditorCodeCopyProps& p) {
+  const ui::StateHandle<u32> feedback = ui.use_state<u32>(0);
+  ui.use_timeout([feedback] { feedback.set(0); }, feedback.get() ? 1500.0 : -1.0, feedback.get());
+  const bool copied = feedback.get() != 0;
+  const Str label = copied ? Str("Copied") : Str("Copy code");
+  const ui::Ref<EditorCore> core = p.core;
+  const u64 key = p.key;
+  return ui.el(ui::Tag::Button,
+               "flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none bg-transparent "
+               "text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground "
+               "active:bg-accent/80 focus-visible:ring-1 focus-visible:ring-ring select-none",
+               ui.icon(copied ? Str("size-3 text-primary-text") : Str("size-3"),
+                       copied ? ui::icons::Check : ui::icons::Copy))
+      ->tab_index(-1)
+      ->attr("type", "button")
+      ->attr("title", label)
+      ->aria("label", label)
+      ->aria("live", "polite")
+      ->data("slot", "code-block-copy")
+      ->data("copied", copied ? Str("true") : Str("false"))
+      ->on(ui::EventType::PointerDown,
+           [](ui::Event& e) {
+             e.stop_propagation();
+             e.prevent_default();
+           })
+      ->on_click([core, key, feedback](ui::Event& e) {
+        e.stop_propagation();
+        EditorCore* c = core.ptr();
+        if (!c) return;
+        const u32* sp = c->slot_of_key.find(key);
+        if (!sp || *sp >= c->slots.len || !c->slots[*sp].live) return;
+        const model::Node* block = c->slots[*sp].shown.node.get();
+        if (!block || !block->type->code) return;
+        String text;
+        block->append_text_content(text);
+        bool ok = false;
+        if (c->on_copy_code) {
+          ok = c->on_copy_code(text.str());
+        } else if (ui::Document* doc = c->ui ? c->ui->document() : nullptr;
+                   doc && doc->text_input && doc->text_input->host.clipboard_write) {
+          ok = doc->text_input->host.clipboard_write(text.str(), platform::Selection::Clipboard);
+        }
+        if (ok) feedback.update([](u32& v) { ++v; });
+      });
 }
 
 // Top-level vertical spacing for VirtualList rows. VirtualList measures each row's border box
@@ -2062,10 +2162,10 @@ constexpr u8 kChildListFollow = 1 << 2;
 // nested: the block is inside a container (blockquote/callout/toggle/list) where normal margins apply.
 inline Str editor_textblock_classes(const model::Node* block, bool marked, bool nested, u8 child_flags = 0) {
   if (block->type->code)
-    return marked ? Str("relative isolate flex min-h-[22px] flex-col overflow-clip rounded-none border border-border bg-code "
-                        "pr-4 pl-3 font-mono text-[13px] leading-5 wrap-anywhere")
-                  : Str("flex min-h-[22px] flex-col overflow-clip rounded-none border border-border bg-code pr-4 pl-3 "
-                        "font-mono text-[13px] leading-5 wrap-anywhere");
+    return nested ? Str("relative isolate my-2 flex w-full min-w-0 flex-col overflow-hidden rounded-none border "
+                        "border-border bg-card")
+                  : Str("relative isolate flex w-full min-w-0 flex-col overflow-hidden rounded-none border "
+                        "border-border bg-card");
   if (block->type->name == "heading") {
     if (child_flags & kChildInCallout)
       return marked ? Str("relative isolate mb-1 min-h-5 text-sm font-semibold leading-5 text-foreground")
@@ -2161,7 +2261,7 @@ inline Str editor_placeholder_of(const EditorCore* c, const model::Node* block, 
 // The placeholder's classes: over the block's first line, where its text starts (inside a code
 // block's padding).
 inline Str editor_hint_classes(const model::Node* block) {
-  return block->type->code ? Str("pointer-events-none absolute top-0 right-4 left-3 truncate text-muted-foreground")
+  return block->type->code ? Str("pointer-events-none absolute top-3 right-4 left-4 truncate text-muted-foreground")
                            : Str("pointer-events-none absolute inset-x-0 top-0 truncate text-muted-foreground");
 }
 
@@ -2206,6 +2306,13 @@ inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
   }
   editor_decorate(c, slot, block);
   bool done = start < 0;  // the preedit shows already (or not here)
+  u32 code_lines = 1;
+  auto count_newlines = [](Str s) -> u32 {
+    u32 n = 0;
+    for (usize i = 0; i < s.len(); ++i)
+      if (s[i] == '\n') ++n;
+    return n;
+  };
   block->for_each([&](const model::Node* child, i32 offset, i32) {
     const i32 at = start + offset, end = at + child->node_size();
     if (editor_texty(child)) {
@@ -2228,7 +2335,8 @@ inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
       editor_append_preedit(c, pe.marks.get());
       done = true;
     }
-    kids[k++] = editor_flush(ui, c);  // a chip the preedit replaces still ends its segment
+    if (is_code_block) code_lines += count_newlines(c->seg_text.str());
+    kids[k++] = editor_flush(ui, c, is_code_block);  // a chip the preedit replaces still ends its segment
     if (start < 0 || pe.from >= pe.to || at < pe.from || end > pe.to) {
       const EditorMark* frame = editor_framed(drawn, marks, offset);
       const EditorMark* cover = frame ? nullptr : editor_covered(drawn, marks, offset);
@@ -2239,9 +2347,59 @@ inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
     }
   });
   if (!done) editor_append_preedit(c, pe.marks.get());
-  kids[k++] = editor_flush(ui, c);
+  if (is_code_block) code_lines += count_newlines(c->seg_text.str());
+  kids[k++] = editor_flush(ui, c, is_code_block);
   c->render_hover_from = -1;
   c->render_hover_to = -1;
+  if (is_code_block) {
+    if (!hint.empty())
+      kids[k++] = ui.text(editor_hint_classes(block), ui.str(hint))->aria("hidden", "true");
+    editor_mark_kids(ui, core, c, slot, block, marks, kids, &k, 1);
+    ui::Node* content =
+        ui.div("relative isolate flex min-w-full w-fit min-h-[44px] flex-col py-3 px-4 font-mono text-[13px] "
+               "leading-5 text-foreground whitespace-pre",
+               Slice<ui::Node*>(kids, k))
+            ->data("slot", "code-block-content")
+            ->ref(c->slots[slot].text_element);
+    ui::Node* scroller = ui.div("min-w-0 flex-1 overflow-x-auto scrollbar-thin", content)->data("slot", "code-block-scroll");
+    editor_code_gutter_text(code_lines, &c->code_gutter);
+    ui::Node* gutter =
+        ui.div("shrink-0 select-none pointer-events-none border-r border-border py-3 px-2.5 min-w-9 text-right "
+               "font-mono text-[13px] leading-5 tabular-nums text-muted-foreground/70",
+               ui.text("w-full whitespace-pre text-right", ui.str(c->code_gutter.str())))
+            ->data("slot", "code-block-gutter")
+            ->aria("hidden", "true");
+    ui::Node* body = ui.div("flex w-full min-w-0 items-stretch", gutter, scroller)->data("slot", "code-block-body");
+
+    editor_code_lang_label(block->attr("language").str(), &c->code_lang);
+    const Str lang_str = ui.str(c->code_lang.str());
+    ui::Node* header_left =
+        ui.div("flex min-w-0 items-center gap-1.5",
+               ui.icon("size-3.5 shrink-0 text-muted-foreground/85", ui::icons::FileCode)->aria("hidden", "true"),
+               ui.text("shrink-0 font-mono text-[11px] font-medium tracking-[0.02em] text-muted-foreground/85", lang_str)
+                   ->data("slot", "code-block-lang"));
+    ui::Node* copy_btn =
+        ui.c(editor_code_copy_button, EditorCodeCopyProps{.core = core, .key = c->slots[slot].key})
+            ->key(c->slots[slot].key);
+    ui::Node* header =
+        ui.div("flex shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 bg-transparent "
+               "pl-2.5 pr-[7px] py-[3px]",
+               header_left, copy_btn)
+            ->data("slot", "code-block-header")
+            ->on(ui::EventType::PointerDown, [](ui::Event& e) {
+              e.stop_propagation();
+              e.prevent_default();
+            });
+
+    ui::Node** outer_kids = ui.alloc<ui::Node*>(2 + marks);
+    u32 ok = 0;
+    outer_kids[ok++] = header;
+    outer_kids[ok++] = body;
+    editor_mark_kids(ui, core, c, slot, block, marks, outer_kids, &ok, 2);
+    return ui.div(editor_textblock_classes(block, true, nested, child_flags), Slice<ui::Node*>(outer_kids, ok))
+        ->data("slot", "code-block")
+        ->data("language", lang_str);
+  }
   for (u32 i = 0; i < hl_pills; ++i) {
     const Rect& r = c->slots[slot].hl_rects[i];
     kids[k++] = ui.div("pointer-events-none absolute left-[var(--hl-x)] top-[var(--hl-y)] w-[var(--hl-w)] "
@@ -2278,8 +2436,6 @@ inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
     out->data("slot", "heading")->data("level", kLevels[level - 1]);
   } else if (block->type->name == "toggle_summary") {
     out->data("slot", "toggle-summary");
-  } else if (is_code_block) {
-    out->data("slot", "code-block");
   }
   return out;
 }
@@ -2741,6 +2897,7 @@ inline ui::Node* editor_block_body(ui::Ui& ui, ui::Ref<EditorCore> core, EditorC
 inline ui::Node* editor_block_child(ui::Ui& ui, const EditorChildProps& p) {
   const ui::StateHandle<u32> tick = ui.use_state<u32>(0);
   const ui::Ref<ui::Element*> element = ui.use_ref<ui::Element*>(nullptr);
+  const ui::Ref<ui::Element*> text_element = ui.use_ref<ui::Element*>(nullptr);
   const ui::Ref<EditorCore> core = p.core;
   const u64 key = p.key;
   ui.use_layout_effect([core, tick, key] {
@@ -2751,7 +2908,7 @@ inline ui::Node* editor_block_child(ui::Ui& ui, const EditorChildProps& p) {
   EditorCore* c = core.ptr();
   if (!c || !p.node) return ui.div("min-h-6");
   EditorViewScope scope(c);
-  const u32 slot = editor_register(c, key, p.parent, kEditorNoRow, tick, element);
+  const u32 slot = editor_register(c, key, p.parent, kEditorNoRow, tick, element, text_element);
   return editor_block_body(ui, core, c, slot, p.node, p.pos, true, p.flags, p.list_depth)->ref(element);
 }
 
@@ -2769,6 +2926,7 @@ struct EditorRowProps {
 inline ui::Node* editor_block_row(ui::Ui& ui, const EditorRowProps& p) {
   const ui::StateHandle<u32> tick = ui.use_state<u32>(0);
   const ui::Ref<ui::Element*> element = ui.use_ref<ui::Element*>(nullptr);
+  const ui::Ref<ui::Element*> text_element = ui.use_ref<ui::Element*>(nullptr);
   const ui::Ref<EditorCore> core = p.core;
   const u64 key = p.key;
   ui.use_layout_effect([core, tick, key] {
@@ -2779,7 +2937,7 @@ inline ui::Node* editor_block_row(ui::Ui& ui, const EditorRowProps& p) {
   EditorCore* c = core.ptr();
   if (!c) return ui.div("min-h-6");
   EditorViewScope scope(c);
-  const u32 slot = editor_register(c, key, kEditorNoSlot, p.index, tick, element);
+  const u32 slot = editor_register(c, key, kEditorNoSlot, p.index, tick, element, text_element);
   ++c->stats.rows_rendered;
   const u32 index = c->slots[slot].index;
   const model::EditorState* st = c->view.state.get();
@@ -2801,6 +2959,7 @@ struct EditorViewComponentProps {
   Str label;
   Fn<void()> on_scroll;
   Fn<void()> on_hover_change;
+  Fn<bool(Str)> on_copy_code;
   ui::Site site;
   f64 caret_blink_ms = 0;
   f64 caret_blink_stop_ms = 0;
@@ -2828,7 +2987,7 @@ inline Rect editor_ime_rect(EditorCore* c) {
   const u32 slot = pre ? c->ime_slot : c->head_slot;
   if (slot == kEditorNoSlot) return {};
   const EditorMark& m = pre ? c->ime_mark : c->head_mark;
-  return editor_in_view(c, slot, {m.x0, m.y0, m.x0, m.y1});
+  return editor_in_view(c, slot, {m.x0, m.y0, m.x0, m.y1}, m.gap);
 }
 
 // Input methods compose in the root while it has the focus (the root binds its ref only while the
@@ -2904,6 +3063,7 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
       c->root = {};
       c->ime = {};
       c->on_hover_change = {};
+      c->on_copy_code = {};
       c->hover = {};
       // An unmount cuts a composition short without its callbacks: its preedit goes.
       if (c->view.composing) {
@@ -2965,6 +3125,7 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
   c->root = root;
   c->ime = ime;
   c->on_hover_change = p.on_hover_change;
+  c->on_copy_code = p.on_copy_code;
   c->blink_ms = p.caret_blink_ms;
   c->blink_stop_ms = p.caret_blink_stop_ms;
   c->caret_width = p.caret_width;
@@ -3300,7 +3461,7 @@ struct EditorHandle {
     detail::EditorCore* c = live(site, "caret_box");
     if (!c || c->head_slot == detail::kEditorNoSlot) return {};
     const detail::EditorMark& m = c->head_mark;
-    return detail::editor_in_view(c, c->head_slot, {m.x0, m.y0, m.x1, m.y1});
+    return detail::editor_in_view(c, c->head_slot, {m.x0, m.y0, m.x1, m.y1}, m.gap);
   }
   // Where a caret at model position pos would show, in the view's box (logical px, as of the
   // latest layout). Empty between blocks and while pos's block is not mounted; positions outside
@@ -3410,6 +3571,7 @@ inline ui::Node* editor_view(ui::Ui& ui, const EditorHandle& editor, const Edito
                                               .label = props.label,
                                               .on_scroll = props.on_scroll,
                                               .on_hover_change = props.on_hover_change,
+                                              .on_copy_code = props.on_copy_code,
                                               .site = site,
                                               .caret_blink_ms = props.caret_blink_ms,
                                               .caret_blink_stop_ms = props.caret_blink_stop_ms,
