@@ -146,10 +146,12 @@
 #include "model/history.h"
 #include "model/model.h"
 #include "model/plugins/lists.h"
+#include "model/plugins/tables.h"
 #include "model/plugins/toggle.h"
 #include "model/state.h"
 #include "text/color_run.h"
 #include "text/text_layout.h"
+#include "ui/components/menu.h"
 #include "ui/icons.h"
 #include "ui/paint.h"
 #include "ui/runtime.h"
@@ -251,6 +253,8 @@ struct EditorViewProps {
   // false: keys only move the selection (keymaps marked edit_only are skipped, any other document
   // change from a key or typed text is dropped) and typing inserts nothing
   bool editable = true;
+  // true while a modal dialog (save prompt, theme picker, drop confirm, etc.) is open above the view
+  bool modal_open = false;
   // The caret blinks like a text field's (ui::TextInputOptions): shown for caret_blink_ms, then
   // hidden as long, from the latest state change or focus (0: the platform's; < 0: no blinking),
   // and stays shown after caret_blink_stop_ms without a change (0: the platform's).
@@ -626,7 +630,19 @@ struct EditorCore {
   String placeholder_text;
   Str (*placeholder_block)(const model::Node* textblock) = nullptr;
   bool placeholder_on = false, placeholder_current = false, doc_empty = false;
+  bool modal_open = false;
   bool initialized = false;
+  // Interactive table state: active column resize preview and contextual actions menu slot.
+  struct TableResize {
+    bool active = false;
+    u32 table_slot = kEditorNoSlot;
+    u32 col = 0;
+    u32 pointer = 0;
+    f32 start_x = 0;
+    i32 start_w = 0;
+    Array<i32> widths;
+  } table_resize;
+  u32 table_menu_slot = kEditorNoSlot;
 
   EditorCore() = default;
   EditorCore(EditorCore&&) = default;
@@ -711,6 +727,10 @@ inline void editor_clear_slots(EditorCore* c);
 inline void editor_set_opaque(EditorCore* c, u32 s, bool opaque);
 inline void editor_set_has_code(EditorCore* c, u32 s, bool has_code);
 inline i32 editor_slot_pos(const EditorCore* c, u32 slot);
+inline u32 editor_block_owner(EditorCore* c, i32 pos);
+inline void editor_table_resize_cancel(EditorCore* c);
+inline void editor_set_table_menu(EditorCore* c, u32 table_slot, bool open);
+inline void editor_tick_tables(EditorCore* c);
 inline void editor_hover_move(EditorCore* c, ui::Event& e);
 inline void editor_hover_clear(EditorCore* c);
 inline bool editor_link_at_local(EditorCore* c, i32 pos, V2 local, i32* out_from, i32* out_to, String* out_href);
@@ -1276,6 +1296,8 @@ inline void editor_adopt(EditorCore* c, const model::EditorState& old, const mod
   if (!same_doc) {
     ++c->doc_changes;
     editor_hover_clear(c);
+    if (c->table_resize.active) editor_table_resize_cancel(c);
+    if (c->table_menu_slot != kEditorNoSlot) editor_set_table_menu(c, c->table_menu_slot, false);
   }
   const bool same = same_doc && old.selection.eq(now.selection);
   const model::Selection& main = now.selection.main();
@@ -1469,6 +1491,347 @@ inline bool editor_unwrap_callout(EditorCore* c, u32 slot) {
   return editor_dispatch_control(c, tr);
 }
 
+// ---- Table controls (column widths, drag resize, + row/col, contextual actions menu)
+
+constexpr i32 kTableMinColWidth = 48;
+constexpr i32 kTableMaxColWidth = 1200;
+
+// Extracts per-column stored colwidth values (0 = auto) from a table node via TableMap.
+inline void editor_table_colwidths(const model::Node* table, Array<i32>& widths, bool* all_set) {
+  widths.clear();
+  if (all_set) *all_set = false;
+  if (!table || table->type->name != "table") return;
+  const model::TableMapRef map = model::table_map(table);
+  if (!map || map->width <= 0) return;
+  widths.resize((u32)map->width);
+  for (u32 i = 0; i < widths.len; ++i) widths[i] = 0;
+  i32 rpos = 0;
+  for (i32 r = 0; r < table->child_count(); ++r) {
+    const model::Node* row = table->child(r);
+    i32 cpos = rpos + 1;
+    for (i32 ci = 0; ci < row->child_count(); ++ci) {
+      const model::Node* cell = row->child(ci);
+      const model::Value& cw = cell->attr("colwidth");
+      if (cw.kind == model::ValueKind::Array) {
+        const Slice<const model::Value> items = cw.items();
+        const model::TableRect rect = map->find_cell(cpos);
+        const i32 span = rect.right - rect.left;
+        if (span > 0 && (i32)items.len == span) {
+          for (i32 k = 0; k < span; ++k) {
+            const i32 w = items[(u32)k].int_or(0);
+            if (w > 0 && rect.left + k < map->width && widths[(u32)(rect.left + k)] == 0)
+              widths[(u32)(rect.left + k)] = clamp(w, kTableMinColWidth, kTableMaxColWidth);
+          }
+        }
+      }
+      cpos += cell->node_size();
+    }
+    rpos += row->node_size();
+  }
+  bool every = widths.len > 0;
+  for (i32 w : widths)
+    if (w <= 0) every = false;
+  if (all_set) *all_set = every;
+}
+
+inline void editor_tick_tables(EditorCore* c) {
+  if (!c) return;
+  for (u32 i = 0; i < c->slots.len; ++i) {
+    const EditorBlockSlot& b = c->slots[i];
+    if (b.live && b.shown.node && b.shown.node->type->name == "table") editor_tick(b.tick);
+  }
+}
+
+inline u32 editor_table_find_ancestor_slot(const EditorCore* c, u32 slot) {
+  u32 cur = slot;
+  while (cur != kEditorNoSlot && cur < c->slots.len && c->slots[cur].live) {
+    if (c->slots[cur].shown.node && c->slots[cur].shown.node->type->name == "table") return cur;
+    cur = c->slots[cur].parent;
+  }
+  return kEditorNoSlot;
+}
+
+inline void editor_table_measure_widths(EditorCore* c, u32 table_slot, const model::TableMap* map, i32 table_pos,
+                                        Array<i32>& widths) {
+  widths.clear();
+  if (!c || !map || map->width <= 0) return;
+  widths.resize((u32)map->width);
+  for (u32 i = 0; i < widths.len; ++i) widths[i] = 0;
+  ui::Document* doc = c->ui ? c->ui->document() : nullptr;
+  const EditorBlockSlot& tb = c->slots[table_slot];
+  const model::Node* table = tb.shown.node.get();
+  if (!table) return;
+  // First pass: measure rendered single-column cells so drag starts at exact displayed width.
+  if (doc && tb.shown.keys.len == (u32)table->child_count()) {
+    i32 rpos = 0;
+    for (i32 r = 0; r < table->child_count(); ++r) {
+      const u32* rs = c->slot_of_key.find(tb.shown.keys[(u32)r]);
+      const model::Node* row = table->child(r);
+      if (rs && c->slots[*rs].live) {
+        const EditorBlockSlot& rb = c->slots[*rs];
+        if (rb.shown.keys.len == (u32)row->child_count()) {
+          i32 cpos = rpos + 1;
+          for (i32 ci = 0; ci < row->child_count(); ++ci) {
+            const model::Node* cell = row->child(ci);
+            const model::TableRect rect = map->find_cell(cpos);
+            if (rect.right - rect.left == 1 && rect.left >= 0 && rect.left < map->width &&
+                widths[(u32)rect.left] == 0) {
+              if (const u32* cs = c->slot_of_key.find(rb.shown.keys[(u32)ci]); cs && c->slots[*cs].live) {
+                if (ui::Element* cel = c->slots[*cs].element.get()) {
+                  const f32 w = ui::element_box(cel, doc).border.w();
+                  if (w > 1.0f) widths[(u32)rect.left] = clamp((i32)lroundf(w), kTableMinColWidth, kTableMaxColWidth);
+                }
+              }
+            }
+            cpos += cell->node_size();
+          }
+        }
+      }
+      rpos += row->node_size();
+    }
+  }
+  // Fallback for columns that only contain merged cells: stored colwidth, else proportional share.
+  Array<i32> stored;
+  editor_table_colwidths(table, stored, nullptr);
+  for (u32 i = 0; i < widths.len; ++i) {
+    if (widths[i] <= 0 && i < stored.len && stored[i] > 0) widths[i] = stored[i];
+  }
+  i32 fallback = 120;
+  if (doc) {
+    if (ui::Element* tel = tb.element.get()) {
+      const f32 tw = ui::element_box(tel, doc).border.w();
+      if (tw > 1.0f) fallback = clamp((i32)lroundf(tw / (f32)map->width), kTableMinColWidth, kTableMaxColWidth);
+    }
+  }
+  (void)table_pos;
+  for (u32 i = 0; i < widths.len; ++i)
+    if (widths[i] <= 0) widths[i] = fallback;
+}
+
+inline void editor_table_resize_cancel(EditorCore* c) {
+  if (!c || !c->table_resize.active) return;
+  const u32 ts = c->table_resize.table_slot;
+  const u32 pid = c->table_resize.pointer;
+  c->table_resize = {};
+  if (ui::Document* doc = c->ui ? c->ui->document() : nullptr) ui::release_pointer_capture(doc, pid);
+  if (ts < c->slots.len && c->slots[ts].live) editor_tick(c->slots[ts].tick);
+  editor_tick(c->placer);
+}
+
+inline void editor_table_resize_begin(EditorCore* c, u32 cell_slot, ui::Event& e) {
+  if (!c || !c->view.state || !c->view.editable || c->view.composing || c->modal_open) return;
+  if (e.button != platform::MouseButton::Left) return;
+  const u32 table_slot = editor_table_find_ancestor_slot(c, cell_slot);
+  if (table_slot == kEditorNoSlot) return;
+  const i32 table_pos = editor_slot_pos(c, table_slot);
+  const i32 cell_pos = editor_slot_pos(c, cell_slot);
+  const model::Node* doc_node = c->view.state->doc.get();
+  if (table_pos < 0 || table_pos >= doc_node->content_size()) return;
+  const model::Node* table = doc_node->node_at(table_pos);
+  if (!table || table->type->name != "table") return;
+  if (cell_pos <= table_pos || cell_pos >= table_pos + table->node_size()) return;
+  const model::TableMapRef map = model::table_map(table);
+  if (!map || map->width <= 0) return;
+  const model::TableRect rect = map->find_cell(cell_pos - (table_pos + 1));
+  const i32 col = rect.right - 1;
+  if (col < 0 || col >= map->width) return;
+  if (c->table_menu_slot != kEditorNoSlot) editor_set_table_menu(c, c->table_menu_slot, false);
+  Array<i32> widths;
+  editor_table_measure_widths(c, table_slot, map.get(), table_pos, widths);
+  if ((u32)col >= widths.len) return;
+  c->table_resize.active = true;
+  c->table_resize.table_slot = table_slot;
+  c->table_resize.col = (u32)col;
+  c->table_resize.pointer = e.pointer.id;
+  c->table_resize.start_x = e.pos.x;
+  c->table_resize.start_w = widths[(u32)col];
+  c->table_resize.widths = move(widths);
+  if (ui::Document* doc = c->ui ? c->ui->document() : nullptr)
+    ui::set_pointer_capture(doc, e.current, e.pointer.id);
+  editor_tick(c->slots[table_slot].tick);
+  editor_keep_focus(c);
+}
+
+inline void editor_table_resize_move(EditorCore* c, ui::Event& e) {
+  if (!c || !c->table_resize.active || e.pointer.id != c->table_resize.pointer) return;
+  const u32 col = c->table_resize.col;
+  if (col >= c->table_resize.widths.len) return;
+  const i32 next_w = clamp((i32)lroundf((f32)c->table_resize.start_w + (e.pos.x - c->table_resize.start_x)),
+                           kTableMinColWidth, kTableMaxColWidth);
+  if (next_w == c->table_resize.widths[col]) return;
+  c->table_resize.widths[col] = next_w;
+  const u32 ts = c->table_resize.table_slot;
+  if (ts < c->slots.len && c->slots[ts].live) editor_tick(c->slots[ts].tick);
+  editor_tick(c->placer);
+}
+
+inline void editor_table_resize_end(EditorCore* c, ui::Event& e, bool commit) {
+  if (!c || !c->table_resize.active || e.pointer.id != c->table_resize.pointer) return;
+  const u32 ts = c->table_resize.table_slot;
+  const u32 col = c->table_resize.col;
+  const u32 pid = c->table_resize.pointer;
+  const i32 start_w = c->table_resize.start_w;
+  Array<i32> widths = move(c->table_resize.widths);
+  c->table_resize = {};
+  if (ui::Document* doc = c->ui ? c->ui->document() : nullptr) ui::release_pointer_capture(doc, pid);
+  const bool changed = commit && col < widths.len && widths[col] != start_w;
+  if (changed && !c->view.composing && !c->modal_open) {
+    model::StateRef keep;
+    i32 pos = -1;
+    const model::Node* node = nullptr;
+    if (editor_control_target(c, ts, "table", &keep, &pos, &node)) {
+      const model::TableMapRef map = model::table_map(node);
+      if (map && map->width == (i32)widths.len) {
+        model::Transaction tr = keep->tr();
+        model::set_column_widths(tr, pos + 1, widths.slice());
+        editor_dispatch_control(c, tr);
+        return;
+      }
+    }
+  }
+  if (ts < c->slots.len && c->slots[ts].live) editor_tick(c->slots[ts].tick);
+  editor_tick(c->placer);
+}
+
+inline bool editor_table_append_row(EditorCore* c, u32 table_slot) {
+  if (!c || !c->view.editable || c->view.composing || c->modal_open) return false;
+  model::StateRef keep;
+  i32 pos = -1;
+  const model::Node* node = nullptr;
+  if (!editor_control_target(c, table_slot, "table", &keep, &pos, &node)) return false;
+  const model::TableMapRef map = model::table_map(node);
+  if (!map || map->height <= 0) return false;
+  model::Transaction tr = keep->tr();
+  model::add_row(tr, pos + 1, map->height);
+  if (const model::Node* nt = tr.doc->node_at(pos); nt && nt->child_count() > 0) {
+    const i32 row_pos = pos + 1 + nt->content().offset_at(nt->child_count() - 1);
+    tr.set_selection(model::selection_near(model::resolve(tr.doc.get(), row_pos + 2), 1));
+    tr.scroll_into_view();
+  }
+  return editor_dispatch_control(c, tr);
+}
+
+inline bool editor_table_append_col(EditorCore* c, u32 table_slot) {
+  if (!c || !c->view.editable || c->view.composing || c->modal_open) return false;
+  model::StateRef keep;
+  i32 pos = -1;
+  const model::Node* node = nullptr;
+  if (!editor_control_target(c, table_slot, "table", &keep, &pos, &node)) return false;
+  const model::TableMapRef map = model::table_map(node);
+  if (!map || map->width <= 0) return false;
+  model::Transaction tr = keep->tr();
+  model::add_column(tr, pos + 1, map->width);
+  if (const model::Node* nt = tr.doc->node_at(pos); nt && nt->child_count() > 0) {
+    const model::TableMapRef nmap = model::table_map(nt);
+    if (nmap && nmap->width > 0 && nmap->height > 0 && nmap->map.len >= (u32)nmap->width) {
+      const i32 cell_off = nmap->map[(u32)(nmap->width - 1)];
+      if (cell_off >= 0) {
+        tr.set_selection(model::selection_near(model::resolve(tr.doc.get(), pos + 1 + cell_off + 1), 1));
+        tr.scroll_into_view();
+      }
+    }
+  }
+  return editor_dispatch_control(c, tr);
+}
+
+inline bool editor_selection_in_table_at(const model::EditorState& state, i32 table_pos, const model::Node* table) {
+  model::ResolvedPos cell;
+  if (!model::selection_cell(state, &cell)) return false;
+  return cell.pos > table_pos && cell.pos < table_pos + table->node_size();
+}
+
+inline void editor_set_table_menu(EditorCore* c, u32 table_slot, bool open) {
+  if (!c) return;
+  if (!open) {
+    if (c->table_menu_slot == table_slot) {
+      c->table_menu_slot = kEditorNoSlot;
+      if (table_slot < c->slots.len && c->slots[table_slot].live) editor_tick(c->slots[table_slot].tick);
+    }
+    return;
+  }
+  if (!c->view.state || !c->view.editable || c->view.composing || c->modal_open) return;
+  if (table_slot >= c->slots.len || !c->slots[table_slot].live) return;
+  const i32 pos = editor_slot_pos(c, table_slot);
+  const model::Node* doc = c->view.state->doc.get();
+  if (pos < 0 || pos >= doc->content_size()) return;
+  const model::Node* table = doc->node_at(pos);
+  if (!table || table->type->name != "table") return;
+  if (!editor_selection_in_table_at(*c->view.state, pos, table)) {
+    model::Transaction tr = c->view.state->tr();
+    tr.set_selection(model::selection_near(model::resolve(doc, pos + 2), 1));
+    editor_dispatch(c, tr, c->site);
+  }
+  const u32 prev = c->table_menu_slot;
+  c->table_menu_slot = table_slot;
+  if (prev != kEditorNoSlot && prev != table_slot && prev < c->slots.len && c->slots[prev].live)
+    editor_tick(c->slots[prev].tick);
+  editor_tick(c->slots[table_slot].tick);
+}
+
+inline bool editor_open_table_menu_at_selection(EditorCore* c) {
+  if (!c || !c->view.state || !c->view.editable || c->view.composing || c->modal_open) return false;
+  const model::Node* doc = c->view.state->doc.get();
+  const model::ResolvedPos r = model::resolve(doc, c->view.state->selection.main().anchor());
+  for (i32 d = r.depth; d >= 1; --d) {
+    if (r.node(d)->type->name == "table") {
+      const i32 table_pos = r.before(d);
+      const u32 slot = editor_block_owner(c, table_pos);
+      if (slot == kEditorNoSlot) return false;
+      editor_set_table_menu(c, slot, true);
+      return true;
+    }
+  }
+  return false;
+}
+
+enum class EditorTableAction : u8 {
+  AddRowBefore,
+  AddRowAfter,
+  DeleteRow,
+  AddColBefore,
+  AddColAfter,
+  DeleteCol,
+  ToggleHeaderRow,
+  ToggleHeaderCol,
+  MergeCells,
+  SplitCell,
+  DeleteTable,
+};
+
+inline model::Command editor_table_action_cmd(EditorTableAction action) {
+  switch (action) {
+    case EditorTableAction::AddRowBefore: return model::add_row_before();
+    case EditorTableAction::AddRowAfter: return model::add_row_after();
+    case EditorTableAction::DeleteRow: return model::delete_row();
+    case EditorTableAction::AddColBefore: return model::add_column_before();
+    case EditorTableAction::AddColAfter: return model::add_column_after();
+    case EditorTableAction::DeleteCol: return model::delete_column();
+    case EditorTableAction::ToggleHeaderRow: return model::toggle_header_row();
+    case EditorTableAction::ToggleHeaderCol: return model::toggle_header_column();
+    case EditorTableAction::MergeCells: return model::merge_cells();
+    case EditorTableAction::SplitCell: return model::split_cell();
+    case EditorTableAction::DeleteTable: return model::delete_table();
+  }
+  return model::delete_table();
+}
+
+inline bool editor_table_menu_run(EditorCore* c, u32 table_slot, EditorTableAction action) {
+  if (!c || !c->view.editable || c->view.composing || c->modal_open) return false;
+  editor_set_table_menu(c, table_slot, false);
+  model::StateRef keep;
+  i32 pos = -1;
+  const model::Node* table = nullptr;
+  if (!editor_control_target(c, table_slot, "table", &keep, &pos, &table)) return false;
+  if (!editor_selection_in_table_at(*keep, pos, table)) {
+    model::Transaction tr = keep->tr();
+    tr.set_selection(model::selection_near(model::resolve(keep->doc.get(), pos + 2), 1));
+    editor_dispatch(c, tr, c->site);
+    keep = c->view.state;
+    if (!keep) return false;
+  }
+  return editor_run_control_on(c, *keep, editor_table_action_cmd(action));
+}
+
 // A key press: the plugins' handle_key_down hooks in priority order, then the view's own keys
 // (PageUp and PageDown). 1: handled; 2: a space that types (the Text event follows); 0: neither.
 inline u32 editor_key(EditorCore* c, platform::Key key, u8 mods, u64 time_ns) {
@@ -1517,6 +1880,23 @@ inline bool editor_key_types(platform::Key key, u8 mods) {
 inline void editor_key_down(ui::Ref<EditorCore> core, ui::Event& e) {
   EditorCore* c = core.ptr();
   if (!c || !c->view.state || e.prevented) return;
+  if (e.target && e.target != c->root.get() && e.target != c->layout.scroller()) return;
+  if (c->table_resize.active && e.key == platform::Key::Escape) {
+    editor_table_resize_cancel(c);
+    e.prevent_default();
+    e.stop_propagation();
+    return;
+  }
+  constexpr u8 kMod = model::kMacKeys ? platform::ModSuper : platform::ModCtrl;
+  const bool want_table_menu =
+      (e.key == platform::Key::Menu && e.mods == 0) ||
+      (e.key == platform::Key::F10 && e.mods == platform::ModShift) ||
+      (e.key == platform::Key::T && e.mods == (u8)(kMod | platform::ModShift));
+  if (want_table_menu && editor_open_table_menu_at_selection(c)) {
+    e.prevent_default();
+    e.stop_propagation();
+    return;
+  }
   u32 r = 0;
   if (editor_wait_key(c, e.key, e.mods, e.repeat, e.time)) r = editor_key_types(e.key, e.mods) ? 2 : 1;
   else r = editor_key(c, e.key, e.mods, e.time);
@@ -1534,7 +1914,9 @@ inline void editor_key_down(ui::Ref<EditorCore> core, ui::Event& e) {
 // the replayed Space pressed. A release whose press did not wait goes on live.
 inline void editor_key_up(ui::Ref<EditorCore> core, ui::Event& e) {
   EditorCore* c = core.ptr();
-  if (!c || !editor_wait_key_up(c, e.key, e.mods, e.prevented, e.time)) return;
+  if (!c) return;
+  if (e.target && e.target != c->root.get() && e.target != c->layout.scroller()) return;
+  if (!editor_wait_key_up(c, e.key, e.mods, e.prevented, e.time)) return;
   e.prevent_default();
   e.stop_propagation();
 }
@@ -1542,6 +1924,7 @@ inline void editor_key_up(ui::Ref<EditorCore> core, ui::Event& e) {
 inline void editor_text(ui::Ref<EditorCore> core, ui::Event& e) {
   EditorCore* c = core.ptr();
   if (!c || !c->view.state || e.prevented || e.text.empty()) return;
+  if (e.target && e.target != c->root.get() && e.target != c->layout.scroller()) return;
   if (e.text.len() == 1 && ((u8)e.text[0] < 0x20 || (u8)e.text[0] == 0x7F)) return;
   if (!editor_wait_text(c, e.text, e.time)) editor_text_input(c, e.text, e.time);
   e.prevent_default();
@@ -1573,7 +1956,13 @@ inline bool editor_compose_range(EditorCore* c, i32* from, i32* to, u64* key) {
 // its caret where the input method puts it, and the keymap and input rules leave the keys to the
 // input method (view.composing). Composing "ka" after "Ask " shows "Ask ka", the caret after "ka".
 inline void editor_compose(EditorCore* c, Str text, u32 caret) {
+  const bool starting = !c->view.composing;
   c->view.composing = true;
+  if (starting) {
+    if (c->table_resize.active) editor_table_resize_cancel(c);
+    if (c->table_menu_slot != kEditorNoSlot) editor_set_table_menu(c, c->table_menu_slot, false);
+    editor_tick_tables(c);
+  }
   i32 from = 0, to = 0;
   u64 key = 0;
   if (c->view.state && editor_compose_range(c, &from, &to, &key)) {
@@ -1591,6 +1980,7 @@ inline void editor_compose_end(EditorCore* c, Str committed) {
   if (c->view.composing) {
     c->view.composing = false;
     editor_hide_preedit(c);
+    editor_tick_tables(c);
   }
   if (!committed.len() || !c->view.state) return;
   const u64 time = c->ui ? c->ui->now() : 0;
@@ -2151,6 +2541,7 @@ inline Str editor_row_spacing(const model::Node* block) {
   if (block->type->name == "blockquote") return "py-4";
   if (block->type->name == "callout") return "py-3";
   if (block->type->name == "toggle") return "py-1.5";
+  if (block->type->name == "table") return "py-3";
   if (block->type->name == "heading") {
     const i32 level = block->attr("level").int_or(1);
     if (level <= 1) return "pb-4";
@@ -2166,6 +2557,9 @@ inline Str editor_row_spacing(const model::Node* block) {
 constexpr u8 kChildInCallout = 1 << 0;
 constexpr u8 kChildTaskChecked = 1 << 1;
 constexpr u8 kChildListFollow = 1 << 2;
+constexpr u8 kChildInTableHeader = 1 << 3;
+constexpr u8 kChildInTableCell = 1 << 4;
+constexpr u8 kChildTableFixed = 1 << 5;
 
 // marked: the block shows marks, absolutely positioned in its own stacking context.
 // nested: the block is inside a container (blockquote/callout/toggle/list) where normal margins apply.
@@ -2230,6 +2624,20 @@ inline Str editor_textblock_classes(const model::Node* block, bool marked, bool 
                   : Str("min-h-6 text-sm font-medium leading-relaxed text-foreground");
   if (nested) {
     const bool follow = (child_flags & kChildListFollow) != 0;
+    if (child_flags & kChildInTableHeader) {
+      if (follow)
+        return marked ? Str("relative isolate mt-1 min-h-5 text-xs font-semibold leading-5 text-muted-foreground")
+                      : Str("mt-1 min-h-5 text-xs font-semibold leading-5 text-muted-foreground");
+      return marked ? Str("relative isolate min-h-5 text-xs font-semibold leading-5 text-muted-foreground")
+                    : Str("min-h-5 text-xs font-semibold leading-5 text-muted-foreground");
+    }
+    if (child_flags & kChildInTableCell) {
+      if (follow)
+        return marked ? Str("relative isolate mt-1 min-h-5 text-sm leading-5 text-foreground")
+                      : Str("mt-1 min-h-5 text-sm leading-5 text-foreground");
+      return marked ? Str("relative isolate min-h-5 text-sm leading-5 text-foreground")
+                    : Str("min-h-5 text-sm leading-5 text-foreground");
+    }
     if (child_flags & kChildTaskChecked) {
       if (follow)
         return marked ? Str("relative isolate mt-1.5 min-h-6 text-sm leading-relaxed text-muted-foreground line-through")
@@ -2593,6 +3001,167 @@ inline Str editor_ordered_list_classes(u8 tier, bool nested, bool follow, bool m
   return follow ? kFollow[t][marked ? 1 : 0] : kNested[t][marked ? 1 : 0];
 }
 
+// Contextual actions dropdown menu for a table block (dedicated sub-component so DropdownMenu
+// hooks stay isolated from editor_block_row's polymorphic block body).
+struct EditorTableMenuProps {
+  ui::Ref<EditorCore> core;
+  u32 slot = kEditorNoSlot;
+  u32 open_serial = 0;
+  u8 is_open = 0;
+  u8 disabled = 0;
+  bool operator==(const EditorTableMenuProps& o) const {
+    return core.index == o.core.index && core.gen == o.core.gen && slot == o.slot && open_serial == o.open_serial &&
+           is_open == o.is_open && disabled == o.disabled;
+  }
+};
+
+inline ui::Node* editor_table_menu(ui::Ui& ui, const EditorTableMenuProps& p) {
+  const ui::Ref<EditorCore> core = p.core;
+  const u32 slot = p.slot;
+  const bool is_open = p.is_open != 0 && p.disabled == 0;
+  const bool disabled = p.disabled != 0;
+  EditorCore* c = core.ptr();
+
+  bool can_add_row_before = false;
+  bool can_add_row_after = false;
+  bool can_delete_row = false;
+  bool can_add_col_before = false;
+  bool can_add_col_after = false;
+  bool can_delete_col = false;
+  bool can_header_row = false;
+  bool can_header_col = false;
+  bool has_header_row = false;
+  bool has_header_col = false;
+  bool can_merge = false;
+  bool can_split = false;
+  bool can_delete_table = false;
+
+  if (is_open && c && c->view.state) {
+    const model::EditorState& st = *c->view.state;
+    auto probe = [&](const model::Command& cmd) -> bool {
+      return model::run_command(cmd, st, nullptr, nullptr);
+    };
+    can_add_row_before = probe(model::add_row_before());
+    can_add_row_after = probe(model::add_row_after());
+    can_delete_row = probe(model::delete_row());
+    can_add_col_before = probe(model::add_column_before());
+    can_add_col_after = probe(model::add_column_after());
+    can_delete_col = probe(model::delete_column());
+    can_header_row = probe(model::toggle_header_row());
+    can_header_col = probe(model::toggle_header_column());
+    can_merge = probe(model::merge_cells());
+    can_split = probe(model::split_cell());
+    can_delete_table = probe(model::delete_table());
+
+    const i32 pos = editor_slot_pos(c, slot);
+    const model::Node* table = (pos >= 0 && pos < st.doc->content_size()) ? st.doc->node_at(pos) : nullptr;
+    if (table && table->type->name == "table" && table->child_count() > 0) {
+      const model::Node* first_row = table->child(0);
+      has_header_row = first_row->child_count() > 0;
+      for (i32 ci = 0; ci < first_row->child_count(); ++ci) {
+        if (first_row->child(ci)->type->name != "table_header") {
+          has_header_row = false;
+          break;
+        }
+      }
+      const model::TableMapRef map = model::table_map(table);
+      if (map && map->width > 0 && map->height > 0 && map->map.len >= (u32)(map->width * map->height)) {
+        has_header_col = true;
+        for (i32 r = 0; r < map->height; ++r) {
+          const i32 cell_off = map->map[(u32)(r * map->width)];
+          const model::Node* cell = cell_off >= 0 ? table->node_at(cell_off) : nullptr;
+          if (!cell || cell->type->name != "table_header") {
+            has_header_col = false;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  auto make_item = [&](Str label, EditorTableAction action, bool enabled, bool destructive = false) -> ui::Node* {
+    return ui::components::DropdownMenuItem(
+        ui,
+        {.destructive = destructive,
+         .disabled = !enabled,
+         .on_select =
+             [core, slot, action](ui::Event&) {
+               if (EditorCore* ec = core.ptr()) editor_table_menu_run(ec, slot, action);
+             }},
+        label);
+  };
+  auto make_check = [&](Str label, EditorTableAction action, bool checked, bool enabled) -> ui::Node* {
+    return ui::components::DropdownMenuCheckboxItem(
+        ui,
+        {.checked = checked,
+         .disabled = !enabled,
+         .on_select =
+             [core, slot, action](ui::Event&) {
+               if (EditorCore* ec = core.ptr()) editor_table_menu_run(ec, slot, action);
+             }},
+        label);
+  };
+
+  const Str trigger_cls =
+      disabled
+          ? Str("inline-flex size-6 shrink-0 cursor-default items-center justify-center rounded-none border "
+                "border-border/60 bg-background/90 text-muted-foreground opacity-0 pointer-events-none")
+          : is_open
+                ? Str("inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-none border "
+                      "border-border bg-accent text-foreground opacity-100 shadow-xs")
+                : Str("inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-none border "
+                      "border-border/80 bg-background/95 text-muted-foreground opacity-0 shadow-xs transition-opacity "
+                      "group-hover/table:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground");
+
+  ui::Node* trigger_btn = ui.el(ui::Tag::Button, trigger_cls, ui.icon("size-3.5", ui::icons::Ellipsis))
+                              ->tab_index(-1)
+                              ->disabled(disabled)
+                              ->aria("label", "Table actions")
+                              ->data("slot", "table-menu-trigger")
+                              ->test_id("table-menu-trigger");
+
+  ui::Node* content = ui::components::DropdownMenuContent(
+      ui,
+      {.classes = "w-48",
+       .side = ui::SideBottom,
+       .align = ui::overlay::AnchoredAlign::End,
+       .loop = true,
+       .on = {.on_close_auto_focus =
+                  [core](ui::Event& e) {
+                    e.prevent_default();
+                    if (EditorCore* ec = core.ptr()) editor_keep_focus(ec);
+                  }}},
+      make_item("Add row above", EditorTableAction::AddRowBefore, can_add_row_before),
+      make_item("Add row below", EditorTableAction::AddRowAfter, can_add_row_after),
+      make_item("Delete row", EditorTableAction::DeleteRow, can_delete_row),
+      ui::components::DropdownMenuSeparator(ui, {}),
+      make_item("Add column left", EditorTableAction::AddColBefore, can_add_col_before),
+      make_item("Add column right", EditorTableAction::AddColAfter, can_add_col_after),
+      make_item("Delete column", EditorTableAction::DeleteCol, can_delete_col),
+      ui::components::DropdownMenuSeparator(ui, {}),
+      make_check("Header row", EditorTableAction::ToggleHeaderRow, has_header_row, can_header_row),
+      make_check("Header column", EditorTableAction::ToggleHeaderCol, has_header_col, can_header_col),
+      ui::components::DropdownMenuSeparator(ui, {}),
+      make_item("Merge cells", EditorTableAction::MergeCells, can_merge),
+      make_item("Split cell", EditorTableAction::SplitCell, can_split),
+      ui::components::DropdownMenuSeparator(ui, {}),
+      make_item("Delete table", EditorTableAction::DeleteTable, can_delete_table, true));
+
+  ui::Node* menu = ui::components::DropdownMenu(
+      ui,
+      {.open = is_open,
+       .on_open_change =
+           [core, slot](bool open) {
+             if (EditorCore* ec = core.ptr()) editor_set_table_menu(ec, slot, open);
+           },
+       .modal = true},
+      ui::components::DropdownMenuTrigger(ui, {.disabled = disabled}, trigger_btn), content);
+
+  return ui.div("absolute top-1 right-7 z-20", menu)
+      ->data("slot", "table-menu")
+      ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); });
+}
+
 // pos: the position before block when the preedit shows in it, else -1. slot: block's owner; marks:
 // its drawn marks, shown after the children.
 inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
@@ -2609,10 +3178,27 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
   const bool is_task_list = type_name == "task_list";
   const bool is_list_item = type_name == "list_item";
   const bool is_task_item = type_name == "task_item";
+  const bool is_table = type_name == "table";
+  const bool is_table_row = type_name == "table_row";
+  const bool is_table_header = type_name == "table_header";
+  const bool is_table_cell = type_name == "table_cell";
   const bool toggle_open = !is_toggle || block->attr("open").truthy();
   const bool task_checked = is_task_item && block->attr("checked").truthy();
   const u8 next_depth = is_bullet ? (u8)min<u32>((u32)list_depth + 1u, 2u) : list_depth;
-  ui::Node** kids = ui.alloc<ui::Node*>((u32)block->child_count() + marks);
+
+  Array<i32> table_widths;
+  bool table_all_widths = false;
+  if (is_table) {
+    if (c->table_resize.active && c->table_resize.table_slot == slot && c->table_resize.widths.len > 0) {
+      table_widths.resize(c->table_resize.widths.len);
+      for (u32 i = 0; i < c->table_resize.widths.len; ++i) table_widths[i] = c->table_resize.widths[i];
+      table_all_widths = true;
+    } else {
+      editor_table_colwidths(block, table_widths, &table_all_widths);
+    }
+  }
+
+  ui::Node** kids = ui.alloc<ui::Node*>((u32)block->child_count() + marks + 2);
   u32 k = 0;
   block->for_each([&](const model::Node* child, i32 offset, i32 index) {
     if (is_toggle && !toggle_open && index > 0) return;
@@ -2621,7 +3207,12 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
     const u64 key = shown->keys[(u32)index];
     u8 cf = is_callout ? kChildInCallout : 0;
     if (task_checked && child->is_textblock()) cf |= kChildTaskChecked;
-    if (index > 0 && (is_bullet || is_ordered || is_list_item)) cf |= kChildListFollow;
+    if (index > 0 && (is_bullet || is_ordered || is_list_item || is_table_header || is_table_cell))
+      cf |= kChildListFollow;
+    if (is_table_header) cf |= kChildInTableHeader;
+    if (is_table_cell) cf |= kChildInTableCell;
+    if (is_table && table_all_widths) cf |= kChildTableFixed;
+    if (is_table_row && (parent_flags & kChildTableFixed)) cf |= kChildTableFixed;
     const EditorChildProps props{.core = core,
                                  .node = child,
                                  .pos = shows ? at : -1,
@@ -2633,6 +3224,199 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
     kids[k++] = ui.c(editor_block_child, props)->key(key);
   });
   const bool editable = c->view.editable;
+  if (is_table) {
+    ui::Node* colgroup = nullptr;
+    i32 total_w = 0;
+    if (table_widths.len > 0) {
+      ui::Node** cols = ui.alloc<ui::Node*>(table_widths.len);
+      for (u32 i = 0; i < table_widths.len; ++i) {
+        if (table_widths[i] > 0) {
+          total_w += table_widths[i];
+          cols[i] = ui.div("table-column w-[var(--col-w)]")->var("--col-w", ui.fmt("%dpx", table_widths[i]));
+        } else {
+          cols[i] = ui.div("table-column");
+        }
+      }
+      colgroup = ui.div("table-column-group", Slice<ui::Node*>(cols, table_widths.len));
+    }
+    ui::Node* tbody = ui.el(ui::Tag::TBody, "", Slice<ui::Node*>(kids, k))->data("slot", "table-body");
+    ui::Node** table_parts = ui.alloc<ui::Node*>(2);
+    u32 tp = 0;
+    if (colgroup) table_parts[tp++] = colgroup;
+    table_parts[tp++] = tbody;
+    ui::Node* table_el = nullptr;
+    if (table_all_widths && total_w > 0) {
+      table_el = ui.el(ui::Tag::Table, "table-fixed border-collapse text-sm w-[var(--table-w)]",
+                       Slice<ui::Node*>(table_parts, tp))
+                     ->var("--table-w", ui.fmt("%dpx", total_w))
+                     ->data("slot", "table");
+    } else {
+      table_el =
+          ui.el(ui::Tag::Table, "w-full border-collapse text-sm", Slice<ui::Node*>(table_parts, tp))->data("slot", "table");
+    }
+    ui::Node* scroll_el = ui.div("min-w-0 flex-1 overflow-x-auto scrollbar-thin", table_el)
+                              ->data("slot", "table-scroll")
+                              ->on(ui::EventType::Scroll, [core](ui::Event&) {
+                                if (EditorCore* ec = core.ptr(); ec && ec->on_scroll) {
+                                  Fn<void()> fn = ec->on_scroll;
+                                  fn();
+                                }
+                              });
+    const bool controls_enabled = editable && !c->view.composing && !c->modal_open;
+    ui::Node* main_row = nullptr;
+    if (editable) {
+      ui::Node* add_col_btn =
+          ui.el(ui::Tag::Button,
+                "ml-1 flex w-5 shrink-0 cursor-pointer items-center justify-center rounded-none border border-dashed "
+                "border-border/70 bg-transparent text-muted-foreground opacity-0 transition-opacity "
+                "group-hover/table:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground",
+                ui.icon("size-3", ui::icons::Plus))
+              ->tab_index(-1)
+              ->disabled(!controls_enabled)
+              ->aria("label", "Add column")
+              ->data("slot", "table-add-col")
+              ->on(ui::EventType::PointerDown,
+                   [](ui::Event& e) {
+                     e.stop_propagation();
+                     e.prevent_default();
+                   })
+              ->on_click([core, slot](ui::Event& e) {
+                e.stop_propagation();
+                if (EditorCore* ec = core.ptr()) editor_table_append_col(ec, slot);
+              });
+      main_row = ui.div("flex w-full items-stretch", scroll_el, add_col_btn);
+    } else {
+      main_row = ui.div("flex w-full items-stretch", scroll_el);
+    }
+
+    const bool menu_open = c->table_menu_slot == slot && controls_enabled;
+    ui::Node* menu_node = ui.c(editor_table_menu,
+                               EditorTableMenuProps{.core = core,
+                                                    .slot = slot,
+                                                    .open_serial = menu_open ? (u32)c->changes : 0u,
+                                                    .is_open = (u8)(menu_open ? 1 : 0),
+                                                    .disabled = (u8)(controls_enabled ? 0 : 1)})
+                              ->key(0x7461626C656D6E75ull);
+
+    ui::Node** wrap_kids = ui.alloc<ui::Node*>(3 + marks);
+    u32 wk = 0;
+    wrap_kids[wk++] = main_row;
+    if (editable) {
+      ui::Node* add_row_btn =
+          ui.el(ui::Tag::Button,
+                "mt-1 mr-6 flex h-5 cursor-pointer items-center justify-center rounded-none border border-dashed "
+                "border-border/70 bg-transparent text-muted-foreground opacity-0 transition-opacity "
+                "group-hover/table:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground",
+                ui.icon("size-3", ui::icons::Plus))
+              ->tab_index(-1)
+              ->disabled(!controls_enabled)
+              ->aria("label", "Add row")
+              ->data("slot", "table-add-row")
+              ->on(ui::EventType::PointerDown,
+                   [](ui::Event& e) {
+                     e.stop_propagation();
+                     e.prevent_default();
+                   })
+              ->on_click([core, slot](ui::Event& e) {
+                e.stop_propagation();
+                if (EditorCore* ec = core.ptr()) editor_table_append_row(ec, slot);
+              });
+      wrap_kids[wk++] = add_row_btn;
+    }
+    wrap_kids[wk++] = menu_node;
+    (void)editor_mark_kids(ui, core, c, slot, block, marks, wrap_kids, &wk);
+    const Str wrap_cls = nested ? Str("group/table relative isolate my-3 flex w-full flex-col")
+                                : Str("group/table relative isolate flex w-full flex-col");
+    return ui.div(wrap_cls, Slice<ui::Node*>(wrap_kids, wk))->data("slot", "table-wrapper");
+  }
+  if (is_table_row) {
+    const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
+    const Str cls = marked ? Str("relative isolate border-b border-border transition-colors hover:bg-accent/50")
+                           : Str("border-b border-border transition-colors hover:bg-accent/50");
+    return ui.el(ui::Tag::Tr, cls, Slice<ui::Node*>(kids, k))->data("slot", "table-row");
+  }
+  if (is_table_header || is_table_cell) {
+    const bool fixed_widths = (parent_flags & kChildTableFixed) != 0;
+    const EditorMark* drawn = c->slots[slot].drawn.data;
+    bool cell_selected = false;
+    for (u32 i = 0; i < marks; ++i) {
+      if (drawn[i].kind == EditorMarkKind::full) {
+        cell_selected = true;
+        break;
+      }
+    }
+    if (editable) {
+      // Placed before mark kids so pointer capture stays attached to the same Element during drag.
+      kids[k++] = ui.div("absolute top-0 right-0 bottom-0 z-10 w-[6px] cursor-col-resize select-none "
+                         "hover:bg-primary/40 active:bg-primary/60")
+                      ->key(0x7461626C65726573ull)
+                      ->data("slot", "table-col-resize")
+                      ->aria("hidden", "true")
+                      ->on(ui::EventType::PointerDown,
+                           [core, slot](ui::Event& e) {
+                             e.stop_propagation();
+                             e.prevent_default();
+                             if (EditorCore* ec = core.ptr()) editor_table_resize_begin(ec, slot, e);
+                           })
+                      ->on(ui::EventType::PointerMove,
+                           [core](ui::Event& e) {
+                             EditorCore* ec = core.ptr();
+                             if (!ec || !ec->table_resize.active) return;
+                             e.stop_propagation();
+                             editor_table_resize_move(ec, e);
+                           })
+                      ->on(ui::EventType::PointerUp,
+                           [core](ui::Event& e) {
+                             EditorCore* ec = core.ptr();
+                             if (!ec || !ec->table_resize.active) return;
+                             e.stop_propagation();
+                             editor_table_resize_end(ec, e, e.button == platform::MouseButton::Left);
+                           })
+                      ->on(ui::EventType::PointerCancel, [core](ui::Event& e) {
+                        EditorCore* ec = core.ptr();
+                        if (!ec || !ec->table_resize.active) return;
+                        e.stop_propagation();
+                        editor_table_resize_end(ec, e, false);
+                      });
+    }
+    (void)editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
+    Str cls;
+    if (is_table_header) {
+      if (cell_selected) {
+        cls = fixed_widths
+                  ? Str("relative isolate h-9 min-w-[48px] px-3 py-2 text-left align-top text-xs font-semibold "
+                        "text-muted-foreground ring-1 ring-inset ring-ring/50")
+                  : Str("relative isolate h-9 min-w-[88px] px-3 py-2 text-left align-top text-xs font-semibold "
+                        "text-muted-foreground ring-1 ring-inset ring-ring/50");
+      } else {
+        cls = fixed_widths
+                  ? Str("relative isolate h-9 min-w-[48px] px-3 py-2 text-left align-top text-xs font-semibold "
+                        "text-muted-foreground")
+                  : Str("relative isolate h-9 min-w-[88px] px-3 py-2 text-left align-top text-xs font-semibold "
+                        "text-muted-foreground");
+      }
+    } else {
+      if (cell_selected) {
+        cls = fixed_widths
+                  ? Str("relative isolate min-w-[48px] px-3 py-2 text-left align-top text-sm text-foreground "
+                        "ring-1 ring-inset ring-ring/50")
+                  : Str("relative isolate min-w-[88px] px-3 py-2 text-left align-top text-sm text-foreground "
+                        "ring-1 ring-inset ring-ring/50");
+      } else {
+        cls = fixed_widths
+                  ? Str("relative isolate min-w-[48px] px-3 py-2 text-left align-top text-sm text-foreground")
+                  : Str("relative isolate min-w-[88px] px-3 py-2 text-left align-top text-sm text-foreground");
+      }
+    }
+    ui::Node* cell_el = ui.el(is_table_header ? ui::Tag::Th : ui::Tag::Td, cls, Slice<ui::Node*>(kids, k))
+                            ->data("slot", is_table_header ? Str("table-header") : Str("table-cell"));
+    if (cell_selected) cell_el->data("selected", "true");
+    const i32 colspan = block->attr("colspan").int_or(1);
+    const i32 rowspan = block->attr("rowspan").int_or(1);
+    if (colspan > 1) cell_el->attr("colspan", ui.fmt("%d", colspan));
+    if (rowspan > 1) cell_el->attr("rowspan", ui.fmt("%d", rowspan));
+    return cell_el;
+  }
   if (is_task_item) {
     Str cb_cls;
     if (editable) {
@@ -2981,6 +3765,7 @@ struct EditorViewComponentProps {
   f64 caret_blink_stop_ms = 0;
   f32 caret_width = 1;
   u8 editable = 1;
+  u8 modal_open = 0;
   EditorPlaceholder placeholder;
 };
 
@@ -3074,6 +3859,8 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
       c->blink_armed = false;
       if (c->ui && c->drag.armed) c->ui->clear_timer(c->drag.timer);
       c->drag = {};
+      c->table_resize = {};
+      c->table_menu_slot = kEditorNoSlot;
       c->focused = false;
       c->ui = nullptr;
       c->root = {};
@@ -3130,8 +3917,14 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
     editor_clear_slots(c);
   }
   const bool was_editable = c->view.editable;
+  const bool was_modal = c->modal_open;
   c->view.editable = p.editable != 0;
-  if (was_editable != c->view.editable) {
+  c->modal_open = p.modal_open != 0;
+  if (!c->view.editable || c->modal_open) {
+    if (c->table_resize.active) editor_table_resize_cancel(c);
+    if (c->table_menu_slot != kEditorNoSlot) c->table_menu_slot = kEditorNoSlot;
+  }
+  if (was_editable != c->view.editable || was_modal != c->modal_open) {
     for (u32 i = 0; i < c->slots.len; ++i)
       if (c->slots[i].live) editor_tick(c->slots[i].tick);
   }
@@ -3617,6 +4410,7 @@ inline ui::Node* editor_view(ui::Ui& ui, const EditorHandle& editor, const Edito
                                               .caret_blink_stop_ms = props.caret_blink_stop_ms,
                                               .caret_width = caret_width,
                                               .editable = (u8)(props.editable ? 1 : 0),
+                                              .modal_open = (u8)(props.modal_open ? 1 : 0),
                                               .placeholder = props.placeholder};
   // Keyed by the editor (another handle remounts the view) and the call site (two views of one
   // editor side by side keep distinct keys, so the misuse report is the only diagnostic).

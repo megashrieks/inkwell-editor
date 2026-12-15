@@ -266,6 +266,8 @@ inline void editor_free_slot(EditorCore* c, u32 s) {
     c->hover_slot = kEditorNoSlot;
     c->hover = {};
   }
+  if (c->table_menu_slot == s) c->table_menu_slot = kEditorNoSlot;
+  if (c->table_resize.active && c->table_resize.table_slot == s) c->table_resize = {};
   c->free_slots.push(s);
 }
 
@@ -309,6 +311,8 @@ inline void editor_clear_slots(EditorCore* c) {
   c->hover_slot = kEditorNoSlot;
   c->hover_link_from = c->hover_link_to = -1;
   c->hover = {};
+  c->table_menu_slot = kEditorNoSlot;
+  c->table_resize = {};
 }
 
 // The slot of the mounted owner showing the textblock around pos, or kEditorNoSlot: pos between
@@ -1153,11 +1157,37 @@ inline void editor_place_range(EditorCore* c, i32 from, i32 to, u64 run) {
   }
 }
 
-// One part of the selection: a gap cursor's bar; a head (its caret on a cursor); a node
-// selection's frame; a range's rects (a custom selection covers one or more ranges).
+// One part of the selection: a gap cursor's bar; a cell selection's selected cells; a head (its
+// caret on a cursor); a node selection's frame; a range's rects (a custom selection covers one or
+// more ranges).
 inline void editor_place_part(EditorCore* c, const model::Selection& sel, bool main, u64 run) {
   if (sel.is_gap()) {
     editor_place_gap(c, sel, main, run);
+    return;
+  }
+  if (model::is_cell_selection(sel)) {
+    Array<model::SelectedCell> cells;
+    model::selected_cells(sel, cells);
+    for (const model::SelectedCell& sc : cells) {
+      const u32 owner = editor_block_owner(c, sc.pos);
+      if (owner == kEditorNoSlot) continue;
+      editor_push_mark(c, owner, EditorMark{.kind = EditorMarkKind::full}, run);
+      editor_place_opaque(c, owner, run);
+    }
+    if (main) {
+      const u32 head_owner = editor_block_owner(c, sel.head());
+      if (head_owner != kEditorNoSlot) {
+        if (ui::Element* el = c->slots[head_owner].element.get()) {
+          c->head_slot = head_owner;
+          c->head_mark = {};
+          c->head_mark.kind = EditorMarkKind::none;
+          c->head_mark.x0 = 0;
+          c->head_mark.y0 = 0;
+          c->head_mark.x1 = el->rect.w();
+          c->head_mark.y1 = el->rect.h();
+        }
+      }
+    }
     return;
   }
   editor_place_head(c, sel, main, run);
@@ -1242,7 +1272,7 @@ inline void editor_place_marks(EditorCore* c) {
     if (b.drawn.len) editor_redraw(c, b, frame);
   }
   swap(c->marked, c->marked_next);
-  // Keep typing caret horizontally visible inside a horizontally scrollable code block.
+  // Keep typing caret / active table cell horizontally visible inside scrollable containers.
   if (head_changed && c->head_slot != kEditorNoSlot && !c->head_mark.gap && c->head_slot < c->slots.len) {
     const EditorBlockSlot& hb = c->slots[c->head_slot];
     if (hb.live && hb.shown.node && hb.shown.node->type->code) {
@@ -1259,6 +1289,40 @@ inline void editor_place_marks(EditorCore* c) {
           if (c->head_mark.x0 - pad < sx) sx = max(0.0f, c->head_mark.x0 - pad);
           else if (c->head_mark.x1 + pad > sx + sw) sx = min(max_sx, c->head_mark.x1 + pad - sw);
           if (sx != sc->scroll().x) {
+            sc->set_scroll({sx, sc->scroll().y});
+            if (c->on_scroll) {
+              Fn<void()> fn = c->on_scroll;
+              fn();
+            }
+          }
+        }
+      }
+    } else if (hb.live && doc) {
+      ui::Element* target = editor_text_owner(hb);
+      if (!target) target = hb.element.get();
+      ui::Element* sc = nullptr;
+      for (ui::Element* a = target ? target->parent : nullptr; a && a != c->root.get(); a = a->parent) {
+        const ui::Attr* sa = ui::find_attr(a, "data-slot");
+        if (sa && sa->value == Str("table-scroll")) {
+          sc = a;
+          break;
+        }
+      }
+      if (sc) {
+        const Rect sp = ui::element_box(sc, doc).padding;
+        const f32 sw = sp.x1 - sp.x0;
+        const f32 cw = sc->scroll_size().x;
+        if (sw > 0 && cw > sw + 0.5f) {
+          const Rect tb = ui::element_box(target, doc).border;
+          const f32 cur_sx = sc->scroll().x;
+          const f32 mx0 = (tb.x0 + c->head_mark.x0) - sp.x0 + cur_sx;
+          const f32 mx1 = (tb.x0 + c->head_mark.x1) - sp.x0 + cur_sx;
+          const f32 max_sx = cw - sw;
+          f32 sx = clamp(cur_sx, 0.0f, max_sx);
+          const f32 pad = 16.0f;
+          if (mx0 - pad < sx) sx = max(0.0f, mx0 - pad);
+          else if (mx1 + pad > sx + sw) sx = min(max_sx, mx1 + pad - sw);
+          if (fabsf(sx - cur_sx) > 0.5f) {
             sc->set_scroll({sx, sc->scroll().y});
             if (c->on_scroll) {
               Fn<void()> fn = c->on_scroll;
