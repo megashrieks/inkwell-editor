@@ -35,6 +35,7 @@
 #include "format/markdown_format.h"
 #include "html_export.h"
 #include "links_nav.h"
+#include "media.h"
 #include "outline.h"
 #include "platform/fs.h"
 #include "platform/platform.h"
@@ -52,12 +53,17 @@ struct Host {
   Fn<void()> close;               // closes the window (its close event comes back: request_close)
   Fn<void(const pf::FileDialogDesc&, Fn<void(const pf::FileDialogResult&)>)> file_dialog;
   Fn<void(const EditorSettings&)> save_settings;
-  Fn<bool(Str url)> open_url;    // opens a validated external URL in the default browser
-  Fn<bool(Str text)> copy_text;  // copies plain text to the clipboard
+  Fn<bool(Str url)> open_url;       // opens a validated external URL in the default browser
+  Fn<bool(Str path)> open_file;     // opens a resolved local attachment with the OS default handler
+  Fn<bool(Str path)> reveal_file;   // reveals a resolved local attachment in the OS file manager
+  Fn<bool(Str text)> copy_text;     // copies plain text to the clipboard
 };
 
 // What runs once the document is saved or dropped.
 enum class Then : u8 { None, Close, New, Open, OpenPath, CreatePage };
+
+// Insert-media modal kind.
+enum class MediaKind : u8 { None, Image, Attachment };
 
 // Active link or [[Title]] page-link preview target (from pointer hover or caret/selection).
 struct LinkPreview {
@@ -201,6 +207,19 @@ struct App {
   bool theme_cancel_keyboard = false;
   ui::StateHandle<u32> theme_tick;
   ui::Ref<ui::Element*> theme_button;
+
+  // Insert Image / Insert Attachment modal state.
+  MediaKind media_open = MediaKind::None;
+  u32 media_opens = 0;      // bumped when MediaDialog opens (MenuList preserves dialog focus)
+  u32 media_field_rev = 0;  // bumped when Browse populates fields so Inputs reset to new defaults
+  String media_src;
+  String media_alt;         // alt text (Image) or display name (Attachment)
+  String media_caption;     // optional caption/title (Image)
+  String media_mime;        // inferred MIME type (Attachment)
+  i64 media_size = -1;      // file size in bytes (Attachment), or -1 if unknown
+  String media_error;
+  ui::StateHandle<u32> media_tick;
+  ui::Ref<ui::Element*> media_src_el;
 
   // The file read before EditorApp's first render, which takes it: main() reads the file before
   // the window shows its first frame.
@@ -530,6 +549,19 @@ inline bool same_name(Str a, Str b) {
 
 inline const pf::FileFilter kMarkdownFiles[] = {{"Markdown", "*.md;*.markdown"}, {"All files", "*.*"}};
 inline const pf::FileFilter kHtmlFiles[] = {{"HTML", "*.html;*.htm"}, {"All files", "*.*"}};
+inline const pf::FileFilter kImageFiles[] = {
+    {"Images", "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg"},
+    {"All files", "*.*"},
+};
+inline const pf::FileFilter kAllFiles[] = {{"All files", "*.*"}};
+
+inline Str doc_dir(const App* app) {
+  return (app && app->path.len()) ? fs::path_parent(app->path.str()) : Str();
+}
+
+inline void media_bump(App* app) {
+  if (app && app->media_tick.alive()) app->media_tick.set(app->media_tick.get() + 1);
+}
 
 inline void persist_settings(App* app) {
   if (app->host.save_settings) app->host.save_settings(app->settings);
@@ -558,9 +590,15 @@ inline const model::PluginKey kFileKey{"editor-app-file"};
 
 bool file_command(const model::Command& self, const model::EditorState& state, const model::DispatchFn* dispatch,
                   model::ViewLike* view);
+bool media_command(const model::Command& self, const model::EditorState& state, const model::DispatchFn* dispatch,
+                   model::ViewLike* view);
 
 inline model::Command file_cmd(App* app, FileAct act) {
   return model::Command{.run = file_command, .a = (i32)act, .p = app, .multi = true};
+}
+
+inline model::Command media_cmd(App* app, MediaKind kind) {
+  return model::Command{.run = media_command, .a = (i32)kind, .p = app, .multi = true};
 }
 
 inline model::RcRef file_field_init(const model::Plugin* plugin, const model::StateInit&, const model::EditorState&) {
@@ -589,6 +627,19 @@ inline model::PluginRef file_plugin(App* app) {
   spec.priority = 0;  // after the history (100): undo_depth of the new state is known in apply
   spec.state.init = file_field_init;
   spec.state.apply = file_field_apply;
+  spec.commands = {commands, IW_COUNT(commands)};
+  spec.data = app;
+  return model::plugin_create(spec);
+}
+
+inline model::PluginRef media_plugin(App* app) {
+  const model::NamedCommand commands[] = {
+      {"openImageInsert", media_cmd(app, MediaKind::Image)},
+      {"openAttachmentInsert", media_cmd(app, MediaKind::Attachment)},
+  };
+  model::PluginSpec spec;
+  spec.name = "editor-app-media";
+  spec.priority = 0;
   spec.commands = {commands, IW_COUNT(commands)};
   spec.data = app;
   return model::plugin_create(spec);
@@ -1625,6 +1676,7 @@ inline model::StateRef empty_state(App* app) {
   };
   const Slice<const model::KeyBinding> bindings = {keys, IW_COUNT(keys)};
   app->plugin_list.push(file_plugin(app));
+  if (app->plugins == PluginSet::All) app->plugin_list.push(media_plugin(app));
   app->plugin_list.push(outline_plugin(app));
   app->plugin_list.push(count_plugin(app));
   app->plugin_list.push(find_plugin(app));
@@ -2341,7 +2393,342 @@ inline void request(App* app, Then then) {
 
 inline bool file_busy(const App* app) {
   return app->loading || app->saving || app->creating_page || app->leaving || app->stopped || app->dialog ||
-         app->ask != Then::None || app->drop_open || app->theme_open;
+         app->ask != Then::None || app->drop_open || app->theme_open || app->media_open != MediaKind::None;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Images and attachments: insertion (dialog and drag-and-drop) and attachment open/reveal.
+
+inline bool media_has_scheme_prefix(Str raw) {
+  usize start = 0;
+  while (start < raw.len() && (raw[start] == ' ' || raw[start] == '\t')) ++start;
+  Str s = sub(raw, start);
+  if (s.len() >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':')
+    return false;
+  for (usize i = 0; i < s.len(); ++i) {
+    const char c = s[i];
+    if (c == '/' || c == '\\' || c == '?' || c == '#') return false;
+    if (c == ':') return i > 0;
+  }
+  return false;
+}
+
+inline bool open_attachment(App* app, Str raw_href) {
+  if (!app || app->stopped) return false;
+  const Str trimmed = media_trim_ascii(raw_href);
+  if (!trimmed.len()) {
+    app->status.clear();
+    app->status.append("Attachment has no file path");
+    bump(app);
+    return false;
+  }
+  if (media_is_remote_http_url(trimmed)) return open_external_url(app, trimmed);
+  String resolved;
+  if (!media_resolve_path(doc_dir(app), trimmed, &resolved)) {
+    app->status.clear();
+    if (media_has_scheme_prefix(trimmed))
+      app->status.append("Blocked unsafe attachment target");
+    else if (!doc_dir(app).len())
+      app->status.append("Save document first to open relative attachments");
+    else
+      app->status.append("Attachment file not found");
+    bump(app);
+    return false;
+  }
+  bool is_dir = false;
+  if (!media_stat_file(resolved.str(), nullptr, &is_dir) || is_dir) {
+    app->status.clear();
+    app->status.append("Attachment file not found");
+    bump(app);
+    return false;
+  }
+  if (!app->host.open_file) return false;
+  const bool ok = app->host.open_file(resolved.str());
+  if (!ok) {
+    app->status.clear();
+    app->status.append("Could not open attachment");
+    bump(app);
+  }
+  return ok;
+}
+
+inline bool reveal_attachment(App* app, Str raw_href) {
+  if (!app || app->stopped) return false;
+  const Str trimmed = media_trim_ascii(raw_href);
+  if (!trimmed.len()) {
+    app->status.clear();
+    app->status.append("Attachment has no file path");
+    bump(app);
+    return false;
+  }
+  if (media_is_remote_http_url(trimmed)) {
+    app->status.clear();
+    app->status.append("Remote URL cannot be revealed in folder");
+    bump(app);
+    return false;
+  }
+  String resolved;
+  if (!media_resolve_path(doc_dir(app), trimmed, &resolved)) {
+    app->status.clear();
+    if (media_has_scheme_prefix(trimmed))
+      app->status.append("Blocked unsafe attachment target");
+    else if (!doc_dir(app).len())
+      app->status.append("Save document first to reveal relative attachments");
+    else
+      app->status.append("Attachment file not found");
+    bump(app);
+    return false;
+  }
+  if (!media_stat_file(resolved.str(), nullptr, nullptr)) {
+    app->status.clear();
+    app->status.append("Attachment file not found");
+    bump(app);
+    return false;
+  }
+  if (!app->host.reveal_file) return false;
+  const bool ok = app->host.reveal_file(resolved.str());
+  if (!ok) {
+    app->status.clear();
+    app->status.append("Could not reveal attachment");
+    bump(app);
+  }
+  return ok;
+}
+
+inline model::NodeRef make_image_node(const model::Schema* schema, Str src, Str alt, Str caption) {
+  if (!schema) return {};
+  const model::NodeType* type = schema->node_type("image");
+  if (!type) return {};
+  String clean_alt, clean_cap;
+  media_sanitize_inline(alt, clean_alt);
+  media_sanitize_inline(caption, clean_cap);
+  const model::AttrInit init[] = {
+      {"src", model::Value::string(src)},
+      {"alt", model::Value::string(clean_alt.str())},
+      {"title", clean_cap.len() ? model::Value::string(clean_cap.str()) : model::Value()},
+      {"align", model::Value::string("center")},
+  };
+  const char* err = nullptr;
+  model::AttrsRef attrs = type->compute_attrs({init, IW_COUNT(init)}, &err);
+  if (err || !attrs) return {};
+  return type->create(attrs.get());
+}
+
+inline model::NodeRef make_attachment_node(const model::Schema* schema, Str href, Str name, i64 size, Str mime) {
+  if (!schema) return {};
+  const model::NodeType* type = schema->node_type("attachment");
+  if (!type) return {};
+  String clean_name;
+  media_sanitize_inline(name, clean_name);
+  if (!clean_name.len()) {
+    const Str fallback = fs::path_name(href);
+    media_sanitize_inline(fallback.len() ? fallback : href, clean_name);
+  }
+  const model::AttrInit init[] = {
+      {"href", model::Value::string(href)},
+      {"name", model::Value::string(clean_name.str())},
+      {"size", size >= 0 ? model::Value(size) : model::Value()},
+      {"mime", model::Value::string(mime)},
+  };
+  const char* err = nullptr;
+  model::AttrsRef attrs = type->compute_attrs({init, IW_COUNT(init)}, &err);
+  if (err || !attrs) return {};
+  return type->create(attrs.get());
+}
+
+inline bool can_insert_media(const model::EditorState& state, MediaKind kind) {
+  if (kind == MediaKind::None) return false;
+  if (state.selection.from_pos().parent()->type->code) return false;
+  const Str type_name = kind == MediaKind::Image ? Str("image") : Str("attachment");
+  const model::NodeType* type = state.schema()->node_type(type_name);
+  if (!type) return false;
+  model::NodeRef probe =
+      kind == MediaKind::Image ? make_image_node(state.schema(), "x", "", "")
+                               : make_attachment_node(state.schema(), "x", "x", -1, "");
+  if (!probe) return false;
+  const model::Node* raw[] = {probe.get()};
+  const model::DocSlice slice{model::Fragment::from_array({raw, 1}), 0, 0};
+  model::Transaction tr = state.tr();
+  tr.replace_selection(slice);
+  return tr.doc_changed();
+}
+
+inline bool insert_media_nodes(App* app, Slice<const model::NodeRef> nodes) {
+  if (!app || !app->ed.alive() || app->read_only.len() || app->loading || !nodes.len) return false;
+  const model::StateRef state = app->ed.state();
+  if (!state || state->selection.from_pos().parent()->type->code) return false;
+  Array<const model::Node*> raw;
+  raw.reserve(nodes.len);
+  for (const model::NodeRef& n : nodes)
+    if (n) raw.push(n.get());
+  if (!raw.len) return false;
+  const model::DocSlice slice{model::Fragment::from_array(raw.slice()), 0, 0};
+  model::Transaction tr = state->tr();
+  tr.replace_selection(slice);
+  if (!tr.doc_changed()) return false;
+  const model::Selection sel = tr.selection();
+  if (sel.is_node() && sel.node() &&
+      (sel.node()->type->name == "image" || sel.node()->type->name == "attachment")) {
+    const i32 to = sel.to();
+    const model::ResolvedPos after = model::resolve(tr.doc.get(), to);
+    const model::NodeType* def = model::default_block_at(after.parent()->content_match_at(after.index()));
+    if (def && def->is_textblock && after.index() == after.parent()->child_count()) {
+      model::NodeRef block = def->create();
+      if (block) {
+        tr.insert(to, block.get());
+        tr.set_selection(model::text_selection(tr.doc.get(), to + 1));
+      }
+    }
+  }
+  tr.scroll_into_view();
+  model::close_history(tr);
+  app->ed.dispatch(tr);
+  return true;
+}
+
+inline void media_open_dialog(App* app, MediaKind kind) {
+  if (!app || kind == MediaKind::None || app->read_only.len() || file_busy(app) || app->exporting) return;
+  if (app->ed.view() && app->ed.view()->composing) return;
+  app->media_open = kind;
+  ++app->media_opens;
+  ++app->media_field_rev;
+  app->media_src.clear();
+  app->media_alt.clear();
+  app->media_caption.clear();
+  app->media_mime.clear();
+  app->media_size = -1;
+  app->media_error.clear();
+  media_bump(app);
+  bump(app);
+}
+
+inline void media_close(App* app) {
+  if (!app || app->media_open == MediaKind::None || app->dialog) return;
+  app->media_open = MediaKind::None;
+  app->media_error.clear();
+  media_bump(app);
+  bump(app);
+}
+
+inline void media_browse(App* app) {
+  if (!app || app->media_open == MediaKind::None || !app->host.file_dialog || app->dialog || app->stopped) return;
+  const MediaKind kind = app->media_open;
+  app->dialog = true;
+  const pf::FileDialogDesc desc = {
+      .kind = pf::FileDialogKind::Open,
+      .folder = doc_dir(app),
+      .filters = kind == MediaKind::Image ? Slice<const pf::FileFilter>{kImageFiles, IW_COUNT(kImageFiles)}
+                                          : Slice<const pf::FileFilter>{kAllFiles, IW_COUNT(kAllFiles)},
+  };
+  app->host.file_dialog(desc, [app, kind](const pf::FileDialogResult& r) {
+    app->dialog = false;
+    if (app->stopped || app->media_open != kind) {
+      bump(app);
+      return;
+    }
+    if (r.paths.len) {
+      const Str picked = r.paths[0];
+      String stored;
+      if (media_make_stored_path(doc_dir(app), picked, &stored)) {
+        app->media_src = move(stored);
+      } else {
+        app->media_src.clear();
+        app->media_src.append(picked);
+      }
+      if (kind == MediaKind::Image) {
+        if (!app->media_alt.len()) {
+          String stem;
+          media_sanitize_inline(media_file_stem(fs::path_name(picked)), stem);
+          app->media_alt = move(stem);
+        }
+      } else {
+        if (!app->media_alt.len()) {
+          String nm;
+          media_sanitize_inline(fs::path_name(picked), nm);
+          app->media_alt = move(nm);
+        }
+        i64 sz = -1;
+        bool is_dir = false;
+        app->media_size = (media_stat_file(picked, &sz, &is_dir) && !is_dir) ? sz : -1;
+        app->media_mime.clear();
+        app->media_mime.append(media_mime_for_path(picked));
+      }
+      app->media_error.clear();
+      ++app->media_field_rev;
+      media_bump(app);
+    }
+    bump(app);
+  });
+  bump(app);
+}
+
+inline bool media_submit(App* app) {
+  if (!app || app->media_open == MediaKind::None || app->dialog || !app->ed.alive() || app->read_only.len() ||
+      app->loading)
+    return false;
+  const model::StateRef state = app->ed.state();
+  if (!state) return false;
+  String clean_src, err;
+  if (!media_validate_insert_src(app->media_src.str(), &clean_src, &err)) {
+    app->media_error = move(err);
+    media_bump(app);
+    return false;
+  }
+  String stored;
+  if (!media_is_remote_http_url(clean_src.str()) && media_make_stored_path(doc_dir(app), clean_src.str(), &stored)) {
+    clean_src = move(stored);
+  }
+  model::NodeRef node;
+  if (app->media_open == MediaKind::Image) {
+    node = make_image_node(state->schema(), clean_src.str(), app->media_alt.str(), app->media_caption.str());
+  } else {
+    i64 size = app->media_size;
+    String mime;
+    if (app->media_mime.len()) {
+      mime.append(app->media_mime.str());
+    } else {
+      mime.append(media_mime_for_path(clean_src.str()));
+    }
+    if (size < 0 && !media_is_remote_http_url(clean_src.str())) {
+      String resolved;
+      if (media_resolve_path(doc_dir(app), clean_src.str(), &resolved)) {
+        i64 sz = -1;
+        bool is_dir = false;
+        if (media_stat_file(resolved.str(), &sz, &is_dir) && !is_dir) size = sz;
+      }
+    }
+    node = make_attachment_node(state->schema(), clean_src.str(), app->media_alt.str(), size, mime.str());
+  }
+  if (!node) {
+    app->media_error.clear();
+    app->media_error.append("Cannot insert at the current position");
+    media_bump(app);
+    return false;
+  }
+  const model::NodeRef arr[] = {move(node)};
+  if (!insert_media_nodes(app, {arr, 1})) {
+    app->media_error.clear();
+    app->media_error.append("Cannot insert at the current position");
+    media_bump(app);
+    return false;
+  }
+  media_close(app);
+  return true;
+}
+
+inline bool media_command(const model::Command& self, const model::EditorState& state, const model::DispatchFn* dispatch,
+                          model::ViewLike* view) {
+  App* app = (App*)self.p;
+  const MediaKind kind = (MediaKind)self.a;
+  if (!app || app->read_only.len() || file_busy(app) || app->exporting) return false;
+  if ((view && view->composing) || (app->ed.view() && app->ed.view()->composing)) return false;
+  if (!can_insert_media(state, kind)) return false;
+  if (!dispatch) return true;
+  // Emit a 0-step transaction so suggest_menu's run_in_place commits the deleted "/image" trigger.
+  model::Transaction tr = state.tr();
+  (*dispatch)(tr);
+  media_open_dialog(app, kind);
+  return true;
 }
 
 // Opens an existing path (from Recent Files, drag-and-drop, or [[Title]] page links), asking first when dirty.
@@ -2379,22 +2766,55 @@ inline void open_recent(App* app, usize index) {
   request_open_path(app, target.str());
 }
 
-// Opens the first supported Markdown or text file from a drop payload, prompting if dirty.
+// Opens the first supported Markdown/text file from a drop payload, or inserts dropped images and
+// attachments into the active document in a single undoable transaction.
 inline bool handle_file_drop(App* app, Slice<const Str> files) {
-  if (file_busy(app)) return false;
+  if (file_busy(app) || app->exporting || !files.len) return false;
   for (const Str& path : files) {
     if (is_supported_drop_file(path)) {
       request_open_path(app, path);
       return true;
     }
   }
-  if (files.len) {
-    const Str name = fs::path_name(files[0]);
+  if (!app->ed.alive()) return false;
+  if (app->ed.view() && app->ed.view()->composing) return false;
+  if (app->read_only.len()) {
     app->status.clear();
-    if (name.len()) app->status.appendf("Could not open %.*s: unsupported file type", (int)name.len(), name.ptr);
-    else app->status.append("Could not open file: unsupported file type");
+    app->status.append("Cannot insert files: document is read-only");
     bump(app);
+    return false;
   }
+  const model::StateRef state = app->ed.state();
+  const model::Schema* schema = state ? state->schema() : nullptr;
+  if (schema && !state->selection.from_pos().parent()->type->code &&
+      (schema->node_type("image") || schema->node_type("attachment"))) {
+    Array<model::NodeRef> nodes;
+    for (const Str& path : files) {
+      i64 sz = -1;
+      bool is_dir = false;
+      if (!media_stat_file(path, &sz, &is_dir) || is_dir) continue;
+      String stored;
+      if (!media_make_stored_path(doc_dir(app), path, &stored)) continue;
+      const Str name = fs::path_name(path);
+      if (media_is_image_file(path) && schema->node_type("image")) {
+        model::NodeRef n = make_image_node(schema, stored.str(), media_file_stem(name), "");
+        if (n) nodes.push(move(n));
+      } else if (schema->node_type("attachment")) {
+        model::NodeRef n = make_attachment_node(schema, stored.str(), name, sz, media_mime_for_path(path));
+        if (n) nodes.push(move(n));
+      }
+    }
+    if (nodes.len && insert_media_nodes(app, nodes.slice())) {
+      app->status.clear();
+      bump(app);
+      return true;
+    }
+  }
+  const Str name = fs::path_name(files[0]);
+  app->status.clear();
+  if (name.len()) app->status.appendf("Could not open %.*s: unsupported file type", (int)name.len(), name.ptr);
+  else app->status.append("Could not open file: unsupported file type");
+  bump(app);
   return false;
 }
 
@@ -2404,7 +2824,7 @@ inline bool handle_drop_event(App* app, const pf::Event& e, pf::DropEffect* out_
   if (e.kind == pf::EventKind::DragEnter || e.kind == pf::EventKind::DragOver) {
     if ((e.formats & pf::FormatFiles) == 0) return false;
     app->file_drag = true;
-    const bool ok = !file_busy(app);
+    const bool ok = !file_busy(app) && !app->exporting;
     if (out_effect) *out_effect = ok ? pf::DropCopy : pf::DropNone;
     return true;
   }
@@ -2490,6 +2910,10 @@ inline bool request_close(App* app) {
     theme_close(app, false);
     return false;
   }
+  if (app->media_open != MediaKind::None) {
+    media_close(app);
+    return false;
+  }
   if (app->saving) {
     app->after_save = Then::Close;
     return false;
@@ -2527,7 +2951,7 @@ inline bool file_command(const model::Command& self, const model::EditorState&, 
   App* app = (App*)self.p;
   const FileAct act = (FileAct)self.a;
   if (app->loading || app->leaving || app->stopped || app->dialog || app->ask != Then::None || app->drop_open ||
-      app->theme_open || app->creating_page)
+      app->theme_open || app->media_open != MediaKind::None || app->creating_page)
     return false;
   if (app->saving && act != FileAct::Save) return false;
   if (!dispatch) return true;

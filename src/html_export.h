@@ -197,6 +197,21 @@ figure.ink-images-image { margin: 1.25em 0; }
 figure.ink-images-image[data-align="center"] { text-align: center; }
 figure.ink-images-image[data-align="right"] { text-align: right; }
 img.ink-images-img { max-width: 100%; height: auto; border-radius: 6px; }
+a[data-attachment] {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.75em 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--subtle);
+  color: var(--fg);
+  font-size: 0.92em;
+  font-weight: 500;
+  text-decoration: none;
+}
+a[data-attachment]:hover { text-decoration: underline; }
 span.ink-mention, span.ink-page-link {
   display: inline-block;
   padding: 0.05em 0.42em;

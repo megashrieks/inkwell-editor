@@ -142,17 +142,21 @@
 // their block.
 #include "editor/block_viewport.h"
 #include "editor/editor_hooks.h"
+#include "media.h"
 #include "model/commands.h"
 #include "model/history.h"
 #include "model/model.h"
+#include "model/plugins/basics.h"
 #include "model/plugins/lists.h"
 #include "model/plugins/tables.h"
 #include "model/plugins/toggle.h"
 #include "model/state.h"
 #include "text/color_run.h"
 #include "text/text_layout.h"
+#include "ui/components/input.h"
 #include "ui/components/menu.h"
 #include "ui/icons.h"
+#include "ui/images.h"
 #include "ui/paint.h"
 #include "ui/runtime.h"
 #include "ui/text_input.h"
@@ -250,6 +254,11 @@ struct EditorViewProps {
   Fn<void()> on_hover_change{};
   // Called by a code block's Copy button to copy plain code text to the clipboard.
   Fn<bool(Str)> on_copy_code{};
+  // Directory of the open document for resolving relative image/attachment paths (empty if unsaved).
+  Str doc_dir;
+  // Called by an attachment card's Open / Reveal buttons with the raw href attribute.
+  Fn<void(Str)> on_open_attachment{};
+  Fn<void(Str)> on_reveal_attachment{};
   // false: keys only move the selection (keymaps marked edit_only are skipped, any other document
   // change from a key or typed text is dropped) and typing inserts nothing
   bool editable = true;
@@ -541,6 +550,10 @@ struct EditorCore {
   Fn<void()> on_scroll;
   Fn<void()> on_hover_change;
   Fn<bool(Str)> on_copy_code;
+  String doc_dir;
+  u32 doc_dir_rev = 0;
+  Fn<void(Str)> on_open_attachment;
+  Fn<void(Str)> on_reveal_attachment;
   // Drawn-mark buffers of owners that hold no marks: an owner drawing its first mark takes one, so
   // carets moving between blocks and rows scrolling in and out allocate nothing after warm-up.
   Array<Array<EditorMark>> spare_drawn;
@@ -643,6 +656,17 @@ struct EditorCore {
     Array<i32> widths;
   } table_resize;
   u32 table_menu_slot = kEditorNoSlot;
+  // Interactive image width resize preview (committed as one undoable set_node_markup on release).
+  struct ImageResize {
+    bool active = false;
+    u32 slot = kEditorNoSlot;
+    i8 side = 1;
+    u32 pointer = 0;
+    f32 start_x = 0;
+    f32 start_w = 0;
+    f32 current_w = 0;
+    f32 max_w = 640.0f;
+  } image_resize;
 
   EditorCore() = default;
   EditorCore(EditorCore&&) = default;
@@ -731,6 +755,8 @@ inline u32 editor_block_owner(EditorCore* c, i32 pos);
 inline void editor_table_resize_cancel(EditorCore* c);
 inline void editor_set_table_menu(EditorCore* c, u32 table_slot, bool open);
 inline void editor_tick_tables(EditorCore* c);
+inline void editor_image_resize_cancel(EditorCore* c);
+inline void editor_tick_media(EditorCore* c);
 inline void editor_hover_move(EditorCore* c, ui::Event& e);
 inline void editor_hover_clear(EditorCore* c);
 inline bool editor_link_at_local(EditorCore* c, i32 pos, V2 local, i32* out_from, i32* out_to, String* out_href);
@@ -1298,6 +1324,7 @@ inline void editor_adopt(EditorCore* c, const model::EditorState& old, const mod
     editor_hover_clear(c);
     if (c->table_resize.active) editor_table_resize_cancel(c);
     if (c->table_menu_slot != kEditorNoSlot) editor_set_table_menu(c, c->table_menu_slot, false);
+    if (c->image_resize.active) editor_image_resize_cancel(c);
   }
   const bool same = same_doc && old.selection.eq(now.selection);
   const model::Selection& main = now.selection.main();
@@ -1693,6 +1720,138 @@ inline void editor_table_resize_end(EditorCore* c, ui::Event& e, bool commit) {
   editor_tick(c->placer);
 }
 
+constexpr f32 kImageMinWidth = 48.0f;
+constexpr f32 kImageMaxWidth = 1600.0f;
+
+inline void editor_tick_media(EditorCore* c) {
+  if (!c) return;
+  for (u32 i = 0; i < c->slots.len; ++i) {
+    const EditorBlockSlot& b = c->slots[i];
+    if (!b.live || !b.shown.node) continue;
+    const Str name = b.shown.node->type->name;
+    if (name == "image" || name == "attachment") editor_tick(b.tick);
+  }
+}
+
+inline void editor_image_resize_cancel(EditorCore* c) {
+  if (!c || !c->image_resize.active) return;
+  const u32 slot = c->image_resize.slot;
+  const u32 pid = c->image_resize.pointer;
+  c->image_resize = {};
+  if (ui::Document* doc = c->ui ? c->ui->document() : nullptr) ui::release_pointer_capture(doc, pid);
+  if (slot < c->slots.len && c->slots[slot].live) editor_tick(c->slots[slot].tick);
+  editor_tick(c->placer);
+}
+
+inline void editor_image_resize_begin(EditorCore* c, u32 slot, i8 side, ui::Element* frame_el, ui::Element* block_el,
+                                      ui::Event& e) {
+  if (!c || !c->view.editable || c->view.composing || c->modal_open || !c->ui || !c->view.state) return;
+  if (e.button != platform::MouseButton::Left) return;
+  if (slot >= c->slots.len || !c->slots[slot].live) return;
+  model::StateRef keep;
+  i32 pos = -1;
+  const model::Node* node = nullptr;
+  if (!editor_control_target(c, slot, "image", &keep, &pos, &node)) return;
+  if (c->table_resize.active) editor_table_resize_cancel(c);
+  if (c->table_menu_slot != kEditorNoSlot) editor_set_table_menu(c, c->table_menu_slot, false);
+  const f32 block_w = block_el ? (block_el->rect.x1 - block_el->rect.x0) : 640.0f;
+  const f32 max_w = block_w >= kImageMinWidth ? clamp(block_w, kImageMinWidth, kImageMaxWidth) : kImageMaxWidth;
+  const f32 stored_w = editor_app::media_parse_width_px(node->attr("width"));
+  const f32 measured_w = frame_el ? (frame_el->rect.x1 - frame_el->rect.x0) : 0.0f;
+  const f32 base_w = stored_w > 0.0f ? stored_w : (measured_w > 0.0f ? measured_w : 240.0f);
+  const f32 start_w = clamp(base_w, kImageMinWidth, max_w);
+  c->image_resize.active = true;
+  c->image_resize.slot = slot;
+  c->image_resize.side = side < 0 ? (i8)-1 : (i8)1;
+  c->image_resize.pointer = e.pointer.id;
+  c->image_resize.start_x = e.pos.x;
+  c->image_resize.start_w = start_w;
+  c->image_resize.current_w = start_w;
+  c->image_resize.max_w = max_w;
+  if (ui::Document* doc = c->ui->document(); doc && e.target) ui::set_pointer_capture(doc, e.target, e.pointer.id);
+  e.prevent_default();
+  e.stop_propagation();
+  editor_tick(c->slots[slot].tick);
+  editor_keep_focus(c);
+}
+
+inline void editor_image_resize_move(EditorCore* c, ui::Event& e) {
+  if (!c || !c->image_resize.active || e.pointer.id != c->image_resize.pointer) return;
+  const f32 delta = (e.pos.x - c->image_resize.start_x) * (f32)c->image_resize.side;
+  const f32 next_w = floorf(clamp(c->image_resize.start_w + delta, kImageMinWidth, c->image_resize.max_w) + 0.5f);
+  if (next_w == c->image_resize.current_w) return;
+  c->image_resize.current_w = next_w;
+  const u32 slot = c->image_resize.slot;
+  if (slot < c->slots.len && c->slots[slot].live) editor_tick(c->slots[slot].tick);
+  editor_tick(c->placer);
+}
+
+inline void editor_image_resize_end(EditorCore* c, ui::Event& e, bool commit) {
+  if (!c || !c->image_resize.active || e.pointer.id != c->image_resize.pointer) return;
+  const u32 slot = c->image_resize.slot;
+  const u32 pid = c->image_resize.pointer;
+  const f32 start_w = c->image_resize.start_w;
+  const f32 current_w = c->image_resize.current_w;
+  c->image_resize = {};
+  if (ui::Document* doc = c->ui ? c->ui->document() : nullptr) ui::release_pointer_capture(doc, pid);
+  const bool moved = commit && fabsf(current_w - start_w) >= 1.0f;
+  if (moved && !c->view.composing && !c->modal_open) {
+    model::StateRef keep;
+    i32 pos = -1;
+    const model::Node* node = nullptr;
+    if (editor_control_target(c, slot, "image", &keep, &pos, &node)) {
+      model::Transaction tr = keep->tr();
+      tr.set_node_attribute(pos, "width", model::Value((i64)lroundf(current_w)));
+      editor_dispatch_control(c, tr);
+      return;
+    }
+  }
+  if (slot < c->slots.len && c->slots[slot].live) editor_tick(c->slots[slot].tick);
+  editor_tick(c->placer);
+}
+
+inline bool editor_image_set_align(EditorCore* c, u32 slot, Str align) {
+  if (!c || !c->view.editable || c->view.composing || c->modal_open) return false;
+  if (align != "left" && align != "center" && align != "right") return false;
+  model::StateRef keep;
+  i32 pos = -1;
+  const model::Node* node = nullptr;
+  if (!editor_control_target(c, slot, "image", &keep, &pos, &node)) return false;
+  if (node->attr("align").str() == align) {
+    editor_keep_focus(c);
+    return true;
+  }
+  model::Transaction tr = keep->tr();
+  tr.set_node_attribute(pos, "align", model::Value::string(align));
+  return editor_dispatch_control(c, tr);
+}
+
+inline bool editor_image_commit_meta(EditorCore* c, u32 slot, Str alt, Str caption) {
+  if (!c || !c->view.editable || c->view.composing || c->modal_open) return false;
+  model::StateRef keep;
+  i32 pos = -1;
+  const model::Node* node = nullptr;
+  if (!editor_control_target(c, slot, "image", &keep, &pos, &node)) return false;
+  String clean_alt;
+  editor_app::media_sanitize_inline(alt, clean_alt);
+  String clean_cap;
+  editor_app::media_sanitize_inline(caption, clean_cap);
+  const Str old_alt = node->attr("alt").str();
+  const model::Value& old_title = node->attr("title");
+  const bool old_has_title = old_title.is_string();
+  const Str old_cap = old_has_title ? old_title.str() : Str();
+  const bool title_same = !clean_cap.len() ? !old_has_title : (old_has_title && old_cap == clean_cap.str());
+  if (clean_alt.str() == old_alt && title_same) {
+    editor_keep_focus(c);
+    return true;
+  }
+  model::Transaction tr = keep->tr();
+  tr.set_node_attribute(pos, "alt", model::Value::string(clean_alt.str()));
+  // Empty caption must be stored as null so Markdown serialization succeeds cleanly.
+  tr.set_node_attribute(pos, "title", !clean_cap.len() ? model::Value() : model::Value::string(clean_cap.str()));
+  return editor_dispatch_control(c, tr);
+}
+
 inline bool editor_table_append_row(EditorCore* c, u32 table_slot) {
   if (!c || !c->view.editable || c->view.composing || c->modal_open) return false;
   model::StateRef keep;
@@ -1887,6 +2046,12 @@ inline void editor_key_down(ui::Ref<EditorCore> core, ui::Event& e) {
     e.stop_propagation();
     return;
   }
+  if (c->image_resize.active && e.key == platform::Key::Escape) {
+    editor_image_resize_cancel(c);
+    e.prevent_default();
+    e.stop_propagation();
+    return;
+  }
   constexpr u8 kMod = model::kMacKeys ? platform::ModSuper : platform::ModCtrl;
   const bool want_table_menu =
       (e.key == platform::Key::Menu && e.mods == 0) ||
@@ -1961,7 +2126,9 @@ inline void editor_compose(EditorCore* c, Str text, u32 caret) {
   if (starting) {
     if (c->table_resize.active) editor_table_resize_cancel(c);
     if (c->table_menu_slot != kEditorNoSlot) editor_set_table_menu(c, c->table_menu_slot, false);
+    if (c->image_resize.active) editor_image_resize_cancel(c);
     editor_tick_tables(c);
+    editor_tick_media(c);
   }
   i32 from = 0, to = 0;
   u64 key = 0;
@@ -1981,6 +2148,7 @@ inline void editor_compose_end(EditorCore* c, Str committed) {
     c->view.composing = false;
     editor_hide_preedit(c);
     editor_tick_tables(c);
+    editor_tick_media(c);
   }
   if (!committed.len() || !c->view.state) return;
   const u64 time = c->ui ? c->ui->now() : 0;
@@ -2542,6 +2710,8 @@ inline Str editor_row_spacing(const model::Node* block) {
   if (block->type->name == "callout") return "py-3";
   if (block->type->name == "toggle") return "py-1.5";
   if (block->type->name == "table") return "py-3";
+  if (block->type->name == "image") return "py-3";
+  if (block->type->name == "attachment") return "py-2";
   if (block->type->name == "heading") {
     const i32 level = block->attr("level").int_or(1);
     if (level <= 1) return "pb-4";
@@ -3162,6 +3332,595 @@ inline ui::Node* editor_table_menu(ui::Ui& ui, const EditorTableMenuProps& p) {
       ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); });
 }
 
+// Inline alt-text / caption draft owned by one editor_image_block instance. Stored inside a
+// ui::Ref so event handlers only capture [core, slot, meta] (20 bytes).
+struct EditorImageMetaState {
+  bool open = false;
+  u32 rev = 0;
+  const model::Node* node_ptr = nullptr;
+  String alt;
+  String caption;
+  ui::StateHandle<u32> tick;
+};
+
+inline void editor_image_meta_open(EditorCore* ec, u32 slot, EditorImageMetaState* st) {
+  if (!st || !ec || !ec->view.editable || ec->view.composing || ec->modal_open) return;
+  model::StateRef keep;
+  i32 pos = -1;
+  const model::Node* nd = nullptr;
+  if (!editor_control_target(ec, slot, "image", &keep, &pos, &nd)) return;
+  st->alt.clear();
+  st->alt.append(nd->attr("alt").str());
+  st->caption.clear();
+  const model::Value& tv = nd->attr("title");
+  if (tv.is_string()) st->caption.append(tv.str());
+  st->node_ptr = nd;
+  st->open = true;
+  ++st->rev;
+  if (st->tick.alive()) st->tick.update([](u32& v) { ++v; });
+}
+
+inline void editor_image_meta_save(EditorCore* ec, u32 slot, EditorImageMetaState* st) {
+  if (!st || !ec) return;
+  editor_image_commit_meta(ec, slot, st->alt.str(), st->caption.str());
+  st->open = false;
+  if (st->tick.alive()) st->tick.update([](u32& v) { ++v; });
+  editor_keep_focus(ec);
+}
+
+inline void editor_image_meta_cancel(EditorCore* ec, EditorImageMetaState* st) {
+  if (st) {
+    st->open = false;
+    if (st->tick.alive()) st->tick.update([](u32& v) { ++v; });
+  }
+  if (ec) editor_keep_focus(ec);
+}
+
+struct EditorImageBlockProps {
+  ui::Ref<EditorCore> core;
+  u32 slot = kEditorNoSlot;
+  const model::Node* node = nullptr;
+  u32 doc_dir_rev = 0;
+  f32 preview_w = 0.0f;
+  u8 selected = 0;
+  u8 editable = 1;
+  u8 controls_disabled = 0;
+  bool operator==(const EditorImageBlockProps& o) const {
+    return core.index == o.core.index && core.gen == o.core.gen && slot == o.slot && node == o.node &&
+           doc_dir_rev == o.doc_dir_rev && preview_w == o.preview_w && selected == o.selected &&
+           editable == o.editable && controls_disabled == o.controls_disabled;
+  }
+};
+
+inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) {
+  const ui::Ref<ui::Element*> block_ref = ui.use_ref<ui::Element*>(nullptr);
+  const ui::Ref<ui::Element*> frame_ref = ui.use_ref<ui::Element*>(nullptr);
+  const ui::Ref<EditorImageMetaState> meta = ui.use_ref(EditorImageMetaState{});
+  const ui::StateHandle<u32> meta_tick = ui.use_state<u32>(0);
+  (void)meta_tick.get();
+  EditorImageMetaState* ms = meta.ptr();
+  if (ms) {
+    ms->tick = meta_tick;
+    if (!p.editable || p.controls_disabled || (ms->open && ms->node_ptr != p.node)) ms->open = false;
+  }
+  EditorCore* c = p.core.ptr();
+  const model::Node* node = p.node;
+  const Str src = node ? node->attr("src").str() : Str();
+  const Str alt = node ? node->attr("alt").str() : Str();
+  const Str caption = (node && node->attr("title").is_string()) ? node->attr("title").str() : Str();
+  Str align = node ? node->attr("align").str() : Str("center");
+  if (align != "left" && align != "center" && align != "right") align = "center";
+  const f32 stored_w = node ? editor_app::media_parse_width_px(node->attr("width")) : 0.0f;
+  const f32 active_w = p.preview_w > 0.0f ? p.preview_w : stored_w;
+  const bool resizing = p.preview_w > 0.0f;
+
+  const bool is_remote = editor_app::media_is_remote_http_url(src);
+  String resolved;
+  const bool can_decode =
+      !src.empty() && !is_remote && editor_app::media_resolve_path(c ? c->doc_dir.str() : Str(), src, &resolved);
+  // Unconditional hook call; empty Str returns ImageStatus::Idle without disk I/O.
+  const ui::ImageStatus status = ui::use_image_status(ui, can_decode ? resolved.str() : Str());
+
+  const bool can_edit = p.editable != 0 && p.controls_disabled == 0;
+  const bool meta_open = ms && ms->open && can_edit;
+
+  const ui::Ref<EditorCore> core = p.core;
+  const u32 slot = p.slot;
+
+  // Frame inner visual: decoded image, loading state, or crisp missing/alt fallback box.
+  ui::Node* visual = nullptr;
+  Str status_name = "fallback";
+  if (can_decode && status == ui::ImageStatus::Loaded) {
+    status_name = "loaded";
+    const Str img_cls =
+        active_w > 0.0f ? Str("block w-full h-auto rounded-md") : Str("block max-w-full h-auto rounded-md");
+    visual = ui::img(ui, img_cls, ui.str(resolved.str()), ui.str(alt))
+                 ->data("slot", "image-img");
+  } else if (can_decode && status == ui::ImageStatus::Loading) {
+    status_name = "loading";
+    const Str base = fs::path_name(src);
+    ui::Node** lk = ui.alloc<ui::Node*>(2);
+    lk[0] = ui.icon("size-5 text-muted-foreground", ui::icons::Image)->aria("hidden", "true");
+    lk[1] = ui.div("text-xs text-muted-foreground truncate max-w-full",
+                   ui.fmt("Loading %.*s...", (int)base.len(), base.ptr));
+    visual = ui.div("rounded-md border border-border bg-muted/40 px-4 py-6 flex flex-col items-center justify-center "
+                    "gap-1.5 text-center select-none",
+                    Slice<ui::Node*>(lk, 2))
+                 ->data("slot", "image-loading");
+  } else {
+    bool exists_file = false;
+    if (can_decode) {
+      i64 fsz = -1;
+      bool fdir = false;
+      exists_file = editor_app::media_stat_file(resolved.str(), &fsz, &fdir) && !fdir;
+    }
+    Str headline;
+    Str detail;
+    if (!alt.empty()) {
+      headline = ui.str(alt);
+      if (is_remote) detail = ui.fmt("Remote image: %.*s", (int)src.len(), src.ptr);
+      else if (src.empty()) detail = "Empty image source";
+      else if (!can_decode) detail = ui.fmt("Save document to resolve %.*s", (int)src.len(), src.ptr);
+      else if (exists_file) detail = ui.fmt("Could not decode image: %.*s", (int)src.len(), src.ptr);
+      else detail = ui.fmt("Image not found: %.*s", (int)src.len(), src.ptr);
+    } else if (is_remote) {
+      headline = "Remote image preview unavailable";
+      detail = ui.str(src);
+    } else if (src.empty()) {
+      headline = "Image missing source";
+    } else if (!can_decode) {
+      headline = "Save document to load relative image";
+      detail = ui.str(src);
+    } else if (exists_file) {
+      headline = "Could not decode image";
+      detail = ui.str(src);
+    } else {
+      headline = "Image not found";
+      detail = ui.str(src);
+    }
+    ui::Node** fk = ui.alloc<ui::Node*>(3);
+    u32 fn = 0;
+    fk[fn++] = ui.icon("size-6 text-muted-foreground", ui::icons::Image)->aria("hidden", "true");
+    fk[fn++] = ui.div("text-sm font-medium text-foreground max-w-full truncate", headline)
+                   ->data("slot", "image-fallback-title");
+    if (!detail.empty()) {
+      fk[fn++] = ui.div("text-xs text-muted-foreground max-w-full truncate", detail)
+                     ->data("slot", "image-fallback-detail");
+    }
+    visual = ui.div("rounded-md border border-dashed border-border bg-muted/40 px-4 py-6 flex flex-col items-center "
+                    "justify-center gap-1.5 text-center select-none",
+                    Slice<ui::Node*>(fk, fn))
+                 ->data("slot", "image-fallback");
+  }
+
+  // Build frame children: visual + optional toolbar + optional resize handles + width badge.
+  ui::Node** frame_kids = ui.alloc<ui::Node*>(5);
+  u32 fkn = 0;
+  frame_kids[fkn++] = visual;
+
+  if (can_edit) {
+    auto make_align_btn = [&](Str target, ui::IconId ic, Str label) -> ui::Node* {
+      const bool active = align == target;
+      const Str bcls = active ? Str("inline-flex size-6 items-center justify-center rounded bg-accent text-foreground")
+                              : Str("inline-flex size-6 items-center justify-center rounded text-muted-foreground "
+                                    "hover:bg-accent hover:text-foreground");
+      ui::Node* b = ui.el(ui::Tag::Button, bcls, ui.icon("size-3.5", ic))
+                        ->aria("label", label)
+                        ->aria("pressed", active ? Str("true") : Str("false"))
+                        ->data("align-btn", target)
+                        ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); });
+      if (target == "left") {
+        b->on_click([core, slot](ui::Event& e) {
+          e.stop_propagation();
+          if (EditorCore* ec = core.ptr()) editor_image_set_align(ec, slot, "left");
+        });
+      } else if (target == "center") {
+        b->on_click([core, slot](ui::Event& e) {
+          e.stop_propagation();
+          if (EditorCore* ec = core.ptr()) editor_image_set_align(ec, slot, "center");
+        });
+      } else {
+        b->on_click([core, slot](ui::Event& e) {
+          e.stop_propagation();
+          if (EditorCore* ec = core.ptr()) editor_image_set_align(ec, slot, "right");
+        });
+      }
+      return b;
+    };
+
+    const Str edit_cls =
+        meta_open ? Str("inline-flex h-6 items-center gap-1 rounded bg-accent px-1.5 text-[11px] font-medium text-foreground")
+                  : Str("inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium "
+                        "text-muted-foreground hover:bg-accent hover:text-foreground");
+    ui::Node* edit_btn = ui.el(ui::Tag::Button, edit_cls, ui.icon("size-3", ui::icons::Pencil), ui.text("", "Details"))
+                             ->aria("label", "Edit alt text and caption")
+                             ->aria("expanded", meta_open ? Str("true") : Str("false"))
+                             ->data("slot", "image-edit-meta")
+                             ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); })
+                             ->on_click([core, slot, meta](ui::Event& e) {
+                               e.stop_propagation();
+                               EditorImageMetaState* st = meta.ptr();
+                               EditorCore* ec = core.ptr();
+                               if (!st || !ec || !ec->view.editable || ec->view.composing || ec->modal_open) return;
+                               if (st->open) {
+                                 editor_image_meta_cancel(ec, st);
+                                 return;
+                               }
+                               editor_image_meta_open(ec, slot, st);
+                             });
+
+    ui::Node** tb_kids = ui.alloc<ui::Node*>(5);
+    tb_kids[0] = make_align_btn("left", ui::icons::AlignLeft, "Align image left");
+    tb_kids[1] = make_align_btn("center", ui::icons::AlignCenter, "Align image center");
+    tb_kids[2] = make_align_btn("right", ui::icons::AlignRight, "Align image right");
+    tb_kids[3] = ui.div("mx-0.5 h-3.5 w-px bg-border")->aria("hidden", "true");
+    tb_kids[4] = edit_btn;
+    const Str tb_vis = (p.selected || meta_open) ? Str("opacity-100") : Str("opacity-0 group-hover:opacity-100");
+    frame_kids[fkn++] =
+        ui.div(ui.fmt("absolute top-2 right-2 z-20 flex items-center gap-0.5 rounded-md border border-border "
+                      "bg-popover/95 p-0.5 shadow-sm transition-opacity %.*s",
+                      (int)tb_vis.len(), tb_vis.ptr),
+               Slice<ui::Node*>(tb_kids, 5))
+            ->data("slot", "image-toolbar")
+            ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); });
+
+    const Str handle_vis = (p.selected || resizing) ? Str("opacity-100") : Str("opacity-0 group-hover:opacity-100");
+    auto make_handle = [&](bool is_right) -> ui::Node* {
+      const Str pos_cls = is_right ? Str("right-1") : Str("left-1");
+      ui::Node* h =
+          ui.div(ui.fmt("absolute top-1/2 %.*s z-20 -translate-y-1/2 flex h-10 w-2.5 cursor-ew-resize items-center "
+                        "justify-center rounded-full border border-border bg-background/90 shadow-xs "
+                        "transition-opacity %.*s",
+                        (int)pos_cls.len(), pos_cls.ptr, (int)handle_vis.len(), handle_vis.ptr))
+              ->data("slot", "image-resize-handle")
+              ->data("side", is_right ? Str("right") : Str("left"))
+              ->aria("label", is_right ? Str("Resize image from right edge") : Str("Resize image from left edge"));
+      if (is_right) {
+        h->on(ui::EventType::PointerDown, [core, slot, frame_ref, block_ref](ui::Event& e) {
+          if (EditorCore* ec = core.ptr())
+            editor_image_resize_begin(ec, slot, 1, frame_ref.get(), block_ref.get(), e);
+        });
+      } else {
+        h->on(ui::EventType::PointerDown, [core, slot, frame_ref, block_ref](ui::Event& e) {
+          if (EditorCore* ec = core.ptr())
+            editor_image_resize_begin(ec, slot, -1, frame_ref.get(), block_ref.get(), e);
+        });
+      }
+      h->on(ui::EventType::PointerMove, [core](ui::Event& e) {
+        if (EditorCore* ec = core.ptr()) editor_image_resize_move(ec, e);
+      });
+      h->on(ui::EventType::PointerUp, [core](ui::Event& e) {
+        if (EditorCore* ec = core.ptr()) editor_image_resize_end(ec, e, true);
+      });
+      h->on(ui::EventType::PointerCancel, [core](ui::Event& e) {
+        if (EditorCore* ec = core.ptr()) editor_image_resize_end(ec, e, false);
+      });
+      return h;
+    };
+    frame_kids[fkn++] = make_handle(false);
+    frame_kids[fkn++] = make_handle(true);
+  }
+
+  if (resizing) {
+    frame_kids[fkn++] =
+        ui.div("pointer-events-none absolute bottom-2 right-2 z-20 rounded bg-popover/95 px-1.5 py-0.5 text-[11px] "
+               "font-mono text-foreground border border-border shadow-xs",
+               ui.fmt("%dpx", (int)lroundf(active_w)))
+            ->data("slot", "image-width-badge");
+  }
+
+  Str width_cls;
+  if (active_w > 0.0f) {
+    width_cls = ui.fmt("w-[%dpx] max-w-full", (int)lroundf(active_w));
+  } else if (can_decode && status == ui::ImageStatus::Loaded) {
+    width_cls = "max-w-full";
+  } else {
+    width_cls = "w-full max-w-[480px]";
+  }
+  const Str ring_cls = p.selected ? Str("ring-2 ring-primary ring-offset-2 ring-offset-background rounded-md") : Str();
+  ui::Node* frame = ui.div(ui.fmt("relative %.*s %.*s", (int)width_cls.len(), width_cls.ptr,
+                                  (int)ring_cls.len(), ring_cls.ptr),
+                           Slice<ui::Node*>(frame_kids, fkn))
+                        ->ref(frame_ref)
+                        ->data("slot", "image-frame")
+                        ->data("align", align)
+                        ->data("status", status_name);
+  if (active_w > 0.0f) frame->data("width", ui.fmt("%d", (int)lroundf(active_w)));
+
+  // Outer column: frame + caption or inline alt/caption editor.
+  ui::Node** col_kids = ui.alloc<ui::Node*>(2);
+  u32 ckn = 0;
+  col_kids[ckn++] = frame;
+
+  if (meta_open) {
+    ui::Node* alt_in =
+        ui::components::Input(ui, ui::components::InputProps{
+                                      .classes = "h-7 w-full border-border bg-background",
+                                      .placeholder = "Describe this image...",
+                                      .default_value = ui.str(ms->alt.str()),
+                                      .on_input =
+                                          [meta](ui::Event& e) {
+                                            if (EditorImageMetaState* st = meta.ptr()) {
+                                              st->alt.clear();
+                                              st->alt.append(e.text);
+                                            }
+                                          }})
+            ->key((u64)ms->rev * 2u + 1u)
+            ->aria("label", "Alt text")
+            ->test_id("image-alt-input")
+            ->on(ui::EventType::KeyDown, [core, slot, meta](ui::Event& e) {
+              if (e.key == platform::Key::Enter) {
+                e.prevent_default();
+                e.stop_propagation();
+                editor_image_meta_save(core.ptr(), slot, meta.ptr());
+              } else if (e.key == platform::Key::Escape) {
+                e.prevent_default();
+                e.stop_propagation();
+                editor_image_meta_cancel(core.ptr(), meta.ptr());
+              }
+            });
+
+    ui::Node* cap_in =
+        ui::components::Input(ui, ui::components::InputProps{
+                                      .classes = "h-7 w-full border-border bg-background",
+                                      .placeholder = "Optional caption...",
+                                      .default_value = ui.str(ms->caption.str()),
+                                      .on_input =
+                                          [meta](ui::Event& e) {
+                                            if (EditorImageMetaState* st = meta.ptr()) {
+                                              st->caption.clear();
+                                              st->caption.append(e.text);
+                                            }
+                                          }})
+            ->key((u64)ms->rev * 2u + 2u)
+            ->aria("label", "Caption")
+            ->test_id("image-caption-input")
+            ->on(ui::EventType::KeyDown, [core, slot, meta](ui::Event& e) {
+              if (e.key == platform::Key::Enter) {
+                e.prevent_default();
+                e.stop_propagation();
+                editor_image_meta_save(core.ptr(), slot, meta.ptr());
+              } else if (e.key == platform::Key::Escape) {
+                e.prevent_default();
+                e.stop_propagation();
+                editor_image_meta_cancel(core.ptr(), meta.ptr());
+              }
+            });
+
+    ui::Node* save_btn =
+        ui.el(ui::Tag::Button,
+              "inline-flex h-7 items-center rounded bg-primary px-2.5 text-xs font-medium text-primary-foreground "
+              "hover:bg-primary/90",
+              "Save")
+            ->test_id("image-meta-save")
+            ->on_click([core, slot, meta](ui::Event& e) {
+              e.stop_propagation();
+              editor_image_meta_save(core.ptr(), slot, meta.ptr());
+            });
+    ui::Node* cancel_btn =
+        ui.el(ui::Tag::Button,
+              "inline-flex h-7 items-center rounded border border-border bg-background px-2.5 text-xs font-medium "
+              "text-foreground hover:bg-accent",
+              "Cancel")
+            ->test_id("image-meta-cancel")
+            ->on_click([core, meta](ui::Event& e) {
+              e.stop_propagation();
+              editor_image_meta_cancel(core.ptr(), meta.ptr());
+            });
+
+    ui::Node** rows = ui.alloc<ui::Node*>(3);
+    rows[0] = ui.div("flex flex-col gap-1",
+                     ui.div("text-[11px] font-medium text-muted-foreground", "Alt text"), alt_in);
+    rows[1] = ui.div("flex flex-col gap-1",
+                     ui.div("text-[11px] font-medium text-muted-foreground", "Caption"), cap_in);
+    rows[2] = ui.div("flex items-center justify-end gap-1.5 pt-0.5", cancel_btn, save_btn);
+    col_kids[ckn++] =
+        ui.div("mt-2 w-full max-w-[420px] rounded-md border border-border bg-popover p-2.5 shadow-sm flex flex-col gap-2",
+               Slice<ui::Node*>(rows, 3))
+            ->data("slot", "image-meta-editor")
+            ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); });
+  } else if (!caption.empty()) {
+    ui::Node* cap =
+        ui.div(can_edit ? Str("mt-1.5 max-w-full cursor-pointer text-xs text-muted-foreground hover:text-foreground")
+                        : Str("mt-1.5 max-w-full text-xs text-muted-foreground"),
+               ui.str(caption))
+            ->data("slot", "image-caption");
+    if (can_edit) {
+      cap->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); })
+          ->on_click([core, slot, meta](ui::Event& e) {
+            e.stop_propagation();
+            editor_image_meta_open(core.ptr(), slot, meta.ptr());
+          });
+    }
+    col_kids[ckn++] = cap;
+  }
+
+  const Str outer_cls = align == "left"    ? Str("group relative flex w-full flex-col items-start")
+                        : align == "right" ? Str("group relative flex w-full flex-col items-end")
+                                           : Str("group relative flex w-full flex-col items-center");
+  ui::Node* out = ui.div(outer_cls, Slice<ui::Node*>(col_kids, ckn))
+                      ->ref(block_ref)
+                      ->data("slot", "image-block")
+                      ->data("align", align);
+  if (p.selected) out->data("selected", "true");
+  return out;
+}
+
+inline ui::IconId editor_attachment_icon(Str name, Str mime) {
+  if (editor_app::media_is_image_file(name) || (mime.len() >= 6 && sub(mime, 0, 6) == "image/"))
+    return ui::icons::FileImage;
+  if (mime.len() >= 6 && sub(mime, 0, 6) == "audio/") return ui::icons::FileMusic;
+  if (mime.len() >= 6 && sub(mime, 0, 6) == "video/") return ui::icons::FileVideoCamera;
+  if (editor_app::media_ends_with_ci(name, ".zip") || editor_app::media_ends_with_ci(name, ".tar") ||
+      editor_app::media_ends_with_ci(name, ".gz") || editor_app::media_ends_with_ci(name, ".tgz") ||
+      editor_app::media_ends_with_ci(name, ".7z") || editor_app::media_ends_with_ci(name, ".rar"))
+    return ui::icons::FileArchive;
+  if (editor_app::media_ends_with_ci(name, ".csv") || editor_app::media_ends_with_ci(name, ".xls") ||
+      editor_app::media_ends_with_ci(name, ".xlsx"))
+    return ui::icons::FileSpreadsheet;
+  if (editor_app::media_ends_with_ci(name, ".json") || editor_app::media_ends_with_ci(name, ".xml") ||
+      editor_app::media_ends_with_ci(name, ".html") || editor_app::media_ends_with_ci(name, ".htm") ||
+      editor_app::media_ends_with_ci(name, ".css") || editor_app::media_ends_with_ci(name, ".js") ||
+      editor_app::media_ends_with_ci(name, ".ts") || editor_app::media_ends_with_ci(name, ".c") ||
+      editor_app::media_ends_with_ci(name, ".cpp") || editor_app::media_ends_with_ci(name, ".h") ||
+      editor_app::media_ends_with_ci(name, ".hpp") || editor_app::media_ends_with_ci(name, ".py") ||
+      editor_app::media_ends_with_ci(name, ".rs") || editor_app::media_ends_with_ci(name, ".go") ||
+      editor_app::media_ends_with_ci(name, ".sh"))
+    return ui::icons::FileCode;
+  if (editor_app::media_ends_with_ci(name, ".pdf") || editor_app::media_ends_with_ci(name, ".txt") ||
+      editor_app::media_ends_with_ci(name, ".md") || editor_app::media_ends_with_ci(name, ".markdown") ||
+      editor_app::media_ends_with_ci(name, ".doc") || editor_app::media_ends_with_ci(name, ".docx") ||
+      (mime.len() >= 5 && sub(mime, 0, 5) == "text/"))
+    return ui::icons::FileText;
+  return ui::icons::Paperclip;
+}
+
+struct EditorAttachmentBlockProps {
+  ui::Ref<EditorCore> core;
+  u32 slot = kEditorNoSlot;
+  const model::Node* node = nullptr;
+  u32 doc_dir_rev = 0;
+  u8 selected = 0;
+  u8 controls_disabled = 0;
+  bool operator==(const EditorAttachmentBlockProps& o) const {
+    return core.index == o.core.index && core.gen == o.core.gen && slot == o.slot && node == o.node &&
+           doc_dir_rev == o.doc_dir_rev && selected == o.selected && controls_disabled == o.controls_disabled;
+  }
+};
+
+inline ui::Node* editor_attachment_block(ui::Ui& ui, const EditorAttachmentBlockProps& p) {
+  EditorCore* c = p.core.ptr();
+  const model::Node* node = p.node;
+  const Str href = node ? node->attr("href").str() : Str();
+  const Str raw_name = node ? node->attr("name").str() : Str();
+  const Str base = !href.empty() ? fs::path_name(href) : Str();
+  const Str display_name = !raw_name.empty() ? raw_name : (!base.empty() ? base : Str("Attachment"));
+  const Str mime = node ? node->attr("mime").str() : Str();
+  i64 size_bytes = -1;
+  if (node) {
+    const model::Value& sv = node->attr("size");
+    if (sv.is_number() && sv.number_or(-1.0) >= 0.0) size_bytes = (i64)sv.number_or(-1.0);
+  }
+  const bool is_remote = editor_app::media_is_remote_http_url(href);
+  String resolved;
+  const bool has_resolved =
+      !href.empty() && !is_remote && editor_app::media_resolve_path(c ? c->doc_dir.str() : Str(), href, &resolved);
+  bool missing_local = false;
+  if (has_resolved) {
+    i64 stat_size = -1;
+    bool is_dir = false;
+    if (editor_app::media_stat_file(resolved.str(), &stat_size, &is_dir) && !is_dir) {
+      if (size_bytes < 0 && stat_size >= 0) size_bytes = stat_size;
+    } else {
+      missing_local = true;
+    }
+  }
+
+  String meta_line;
+  if (size_bytes >= 0) {
+    String sz;
+    editor_app::media_format_size(size_bytes, sz);
+    meta_line.append(sz.str());
+  }
+  if (!mime.empty()) {
+    if (meta_line.len()) meta_line.append(" - ");
+    meta_line.append(mime);
+  }
+  if (missing_local) {
+    if (meta_line.len()) meta_line.append(" - ");
+    meta_line.append("Missing file");
+  } else if (is_remote && !meta_line.len()) {
+    meta_line.append(href);
+  } else if (!meta_line.len() && !href.empty()) {
+    meta_line.append(href);
+  }
+
+  const ui::IconId ic = editor_attachment_icon(display_name, mime);
+  const ui::Ref<EditorCore> core = p.core;
+  const u32 slot = p.slot;
+  const bool actions_disabled = p.controls_disabled != 0 || href.empty();
+
+  ui::Node* icon_box = ui.div("flex size-9 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground",
+                              ui.icon("size-4", ic))
+                           ->aria("hidden", "true");
+
+  ui::Node** info_kids = ui.alloc<ui::Node*>(2);
+  u32 ik = 0;
+  info_kids[ik++] = ui.div("truncate text-sm font-medium text-foreground", ui.str(display_name))
+                        ->data("slot", "attachment-name");
+  if (meta_line.len()) {
+    info_kids[ik++] = ui.div("truncate text-xs text-muted-foreground", ui.str(meta_line.str()))
+                          ->data("slot", "attachment-meta");
+  }
+  ui::Node* info_col = ui.div("min-w-0 flex-1 flex flex-col gap-0.5", Slice<ui::Node*>(info_kids, ik));
+
+  ui::Node** btn_kids = ui.alloc<ui::Node*>(2);
+  u32 bk = 0;
+  ui::Node* open_btn =
+      ui.el(ui::Tag::Button,
+            "inline-flex h-7 items-center gap-1 rounded border border-border bg-background px-2 text-xs "
+            "font-medium text-foreground hover:bg-accent disabled:opacity-50",
+            ui.icon("size-3.5", ui::icons::ExternalLink), ui.text("", "Open"))
+          ->data("slot", "attachment-open")
+          ->aria("label", "Open attachment")
+          ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); })
+          ->on_click([core, slot](ui::Event& e) {
+            e.stop_propagation();
+            EditorCore* ec = core.ptr();
+            if (!ec || !ec->on_open_attachment || ec->modal_open || ec->view.composing || !ec->view.state) return;
+            const i32 pos = editor_slot_pos(ec, slot);
+            if (pos < 0) return;
+            const model::Node* nd = ec->view.state->doc->node_at(pos);
+            if (!nd || nd->type->name != "attachment") return;
+            const Str h = nd->attr("href").str();
+            if (!h.empty()) ec->on_open_attachment(h);
+          });
+  if (actions_disabled) open_btn->disabled();
+  btn_kids[bk++] = open_btn;
+
+  if (!is_remote && !href.empty()) {
+    ui::Node* reveal_btn =
+        ui.el(ui::Tag::Button,
+              "inline-flex h-7 items-center gap-1 rounded border border-border bg-background px-2 text-xs "
+              "font-medium text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50",
+              ui.icon("size-3.5", ui::icons::FolderOpen), ui.text("", "Reveal"))
+            ->data("slot", "attachment-reveal")
+            ->aria("label", "Reveal attachment in folder")
+            ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); })
+            ->on_click([core, slot](ui::Event& e) {
+              e.stop_propagation();
+              EditorCore* ec = core.ptr();
+              if (!ec || !ec->on_reveal_attachment || ec->modal_open || ec->view.composing || !ec->view.state) return;
+              const i32 pos = editor_slot_pos(ec, slot);
+              if (pos < 0) return;
+              const model::Node* nd = ec->view.state->doc->node_at(pos);
+              if (!nd || nd->type->name != "attachment") return;
+              const Str h = nd->attr("href").str();
+              if (!h.empty()) ec->on_reveal_attachment(h);
+            });
+    if (actions_disabled) reveal_btn->disabled();
+    btn_kids[bk++] = reveal_btn;
+  }
+
+  ui::Node* actions = ui.div("flex shrink-0 items-center gap-1.5", Slice<ui::Node*>(btn_kids, bk));
+
+  ui::Node** card_kids = ui.alloc<ui::Node*>(3);
+  card_kids[0] = icon_box;
+  card_kids[1] = info_col;
+  card_kids[2] = actions;
+  const Str card_cls =
+      p.selected
+          ? Str("flex items-center gap-3 rounded-lg border border-primary bg-card px-3.5 py-2.5 text-card-foreground "
+                "ring-2 ring-primary/30 shadow-xs select-none")
+          : Str("flex items-center gap-3 rounded-lg border border-border bg-card px-3.5 py-2.5 text-card-foreground "
+                "shadow-xs hover:bg-accent/40 select-none");
+  ui::Node* card = ui.div(card_cls, Slice<ui::Node*>(card_kids, 3))
+                       ->data("slot", "attachment-card")
+                       ->data("missing", missing_local ? Str("true") : Str("false"));
+  if (p.selected) card->data("selected", "true");
+  return card;
+}
+
 // pos: the position before block when the preedit shows in it, else -1. slot: block's owner; marks:
 // its drawn marks, shown after the children.
 inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
@@ -3664,6 +4423,39 @@ inline ui::Node* editor_block_body(ui::Ui& ui, ui::Ref<EditorCore> core, EditorC
       }
       n = ui.div(cls, Slice<ui::Node*>(kids, k))->role("separator")->data("slot", "horizontal-rule");
       if (framed) n->data("selected", "true");
+    } else if (block->type->name == "image") {
+      const bool framed = editor_framed(c->slots[slot].drawn.data, marks, -1) != nullptr;
+      const f32 preview_w = (c->image_resize.active && c->image_resize.slot == slot) ? c->image_resize.current_w : 0.0f;
+      const EditorImageBlockProps ip = {
+          .core = core,
+          .slot = slot,
+          .node = block,
+          .doc_dir_rev = c->doc_dir_rev,
+          .preview_w = preview_w,
+          .selected = (u8)(framed ? 1 : 0),
+          .editable = (u8)(c->view.editable ? 1 : 0),
+          .controls_disabled = (u8)((c->view.composing || c->modal_open) ? 1 : 0),
+      };
+      kids[k++] = ui.c(editor_image_block, ip);
+      const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
+      const Str cls = nested ? (marked ? Str("relative isolate my-3") : Str("my-3"))
+                             : (marked ? Str("relative isolate") : Str());
+      n = ui.div(cls, Slice<ui::Node*>(kids, k));
+    } else if (block->type->name == "attachment") {
+      const bool framed = editor_framed(c->slots[slot].drawn.data, marks, -1) != nullptr;
+      const EditorAttachmentBlockProps ap = {
+          .core = core,
+          .slot = slot,
+          .node = block,
+          .doc_dir_rev = c->doc_dir_rev,
+          .selected = (u8)(framed ? 1 : 0),
+          .controls_disabled = (u8)((c->view.composing || c->modal_open) ? 1 : 0),
+      };
+      kids[k++] = ui.c(editor_attachment_block, ap);
+      const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
+      const Str cls = nested ? (marked ? Str("relative isolate my-2") : Str("my-2"))
+                             : (marked ? Str("relative isolate") : Str());
+      n = ui.div(cls, Slice<ui::Node*>(kids, k));
     } else {
       kids[k++] = editor_chip(ui, c, block, false, false);
       const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
@@ -3760,6 +4552,9 @@ struct EditorViewComponentProps {
   Fn<void()> on_scroll;
   Fn<void()> on_hover_change;
   Fn<bool(Str)> on_copy_code;
+  Str doc_dir;
+  Fn<void(Str)> on_open_attachment;
+  Fn<void(Str)> on_reveal_attachment;
   ui::Site site;
   f64 caret_blink_ms = 0;
   f64 caret_blink_stop_ms = 0;
@@ -3861,6 +4656,7 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
       c->drag = {};
       c->table_resize = {};
       c->table_menu_slot = kEditorNoSlot;
+      c->image_resize = {};
       c->focused = false;
       c->ui = nullptr;
       c->root = {};
@@ -3868,6 +4664,8 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
       c->on_scroll = {};
       c->on_hover_change = {};
       c->on_copy_code = {};
+      c->on_open_attachment = {};
+      c->on_reveal_attachment = {};
       c->hover = {};
       // An unmount cuts a composition short without its callbacks: its preedit goes.
       if (c->view.composing) {
@@ -3923,10 +4721,17 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
   if (!c->view.editable || c->modal_open) {
     if (c->table_resize.active) editor_table_resize_cancel(c);
     if (c->table_menu_slot != kEditorNoSlot) c->table_menu_slot = kEditorNoSlot;
+    if (c->image_resize.active) editor_image_resize_cancel(c);
   }
   if (was_editable != c->view.editable || was_modal != c->modal_open) {
     for (u32 i = 0; i < c->slots.len; ++i)
       if (c->slots[i].live) editor_tick(c->slots[i].tick);
+  }
+  if (c->doc_dir.str() != p.doc_dir) {
+    c->doc_dir.clear();
+    c->doc_dir.append(p.doc_dir);
+    ++c->doc_dir_rev;
+    editor_tick_media(c);
   }
   editor_set_placeholder(c, p.placeholder);
   // A view turning read-only leaves out the edit-only plugins' hooks: the marks they colored change.
@@ -3937,6 +4742,8 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
   c->on_scroll = p.on_scroll;
   c->on_hover_change = p.on_hover_change;
   c->on_copy_code = p.on_copy_code;
+  c->on_open_attachment = p.on_open_attachment;
+  c->on_reveal_attachment = p.on_reveal_attachment;
   c->blink_ms = p.caret_blink_ms;
   c->blink_stop_ms = p.caret_blink_stop_ms;
   c->caret_width = p.caret_width;
@@ -4405,6 +5212,9 @@ inline ui::Node* editor_view(ui::Ui& ui, const EditorHandle& editor, const Edito
                                               .on_scroll = props.on_scroll,
                                               .on_hover_change = props.on_hover_change,
                                               .on_copy_code = props.on_copy_code,
+                                              .doc_dir = props.doc_dir,
+                                              .on_open_attachment = props.on_open_attachment,
+                                              .on_reveal_attachment = props.on_reveal_attachment,
                                               .site = site,
                                               .caret_blink_ms = props.caret_blink_ms,
                                               .caret_blink_stop_ms = props.caret_blink_stop_ms,
