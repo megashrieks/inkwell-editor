@@ -177,33 +177,32 @@ struct EditorThemeModel {
   }
 };
 
-inline Node* theme_dialog_row(Ui& ui, const EditorThemeModel& m, u32 i) {
+inline Node* theme_dialog_row(const EditorThemeModel& m, u32 i) {
   const u16 entry = m.rows[i];
   if (entry & kThemeHeader) {
     const u32 g = entry & 3u;
-    return ui
-        .div("flex h-8 items-center border-b border-border/50 bg-background px-2 text-xs font-medium text-muted-foreground select-none",
-             ui.fmt("%s (%u)", kThemeGroups[g], m.counts[g]))
+    return div("flex h-8 items-center border-b border-border/50 bg-background px-2 text-xs font-medium text-muted-foreground select-none",
+               fmt("%s (%u)", kThemeGroups[g], m.counts[g]))
         ->role("none")
         ->data("slot", "theme-picker-group");
   }
   const ThemeRow& t = themes()[entry];
   const u16 palette = m.theme->dark(t) ? t.dark : t.light;
   auto swatch = [&](u32 column) {
-    return ui.div("h-4 w-3 bg-(--swatch)")->var("--swatch", iw::ui::detail::theme_palette_text(palette, column));
+    return div("h-4 w-3 bg-(--swatch)")->var("--swatch", iw::ui::detail::theme_palette_text(palette, column));
   };
   const bool committed = &t == m.committed_row;
-  Node* n = ui.div("flex h-8 cursor-default items-center gap-2 px-2 text-sm select-none "
-                   "hover:bg-primary-text/10 hover:text-primary-text "
-                   "aria-selected:bg-primary-text/15 aria-selected:text-primary-text",
-                   ui.div("flex shrink-0 overflow-hidden rounded-none border border-border", swatch(0), swatch(6), swatch(1))
-                       ->aria("hidden", "true"),
-                   ui.text("min-w-0 flex-1 truncate", cstr(t.name)),
-                   committed ? ui.icon("size-4 shrink-0 text-primary-text", icons::Check) : nullptr)
-                ->attr("id", iw::ui::components::detail::decimal_attr_value(ui, entry, m.list_id, "-"))
+  Node* n = div("flex h-8 cursor-default items-center gap-2 px-2 text-sm select-none "
+                "hover:bg-primary-text/10 hover:text-primary-text "
+                "aria-selected:bg-primary-text/15 aria-selected:text-primary-text",
+                div("flex shrink-0 overflow-hidden rounded-none border border-border", swatch(0), swatch(6), swatch(1))
+                    ->aria("hidden", "true"),
+                txt("min-w-0 flex-1 truncate", cstr(t.name)),
+                committed ? icon("size-4 shrink-0 text-primary-text", icons::Check) : nullptr)
+                ->attr("id", iw::ui::components::detail::decimal_attr_value(entry, m.list_id, "-"))
                 ->data("slot", "theme-picker-item")
-                ->aria("posinset", iw::ui::components::detail::decimal_attr_value(ui, (u32)m.ordinal_at(i) + 1))
-                ->aria("setsize", iw::ui::components::detail::decimal_attr_value(ui, m.matches));
+                ->aria("posinset", iw::ui::components::detail::decimal_attr_value((u32)m.ordinal_at(i) + 1))
+                ->aria("setsize", iw::ui::components::detail::decimal_attr_value(m.matches));
   if (committed) n->aria("current", "true");
   return n;
 }
@@ -232,32 +231,32 @@ struct ThemeDialogProps {
 // Focus helper declared in editor_app.h before mounting ThemeDialog (forward-declared here).
 inline void focus_document(App* app, Document* doc, bool visible);
 
-inline Node* ThemeDialogBody(Ui& ui, const ThemeDialogProps& p) {
+inline Node* ThemeDialogBody(const ThemeDialogProps& p) {
   App* app = p.app;
-  Theme* theme = use_theme(ui);
+  Theme* theme = use_theme();
   if (!theme) return nullptr;
-  const StateHandle<u32> tick = ui.use_state(0u);
-  const Ref<detail::EditorThemeModel> model = ui.use_ref(detail::EditorThemeModel{});
-  const Ref<Element*> search_ref = ui.use_ref<Element*>(nullptr);
-  const Str list_id = ui.use_id();
-  const Str title_id = ui.use_id();
-  const VirtualListHandle list = use_virtual_list(ui);
+  const StateHandle<u32> tick = use_state(0u);
+  const Ref<detail::EditorThemeModel> model = use_ref(detail::EditorThemeModel{});
+  const Ref<Element*> search_ref = use_ref<Element*>(nullptr);
+  const Str list_id = use_id();
+  const Str title_id = use_id();
+  const VirtualListHandle list = use_virtual_list();
   detail::EditorThemeModel& m = model.get();
   if (!m.theme) m.start(theme, list_id);
 
   const ThemeRow& row = theme->row();
   const u32 cursor_row = m.cursor >= 0 ? m.row_of(m.cursor) : kNoIndex;
 
-  Node* input = Input(ui, {.placeholder = "Search themes",
-                           .on_input =
-                               [model, tick](Event& e) {
-                                 detail::EditorThemeModel& mdl = model.get();
-                                 mdl.query.clear();
-                                 mdl.query.append(e.text);
-                                 mdl.filter();
-                                 mdl.retarget();
-                                 tick.set(tick.get() + 1);
-                               }})
+  Node* input = Input({.placeholder = "Search themes",
+                       .on_input =
+                           [model, tick](Event& e) {
+                             detail::EditorThemeModel& mdl = model.get();
+                             mdl.query.clear();
+                             mdl.query.append(e.text);
+                             mdl.filter();
+                             mdl.retarget();
+                             tick.set(tick.get() + 1);
+                           }})
                     ->ref(search_ref)
                     ->role("combobox")
                     ->aria("label", "Search themes")
@@ -266,7 +265,7 @@ inline Node* ThemeDialogBody(Ui& ui, const ThemeDialogProps& p) {
                     ->test_id("editor-theme-search");
   if (cursor_row != kNoIndex) {
     input->aria("activedescendant",
-                iw::ui::components::detail::decimal_attr_value(ui, m.rows[cursor_row], list_id, "-"));
+                iw::ui::components::detail::decimal_attr_value(m.rows[cursor_row], list_id, "-"));
   }
   input->on_key_down([app, model, tick](Event& e) {
     if (e.current->text_field() && e.current->text_field()->ime.active) return;
@@ -297,8 +296,7 @@ inline Node* ThemeDialogBody(Ui& ui, const ThemeDialogProps& p) {
       "data-[state=on]:hover:text-primary-text "
       "disabled:data-[state=on]:bg-muted disabled:data-[state=on]:text-muted-foreground "
       "disabled:data-[state=on]:border-input";
-  Node* modes = ToggleGroup(ui,
-                            ToggleGroupProps{.value = shown_mode,
+  Node* modes = ToggleGroup(ToggleGroupProps{.value = shown_mode,
                                              .disabled = one_mode,
                                              .variant = ToggleVariant::Outline,
                                              .size = ToggleSize::Sm,
@@ -310,51 +308,51 @@ inline Node* ThemeDialogBody(Ui& ui, const ThemeDialogProps& p) {
                                                    model.get().preview_mode(mode);
                                                    tick.set(tick.get() + 1);
                                                  }},
-                            ToggleGroupItem(ui, ToggleGroupItemProps{.value = "light", .classes = kModeItem},
-                                            ui.icon("size-3.5", icons::Sun), "Light"),
-                            ToggleGroupItem(ui, ToggleGroupItemProps{.value = "dark", .classes = kModeItem},
-                                            ui.icon("size-3.5", icons::Moon), "Dark"),
-                            ToggleGroupItem(ui, ToggleGroupItemProps{.value = "system", .classes = kModeItem},
-                                            ui.icon("size-3.5", icons::Monitor), "System"));
-  Node* hint = one_mode ? ui.div("min-w-0 flex-1 truncate text-xs text-muted-foreground",
-                                 ui.fmt("%s has only a %s mode", row.name,
-                                        row.modes() == ThemeGroup::DarkOnly ? "dark" : "light"))
+                            ToggleGroupItem(ToggleGroupItemProps{.value = "light", .classes = kModeItem},
+                                            icon("size-3.5", icons::Sun), "Light"),
+                            ToggleGroupItem(ToggleGroupItemProps{.value = "dark", .classes = kModeItem},
+                                            icon("size-3.5", icons::Moon), "Dark"),
+                            ToggleGroupItem(ToggleGroupItemProps{.value = "system", .classes = kModeItem},
+                                            icon("size-3.5", icons::Monitor), "System"));
+  Node* hint = one_mode ? div("min-w-0 flex-1 truncate text-xs text-muted-foreground",
+                              fmt("%s has only a %s mode", row.name,
+                                  row.modes() == ThemeGroup::DarkOnly ? "dark" : "light"))
                         : nullptr;
 
   Node* results = VirtualList(
-      ui, {.count = m.rows.len,
-           .focusable = false,
-           .keyboard = false,
-           .initial_align = ScrollAlign::Center,
-           .row = [model](Ui& u, u32 i) { return detail::theme_dialog_row(u, model.get(), i); },
-           .row_height = 32,
-           .initial_index = cursor_row != kNoIndex ? cursor_row : 0,
-           .version = (m.version << 1) | (u64)theme->dark(themes()[0]),
-           .classes = "h-80 rounded-none border border-border bg-background",
-           .handle = list,
-           .row_state =
-               [model](u32 i) -> u32 {
-                 const detail::EditorThemeModel& mdl = model.get();
-                 if (mdl.rows[i] & detail::kThemeHeader) return 0;
-                 const ThemeRow* t = &themes()[mdl.rows[i]];
-                 return (t == mdl.shown_row && mdl.cursor >= 0 ? kRowStateSelected | kRowStateCursor : 0u) |
-                        (t == mdl.committed_row ? kRowStateApp : 0u);
-               },
-           .row_state_version = m.stamp,
-           .group_header =
-               [model](u32 i) {
-                 u32 header = kNoIndex;
-                 for (u32 at : model.get().header_at)
-                   if (at != kNoIndex && at <= i) header = at;
-                 return header;
-               },
-           .aria_label = "Themes"});
-  Node* empty = ui.div(m.matches ? Str("hidden")
-                                 : Str("absolute inset-0 flex items-center justify-center text-sm text-muted-foreground"),
-                       "No themes match")
+      {.count = m.rows.len,
+       .focusable = false,
+       .keyboard = false,
+       .initial_align = ScrollAlign::Center,
+       .row = [model](u32 i) { return detail::theme_dialog_row(model.get(), i); },
+       .row_height = 32,
+       .initial_index = cursor_row != kNoIndex ? cursor_row : 0,
+       .version = (m.version << 1) | (u64)theme->dark(themes()[0]),
+       .classes = "h-80 rounded-none border border-border bg-background",
+       .handle = list,
+       .row_state =
+           [model](u32 i) -> u32 {
+             const detail::EditorThemeModel& mdl = model.get();
+             if (mdl.rows[i] & detail::kThemeHeader) return 0;
+             const ThemeRow* t = &themes()[mdl.rows[i]];
+             return (t == mdl.shown_row && mdl.cursor >= 0 ? kRowStateSelected | kRowStateCursor : 0u) |
+                    (t == mdl.committed_row ? kRowStateApp : 0u);
+           },
+       .row_state_version = m.stamp,
+       .group_header =
+           [model](u32 i) {
+             u32 header = kNoIndex;
+             for (u32 at : model.get().header_at)
+               if (at != kNoIndex && at <= i) header = at;
+             return header;
+           },
+       .aria_label = "Themes"});
+  Node* empty = div(m.matches ? Str("hidden")
+                              : Str("absolute inset-0 flex items-center justify-center text-sm text-muted-foreground"),
+                    "No themes match")
                     ->role("status");
   if (m.matches) empty->aria("hidden", "true");
-  Node* body = ui.div("relative", results, empty)
+  Node* body = div("relative", results, empty)
                    ->on_pointer_down([list](Event& e) {
                      if (list.index_of(e.target) != kNoIndex) e.prevent_default();  // keep focus on the search input
                    })
@@ -377,7 +375,7 @@ inline Node* ThemeDialogBody(Ui& ui, const ThemeDialogProps& p) {
                      detail::theme_dialog_confirm(app, model, tick);
                    });
 
-  ui.use_layout_effect(
+  use_layout_effect(
       [model, list] {
         detail::EditorThemeModel& mdl = model.get();
         if (!mdl.placed) {
@@ -390,32 +388,30 @@ inline Node* ThemeDialogBody(Ui& ui, const ThemeDialogProps& p) {
         }
       },
       m.version, m.stamp);
-  ui.use_effect([model] {
+  use_effect([model] {
     return [model] {
       if (detail::EditorThemeModel* mdl = model.ptr()) mdl->restore();
     };
   });
 
   const bool apply_disabled = m.cursor < 0 && m.shown_mode == m.committed_mode;
-  Node* footer = ui.div(kDialogFooter,
-                        Button(ui,
-                               {.variant = ButtonVariant::Outline,
-                                .on_click = [app, model, tick] { detail::theme_dialog_cancel(app, model, tick, false); }},
-                               "Cancel")
-                            ->test_id("editor-theme-cancel"),
-                        Button(ui,
-                               {.disabled = apply_disabled,
-                                .on_click = [app, model, tick] { detail::theme_dialog_confirm(app, model, tick); }},
-                               "Apply")
-                            ->test_id("editor-theme-apply"))
+  Node* footer = div(kDialogFooter,
+                     Button({.variant = ButtonVariant::Outline,
+                             .on_click = [app, model, tick] { detail::theme_dialog_cancel(app, model, tick, false); }},
+                            "Cancel")
+                         ->test_id("editor-theme-cancel"),
+                     Button({.disabled = apply_disabled,
+                             .on_click = [app, model, tick] { detail::theme_dialog_confirm(app, model, tick); }},
+                            "Apply")
+                         ->test_id("editor-theme-apply"))
                      ->data("slot", "dialog-footer");
 
-  Node* box = ui.div(kDialogContent,
-                     ui.div(kDialogHeader, ui.el(Tag::H2, kDialogTitle, "Theme")->attr("id", title_id)->data("slot", "dialog-title"))
-                         ->data("slot", "dialog-header"),
-                     ui.div("flex w-full flex-col gap-2", input, ui.div("flex items-center gap-2", modes, hint), body)
-                         ->data("slot", "theme-picker"),
-                     footer)
+  Node* box = div(kDialogContent,
+                  div(kDialogHeader, el(Tag::H2, kDialogTitle, "Theme")->attr("id", title_id)->data("slot", "dialog-title"))
+                      ->data("slot", "dialog-header"),
+                  div("flex w-full flex-col gap-2", input, div("flex items-center gap-2", modes, hint), body)
+                      ->data("slot", "theme-picker"),
+                  footer)
                   ->role("dialog")
                   ->aria("labelledby", title_id)
                   ->data("slot", "dialog-content")
@@ -426,8 +422,7 @@ inline Node* ThemeDialogBody(Ui& ui, const ThemeDialogProps& p) {
                     detail::theme_dialog_cancel(app, model, tick, true);
                   });
 
-  return ov::Modal(ui,
-                   ov::ModalProps{.backdrop = kDialogOverlay,
+  return ov::Modal(ov::ModalProps{.backdrop = kDialogOverlay,
                                   .backdrop_slot = "dialog-overlay",
                                   .portal = {.slot = "dialog-portal"},
                                   .layer = {.on_escape_key_down =
@@ -441,12 +436,12 @@ inline Node* ThemeDialogBody(Ui& ui, const ThemeDialogProps& p) {
                    box);
 }
 
-inline Node* ThemeDialog(Ui& ui, const ThemeDialogProps& p) {
+inline Node* ThemeDialog(const ThemeDialogProps& p) {
   App* app = p.app;
-  app->theme_tick = ui.use_state<u32>(0);
-  const Ref<bool> was_open = ui.use_ref<bool>(false);
-  Document* doc = ui.document();
-  ui.use_layout_effect(
+  app->theme_tick = use_state<u32>(0);
+  const Ref<bool> was_open = use_ref<bool>(false);
+  Document* doc = document();
+  use_layout_effect(
       [app, doc, was_open] {
         const bool open = app->theme_open;
         const bool prev = was_open.get();
@@ -466,7 +461,7 @@ inline Node* ThemeDialog(Ui& ui, const ThemeDialogProps& p) {
       },
       app->theme_open);
   if (!app->theme_open) return nullptr;
-  return ui.c(ThemeDialogBody, p);
+  return component(ThemeDialogBody, p);
 }
 
 }  // namespace editor_app

@@ -651,16 +651,16 @@ TEST(editor_app_outline_nests_the_headings) {
   }
   EXPECT_EQ(marked(f.s).str(), "A");
   // The marked entry in the primary-text color, its text and its 2 px bar (#2563EB in the light
-  // theme, #60A5FA in dark); the others in the muted text (#64646D light, #A1A1AA dark).
+  // theme, #3B82F6 in dark); the others in the muted text (#71717A light, #A1A1AA dark).
   EXPECT_EQ(items[0]->style->text.color, rgb(0x2563EB));
   EXPECT_EQ(items[0]->style->border_color[ui::SideLeft], rgb(0x2563EB));
   EXPECT_EQ(items[0]->style->layout.border[ui::SideLeft], 2.0f);
   EXPECT_EQ(items[0]->style->radius[0], 0.0f);
-  EXPECT_EQ(items[1]->style->text.color, rgb(0x64646D));
+  EXPECT_EQ(items[1]->style->text.color, rgb(0x71717A));
   f.s.rt.theme.set_mode(ui::ThemeMode::Dark);
   f.s.act();
-  EXPECT_EQ(items[0]->style->text.color, rgb(0x60A5FA));
-  EXPECT_EQ(items[0]->style->border_color[ui::SideLeft], rgb(0x60A5FA));
+  EXPECT_EQ(items[0]->style->text.color, rgb(0x3B82F6));
+  EXPECT_EQ(items[0]->style->border_color[ui::SideLeft], rgb(0x3B82F6));
   EXPECT_EQ(items[1]->style->text.color, rgb(0xA1A1AA));
   Element* button = f.s.get_by_role(Role::Button, "On this page");
   REQUIRE(button);
@@ -7070,16 +7070,17 @@ TEST(editor_app_code_block_syntax_languages_and_incremental_retokenize) {
       f.s.act();
     }
     EXPECT(hg.stats.lines_scanned >= 4u && hg.stats.lines_scanned <= 6u);
-    // Downstream line 3 (`SELECT 3 FROM t03;`) now carries oblique comment styling from the open /*.
+    // Downstream line 3 (`SELECT 3 FROM t03;`) now carries comment color from the open /*.
     const String text3 = f.app.ed.state()->doc->child(0)->text_content();
     const isize at3 = find(text3.str(), "SELECT 3");
     REQUIRE(at3 >= 0);
     Element* sql_txt = first_text_descendant(find_slot_el(document_box(f.s), "code-block-content"));
     REQUIRE(sql_txt && sql_txt->text_runs());
     bool line3_comment = false;
+    const Color comment_ink = syntax::kCodeThemes[0].color[(u32)syntax::Tok::Comment];
     const text::ColorRun* runs = sql_txt->text_runs()->data();
     for (u32 ri = 0; ri < sql_txt->text_runs()->len; ++ri) {
-      if (runs[ri].from <= (u32)at3 && runs[ri].to >= (u32)at3 + 8 && runs[ri].oblique) {
+      if (runs[ri].from <= (u32)at3 && runs[ri].to >= (u32)at3 + 8 && runs[ri].light == comment_ink) {
         line3_comment = true;
         break;
       }

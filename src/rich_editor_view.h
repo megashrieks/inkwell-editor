@@ -7,11 +7,11 @@
 //                                   model::mention_plugin(), model::markdown_shortcuts_plugin()};
 //     return model::state_create({.plugins = {plugins, IW_COUNT(plugins)}});
 //   }
-//   ui::Node* notes(ui::Ui& ui) {
-//     editor::EditorHandle ed = editor::use_editor(ui, notes_state);
-//     return ui.div("flex flex-col gap-2 p-4",
-//                   ui.el(ui::Tag::Button, "", "Undo")->on_click([ed] { ed.run(model::undo()); }),
-//                   editor::editor_view(ui, ed, {.classes = "h-64 w-full"}));
+//   ui::Node* notes() {
+//     editor::EditorHandle ed = editor::use_editor(notes_state);
+//     return ui::div("flex flex-col gap-2 p-4",
+//                    ui::el(ui::Tag::Button, "", "Undo")->on_click([ed] { ed.run(model::undo()); }),
+//                    editor::editor_view(ed, {.classes = "h-64 w-full"}));
 //   }
 //
 // Input. A key press goes to the plugins' handle_key_down hooks in priority order
@@ -779,7 +779,7 @@ struct EditorPlacerProps {
   f32 caret_width = 1;  // a change places the caret again
   u32 reserved = 0;
 };
-inline ui::Node* editor_placer(ui::Ui& ui, const EditorPlacerProps& p);
+inline ui::Node* editor_placer(const EditorPlacerProps& p);
 // The marks an owner draws (a component per caret or selection mark, a ring per frame): their count.
 inline u32 editor_draw(EditorCore* c, u32 slot, const model::Node* block);
 // The owner of slot b draws no marks: its buffer goes to the spares.
@@ -792,7 +792,7 @@ struct EditorMarkProps {
   u8 reserved = 0;
   u32 look = 0;  // the mark's (EditorMark::look): another renders its classes again
 };
-inline ui::Node* editor_mark(ui::Ui& ui, const EditorMarkProps& p);
+inline ui::Node* editor_mark(const EditorMarkProps& p);
 // The view gained or lost focus: the caret shows (blinking from now) or hides.
 inline void editor_focus(EditorCore* c, bool focused);
 // The caret rect of a cursor at pos in the textblock slot shows (content starting at start), and a
@@ -2270,16 +2270,16 @@ inline const ui::Context<u32> kEditorNoPaletteRows{0};
 
 // Before a block renders: the palette takes the rows of ui's document. Returns the use count for
 // editor_palette_watch.
-inline u32 editor_palette_follow(ui::Ui& ui) {
-  const ui::Document* d = ui.document();
+inline u32 editor_palette_follow() {
+  const ui::Document* d = ui::document();
   editor_palette_rows(d ? d->palette[0] : 0, d ? d->palette[1] : 1);
   return g_editor_palette.uses;
 }
 
 // After the block rendered: links its component to the rows when it read the palette since
 // editor_palette_follow returned uses. One call per render of the component.
-inline void editor_palette_watch(ui::Ui& ui, u32 uses) {
-  (void)ui.use_context(g_editor_palette.uses != uses ? kEditorPaletteRows : kEditorNoPaletteRows);
+inline void editor_palette_watch(u32 uses) {
+  (void)ui::use_context(g_editor_palette.uses != uses ? kEditorPaletteRows : kEditorNoPaletteRows);
 }
 
 // Sets a mark's fields in run: strong one weight step bolder, em in the true italic face (with
@@ -2548,8 +2548,8 @@ inline void editor_append_at(EditorCore* c, Str text, const model::MarkSet* mark
   else editor_append(c, text, marks, hover_link);
 }
 
-inline ui::Node* editor_flush(ui::Ui& ui, EditorCore* c, bool pre = false) {
-  ui::Node* n = ui.text(pre ? Str("whitespace-pre") : Str("whitespace-break-spaces"), ui.str(c->seg_text.str()),
+inline ui::Node* editor_flush(EditorCore* c, bool pre = false) {
+  ui::Node* n = ui::txt(pre ? Str("whitespace-pre") : Str("whitespace-break-spaces"), ui::str(c->seg_text.str()),
                         {c->seg_runs.data, c->seg_runs.len});
   c->seg_text.clear();
   c->seg_runs.clear();
@@ -2565,7 +2565,7 @@ inline ui::Node* editor_flush(ui::Ui& ui, EditorCore* c, bool pre = false) {
 // covers whole takes the same through the block's --iw-chip and --iw-chip-ring (editor_block_body),
 // so it renders no different class. look: a plugin's classes for the frame's ring or the range's
 // color (editor_hooks.h), in place of ring-2 ring-inset ring-ring or bg-(--iw-sel).
-inline ui::Node* editor_chip(ui::Ui& ui, EditorCore* c, const model::Node* node, bool framed, bool covered, Str look = Str()) {
+inline ui::Node* editor_chip(EditorCore* c, const model::Node* node, bool framed, bool covered, Str look = Str()) {
   String& label = c->label;
   label.clear();
   if (node->type->to_text) node->type->to_text(node, label);
@@ -2591,15 +2591,15 @@ inline ui::Node* editor_chip(ui::Ui& ui, EditorCore* c, const model::Node* node,
   };
   const bool nowrap = node->is_inline() && !node->type->wrappable;
   const bool is_page_link = node->type->name == "page_link";
-  ui::Node* text = ui.text(nowrap ? Str("max-w-full text-ellipsis") : Str(), ui.str(label.str()));
+  ui::Node* text = ui::txt(nowrap ? Str("max-w-full text-ellipsis") : Str(), ui::str(label.str()));
   Str chip = classes[(nowrap ? 3 : 0) + (framed ? 2 : covered ? 1 : 0)];
   if (!look.empty() && (framed || covered)) {
     const Str base = bases[(nowrap ? 2 : 0) + (framed ? 1 : 0)];
-    chip = ui.fmt("%.*s %.*s", (int)base.len(), base.ptr, (int)look.len(), look.ptr);
+    chip = ui::fmt("%.*s %.*s", (int)base.len(), base.ptr, (int)look.len(), look.ptr);
   } else if (is_page_link) {
-    chip = ui.fmt("%.*s cursor-pointer text-primary-text hover:underline", (int)chip.len(), chip.ptr);
+    chip = ui::fmt("%.*s cursor-pointer text-primary-text hover:underline", (int)chip.len(), chip.ptr);
   }
-  ui::Node* out = ui.el(ui::Tag::Span, chip, text);
+  ui::Node* out = ui::el(ui::Tag::Span, chip, text);
   if (is_page_link) out->data("slot", "page-link");
   return out;
 }
@@ -2626,7 +2626,7 @@ inline const EditorMark* editor_covered(const EditorMark* drawn, u32 marks, i32 
 // there are any: the block then positions them and isolates their stacking.
 // filter: 0 = all marks (standard blocks), 1 = inner marks (code-block text surface: partial and
 // non-gap caret), 2 = outer marks (code-block frame: full, frame, and gap cursor bar).
-inline bool editor_mark_kids(ui::Ui& ui, const ui::Ref<EditorCore>& core, EditorCore* c, u32 slot, const model::Node* block,
+inline bool editor_mark_kids(const ui::Ref<EditorCore>& core, EditorCore* c, u32 slot, const model::Node* block,
                              u32 marks, ui::Node** kids, u32* k, u8 filter = 0) {
   const EditorMark* drawn = c->slots[slot].drawn.data;
   bool any = false;
@@ -2640,12 +2640,12 @@ inline bool editor_mark_kids(ui::Ui& ui, const ui::Ref<EditorCore>& core, Editor
     if (kind == EditorMarkKind::full) {
       Str classes = "pointer-events-none absolute inset-0 -z-10 bg-(--iw-sel)";
       const Str look = drawn[i].look ? editor_look(c, kind, block) : Str();
-      if (!look.empty()) classes = ui.fmt("pointer-events-none absolute inset-0 -z-10 %.*s", (int)look.len(), look.ptr);
-      kids[(*k)++] = ui.div(classes)->aria("hidden", "true")->key(key);
+      if (!look.empty()) classes = ui::fmt("pointer-events-none absolute inset-0 -z-10 %.*s", (int)look.len(), look.ptr);
+      kids[(*k)++] = ui::div(classes)->aria("hidden", "true")->key(key);
     } else {
       const EditorMarkProps props{
           .core = core, .slot = slot, .index = (u16)i, .kind = kind, .reserved = 0, .look = drawn[i].look};
-      kids[(*k)++] = ui.c(editor_mark, props)->key(key);
+      kids[(*k)++] = ui::component(editor_mark, props)->key(key);
     }
     any = true;
   }
@@ -2654,8 +2654,8 @@ inline bool editor_mark_kids(ui::Ui& ui, const ui::Ref<EditorCore>& core, Editor
       Str classes = "pointer-events-none absolute inset-0 rounded-none ring-2 ring-inset ring-ring";
       const Str look = frame->look ? editor_look(c, EditorMarkKind::frame, block) : Str();
       if (!look.empty())
-        classes = ui.fmt("pointer-events-none absolute inset-0 rounded-none %.*s", (int)look.len(), look.ptr);
-      kids[(*k)++] = ui.div(classes)->aria("hidden", "true")->key((1ull << 62) | (u64)EditorMarkKind::frame << 16);
+        classes = ui::fmt("pointer-events-none absolute inset-0 rounded-none %.*s", (int)look.len(), look.ptr);
+      kids[(*k)++] = ui::div(classes)->aria("hidden", "true")->key((1ull << 62) | (u64)EditorMarkKind::frame << 16);
       any = true;
     }
   }
@@ -2701,19 +2701,19 @@ struct EditorCodeCopyProps {
   }
 };
 
-inline ui::Node* editor_code_copy_button(ui::Ui& ui, const EditorCodeCopyProps& p) {
-  const ui::StateHandle<u32> feedback = ui.use_state<u32>(0);
-  ui.use_timeout([feedback] { feedback.set(0); }, feedback.get() ? 1500.0 : -1.0, feedback.get());
+inline ui::Node* editor_code_copy_button(const EditorCodeCopyProps& p) {
+  const ui::StateHandle<u32> feedback = ui::use_state<u32>(0);
+  ui::use_timeout([feedback] { feedback.set(0); }, feedback.get() ? 1500.0 : -1.0, feedback.get());
   const bool copied = feedback.get() != 0;
   const Str label = copied ? Str("Copied") : Str("Copy code");
   const ui::Ref<EditorCore> core = p.core;
   const u64 key = p.key;
-  return ui.el(ui::Tag::Button,
-               "flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none bg-transparent "
-               "text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground "
-               "active:bg-accent/80 focus-visible:ring-1 focus-visible:ring-ring select-none",
-               ui.icon(copied ? Str("size-3 text-primary-text") : Str("size-3"),
-                       copied ? ui::icons::Check : ui::icons::Copy))
+  return ui::el(ui::Tag::Button,
+                "flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none bg-transparent "
+                "text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground "
+                "active:bg-accent/80 focus-visible:ring-1 focus-visible:ring-ring select-none",
+                ui::icon(copied ? Str("size-3 text-primary-text") : Str("size-3"),
+                         copied ? ui::icons::Check : ui::icons::Copy))
       ->tab_index(-1)
       ->attr("type", "button")
       ->attr("title", label)
@@ -2906,7 +2906,7 @@ inline Str editor_hint_classes(const model::Node* block) {
 // start: where the content begins when the preedit may show in this textblock, else -1. marks: the
 // slot's drawn marks, shown after the content (a frame on a chip shows on the chip). An empty
 // textblock without a preedit shows its placeholder over its first line, under the marks.
-inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
+inline ui::Node* editor_textblock(ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
                                   const model::Node* block, i32 start, u32 marks, bool nested, u8 child_flags) {
   EditorPreedit& pe = c->preedit;
   if (start >= 0 && (!pe.active || pe.from < start || pe.from > start + block->content_size())) start = -1;
@@ -2931,7 +2931,7 @@ inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
   editor_set_has_code(c, slot, has_code || has_hl);
   const u32 hl_pills = has_hl ? c->slots[slot].hl_rects.len : 0;
   const u32 pills = has_code ? c->slots[slot].code_rects.len : 0;
-  ui::Node** kids = ui.alloc<ui::Node*>(2 * (u32)block->child_count() + 2 + hl_pills + pills + marks + (hint.empty() ? 0 : 1));
+  ui::Node** kids = ui::alloc<ui::Node*>(2 * (u32)block->child_count() + 2 + hl_pills + pills + marks + (hint.empty() ? 0 : 1));
   u32 k = 0;
   c->seg_text.clear();
   c->seg_runs.clear();
@@ -2974,32 +2974,32 @@ inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
       done = true;
     }
     if (is_code_block) code_lines += count_newlines(c->seg_text.str());
-    kids[k++] = editor_flush(ui, c, is_code_block);  // a chip the preedit replaces still ends its segment
+    kids[k++] = editor_flush(c, is_code_block);  // a chip the preedit replaces still ends its segment
     if (start < 0 || pe.from >= pe.to || at < pe.from || end > pe.to) {
       const EditorMark* frame = editor_framed(drawn, marks, offset);
       const EditorMark* cover = frame ? nullptr : editor_covered(drawn, marks, offset);
       Str look;
       if (frame && frame->look) look = editor_look(c, EditorMarkKind::frame, child);
       else if (cover && cover->look) look = editor_look(c, EditorMarkKind::covered, block);
-      kids[k++] = editor_chip(ui, c, child, frame != nullptr, cover != nullptr, look);
+      kids[k++] = editor_chip(c, child, frame != nullptr, cover != nullptr, look);
     }
   });
   if (!done) editor_append_preedit(c, pe.marks.get());
   if (is_code_block) code_lines += count_newlines(c->seg_text.str());
-  kids[k++] = editor_flush(ui, c, is_code_block);
+  kids[k++] = editor_flush(c, is_code_block);
   c->render_hover_from = -1;
   c->render_hover_to = -1;
   if (is_code_block) {
     if (!hint.empty())
-      kids[k++] = ui.text(editor_hint_classes(block), ui.str(hint))->aria("hidden", "true");
-    editor_mark_kids(ui, core, c, slot, block, marks, kids, &k, 1);
+      kids[k++] = ui::txt(editor_hint_classes(block), ui::str(hint))->aria("hidden", "true");
+    editor_mark_kids(core, c, slot, block, marks, kids, &k, 1);
     ui::Node* content =
-        ui.div("relative isolate flex min-w-full w-fit min-h-[44px] flex-col py-3 px-4 font-mono text-[13px] "
-               "leading-5 text-foreground whitespace-pre",
-               Slice<ui::Node*>(kids, k))
+        ui::div("relative isolate flex min-w-full w-fit min-h-[44px] flex-col py-3 px-4 font-mono text-[13px] "
+                "leading-5 text-foreground whitespace-pre",
+                Slice<ui::Node*>(kids, k))
             ->data("slot", "code-block-content")
             ->ref(c->slots[slot].text_element);
-    ui::Node* scroller = ui.div("min-w-0 flex-1 overflow-x-auto scrollbar-thin", content)
+    ui::Node* scroller = ui::div("min-w-0 flex-1 overflow-x-auto scrollbar-thin", content)
                              ->data("slot", "code-block-scroll")
                              ->on(ui::EventType::Scroll, [core](ui::Event&) {
                                if (EditorCore* ec = core.ptr(); ec && ec->on_scroll) {
@@ -3009,72 +3009,72 @@ inline ui::Node* editor_textblock(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                              });
     editor_code_gutter_text(code_lines, &c->code_gutter);
     ui::Node* gutter =
-        ui.div("shrink-0 select-none pointer-events-none border-r border-border py-3 px-2.5 min-w-9 text-right "
-               "font-mono text-[13px] leading-5 tabular-nums text-muted-foreground/70",
-               ui.text("w-full whitespace-pre text-right", ui.str(c->code_gutter.str())))
+        ui::div("shrink-0 select-none pointer-events-none border-r border-border py-3 px-2.5 min-w-9 text-right "
+                "font-mono text-[13px] leading-5 tabular-nums text-muted-foreground/70",
+                ui::txt("w-full whitespace-pre text-right", ui::str(c->code_gutter.str())))
             ->data("slot", "code-block-gutter")
             ->aria("hidden", "true");
-    ui::Node* body = ui.div("flex w-full min-w-0 items-stretch", gutter, scroller)->data("slot", "code-block-body");
+    ui::Node* body = ui::div("flex w-full min-w-0 items-stretch", gutter, scroller)->data("slot", "code-block-body");
 
     editor_code_lang_label(block->attr("language").str(), &c->code_lang);
-    const Str lang_str = ui.str(c->code_lang.str());
+    const Str lang_str = ui::str(c->code_lang.str());
     ui::Node* header_left =
-        ui.div("flex min-w-0 items-center gap-1.5",
-               ui.icon("size-3.5 shrink-0 text-muted-foreground/85", ui::icons::FileCode)->aria("hidden", "true"),
-               ui.text("shrink-0 font-mono text-[11px] font-medium tracking-[0.02em] text-muted-foreground/85", lang_str)
-                   ->data("slot", "code-block-lang"));
+        ui::div("flex min-w-0 items-center gap-1.5",
+                ui::icon("size-3.5 shrink-0 text-muted-foreground/85", ui::icons::FileCode)->aria("hidden", "true"),
+                ui::txt("shrink-0 font-mono text-[11px] font-medium tracking-[0.02em] text-muted-foreground/85", lang_str)
+                    ->data("slot", "code-block-lang"));
     ui::Node* copy_btn =
-        ui.c(editor_code_copy_button, EditorCodeCopyProps{.core = core, .key = c->slots[slot].key})
+        ui::component(editor_code_copy_button, EditorCodeCopyProps{.core = core, .key = c->slots[slot].key})
             ->key(c->slots[slot].key);
     ui::Node* header =
-        ui.div("flex shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 bg-transparent "
-               "pl-2.5 pr-[7px] py-[3px]",
-               header_left, copy_btn)
+        ui::div("flex shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 bg-transparent "
+                "pl-2.5 pr-[7px] py-[3px]",
+                header_left, copy_btn)
             ->data("slot", "code-block-header")
             ->on(ui::EventType::PointerDown, [](ui::Event& e) {
               e.stop_propagation();
               e.prevent_default();
             });
 
-    ui::Node** outer_kids = ui.alloc<ui::Node*>(2 + marks);
+    ui::Node** outer_kids = ui::alloc<ui::Node*>(2 + marks);
     u32 ok = 0;
     outer_kids[ok++] = header;
     outer_kids[ok++] = body;
-    editor_mark_kids(ui, core, c, slot, block, marks, outer_kids, &ok, 2);
-    return ui.div(editor_textblock_classes(block, true, nested, child_flags), Slice<ui::Node*>(outer_kids, ok))
+    editor_mark_kids(core, c, slot, block, marks, outer_kids, &ok, 2);
+    return ui::div(editor_textblock_classes(block, true, nested, child_flags), Slice<ui::Node*>(outer_kids, ok))
         ->data("slot", "code-block")
         ->data("language", lang_str);
   }
   for (u32 i = 0; i < hl_pills; ++i) {
     const Rect& r = c->slots[slot].hl_rects[i];
-    kids[k++] = ui.div("pointer-events-none absolute left-[var(--hl-x)] top-[var(--hl-y)] w-[var(--hl-w)] "
-                       "h-[var(--hl-h)] -z-10 rounded-[2px] bg-amber-300/45 dark:bg-amber-400/25")
-                    ->var("--hl-x", ui.fmt("%.2fpx", r.x0))
-                    ->var("--hl-y", ui.fmt("%.2fpx", r.y0))
-                    ->var("--hl-w", ui.fmt("%.2fpx", r.x1 - r.x0))
-                    ->var("--hl-h", ui.fmt("%.2fpx", r.y1 - r.y0))
+    kids[k++] = ui::div("pointer-events-none absolute left-[var(--hl-x)] top-[var(--hl-y)] w-[var(--hl-w)] "
+                        "h-[var(--hl-h)] -z-10 rounded-[2px] bg-amber-300/45 dark:bg-amber-400/25")
+                    ->var("--hl-x", ui::fmt("%.2fpx", r.x0))
+                    ->var("--hl-y", ui::fmt("%.2fpx", r.y0))
+                    ->var("--hl-w", ui::fmt("%.2fpx", r.x1 - r.x0))
+                    ->var("--hl-h", ui::fmt("%.2fpx", r.y1 - r.y0))
                     ->data("slot", "inline-highlight")
                     ->aria("hidden", "true")
                     ->key((1ull << 60) | i);
   }
   for (u32 i = 0; i < pills; ++i) {
     const Rect& r = c->slots[slot].code_rects[i];
-    kids[k++] = ui.div("pointer-events-none absolute left-[var(--cp-x)] top-[var(--cp-y)] w-[var(--cp-w)] "
-                       "h-[var(--cp-h)] -z-10 rounded bg-muted")
-                    ->var("--cp-x", ui.fmt("%.2fpx", r.x0))
-                    ->var("--cp-y", ui.fmt("%.2fpx", r.y0))
-                    ->var("--cp-w", ui.fmt("%.2fpx", r.x1 - r.x0))
-                    ->var("--cp-h", ui.fmt("%.2fpx", r.y1 - r.y0))
+    kids[k++] = ui::div("pointer-events-none absolute left-[var(--cp-x)] top-[var(--cp-y)] w-[var(--cp-w)] "
+                        "h-[var(--cp-h)] -z-10 rounded bg-muted")
+                    ->var("--cp-x", ui::fmt("%.2fpx", r.x0))
+                    ->var("--cp-y", ui::fmt("%.2fpx", r.y0))
+                    ->var("--cp-w", ui::fmt("%.2fpx", r.x1 - r.x0))
+                    ->var("--cp-h", ui::fmt("%.2fpx", r.y1 - r.y0))
                     ->data("slot", "inline-code")
                     ->aria("hidden", "true")
                     ->key((1ull << 61) | i);
   }
   // Painted only: no press, caret or move reaches it (they read the text elements before it).
   if (!hint.empty())
-    kids[k++] = ui.text(editor_hint_classes(block), ui.str(hint))->aria("hidden", "true");
-  const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
-  ui::Node* out = ui.div(editor_textblock_classes(block, marked || !hint.empty() || pills > 0 || hl_pills > 0, nested, child_flags),
-                         Slice<ui::Node*>(kids, k));
+    kids[k++] = ui::txt(editor_hint_classes(block), ui::str(hint))->aria("hidden", "true");
+  const bool marked = editor_mark_kids(core, c, slot, block, marks, kids, &k);
+  ui::Node* out = ui::div(editor_textblock_classes(block, marked || !hint.empty() || pills > 0 || hl_pills > 0, nested, child_flags),
+                          Slice<ui::Node*>(kids, k));
   if (block->type->name == "heading") {
     const i32 level = clamp(block->attr("level").int_or(1), 1, 6);
     static constexpr Str kLevels[] = {"1", "2", "3", "4", "5", "6"};
@@ -3099,7 +3099,7 @@ struct EditorChildProps {
   u8 pad_[2] = {};
 };
 
-inline ui::Node* editor_block_child(ui::Ui& ui, const EditorChildProps& p);
+inline ui::Node* editor_block_child(const EditorChildProps& p);
 
 struct EditorCalloutLook {
   Str variant;
@@ -3236,7 +3236,7 @@ struct EditorTableMenuProps {
   }
 };
 
-inline ui::Node* editor_table_menu(ui::Ui& ui, const EditorTableMenuProps& p) {
+inline ui::Node* editor_table_menu(const EditorTableMenuProps& p) {
   const ui::Ref<EditorCore> core = p.core;
   const u32 slot = p.slot;
   const bool is_open = p.is_open != 0 && p.disabled == 0;
@@ -3302,7 +3302,6 @@ inline ui::Node* editor_table_menu(ui::Ui& ui, const EditorTableMenuProps& p) {
 
   auto make_item = [&](Str label, EditorTableAction action, bool enabled, bool destructive = false) -> ui::Node* {
     return ui::components::DropdownMenuItem(
-        ui,
         {.destructive = destructive,
          .disabled = !enabled,
          .on_select =
@@ -3313,7 +3312,6 @@ inline ui::Node* editor_table_menu(ui::Ui& ui, const EditorTableMenuProps& p) {
   };
   auto make_check = [&](Str label, EditorTableAction action, bool checked, bool enabled) -> ui::Node* {
     return ui::components::DropdownMenuCheckboxItem(
-        ui,
         {.checked = checked,
          .disabled = !enabled,
          .on_select =
@@ -3334,7 +3332,7 @@ inline ui::Node* editor_table_menu(ui::Ui& ui, const EditorTableMenuProps& p) {
                       "border-border/80 bg-background/95 text-muted-foreground opacity-0 shadow-xs transition-opacity "
                       "group-hover/table:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground");
 
-  ui::Node* trigger_btn = ui.el(ui::Tag::Button, trigger_cls, ui.icon("size-3.5", ui::icons::Ellipsis))
+  ui::Node* trigger_btn = ui::el(ui::Tag::Button, trigger_cls, ui::icon("size-3.5", ui::icons::Ellipsis))
                               ->tab_index(-1)
                               ->disabled(disabled)
                               ->aria("label", "Table actions")
@@ -3342,7 +3340,6 @@ inline ui::Node* editor_table_menu(ui::Ui& ui, const EditorTableMenuProps& p) {
                               ->test_id("table-menu-trigger");
 
   ui::Node* content = ui::components::DropdownMenuContent(
-      ui,
       {.classes = "w-48",
        .side = ui::SideBottom,
        .align = ui::overlay::AnchoredAlign::End,
@@ -3355,30 +3352,29 @@ inline ui::Node* editor_table_menu(ui::Ui& ui, const EditorTableMenuProps& p) {
       make_item("Add row above", EditorTableAction::AddRowBefore, can_add_row_before),
       make_item("Add row below", EditorTableAction::AddRowAfter, can_add_row_after),
       make_item("Delete row", EditorTableAction::DeleteRow, can_delete_row),
-      ui::components::DropdownMenuSeparator(ui, {}),
+      ui::components::DropdownMenuSeparator({}),
       make_item("Add column left", EditorTableAction::AddColBefore, can_add_col_before),
       make_item("Add column right", EditorTableAction::AddColAfter, can_add_col_after),
       make_item("Delete column", EditorTableAction::DeleteCol, can_delete_col),
-      ui::components::DropdownMenuSeparator(ui, {}),
+      ui::components::DropdownMenuSeparator({}),
       make_check("Header row", EditorTableAction::ToggleHeaderRow, has_header_row, can_header_row),
       make_check("Header column", EditorTableAction::ToggleHeaderCol, has_header_col, can_header_col),
-      ui::components::DropdownMenuSeparator(ui, {}),
+      ui::components::DropdownMenuSeparator({}),
       make_item("Merge cells", EditorTableAction::MergeCells, can_merge),
       make_item("Split cell", EditorTableAction::SplitCell, can_split),
-      ui::components::DropdownMenuSeparator(ui, {}),
+      ui::components::DropdownMenuSeparator({}),
       make_item("Delete table", EditorTableAction::DeleteTable, can_delete_table, true));
 
   ui::Node* menu = ui::components::DropdownMenu(
-      ui,
       {.open = is_open,
        .on_open_change =
            [core, slot](bool open) {
              if (EditorCore* ec = core.ptr()) editor_set_table_menu(ec, slot, open);
            },
        .modal = true},
-      ui::components::DropdownMenuTrigger(ui, {.disabled = disabled}, trigger_btn), content);
+      ui::components::DropdownMenuTrigger({.disabled = disabled}, trigger_btn), content);
 
-  return ui.div("absolute top-1 right-7 z-20", menu)
+  return ui::div("absolute top-1 right-7 z-20", menu)
       ->data("slot", "table-menu")
       ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); });
 }
@@ -3443,11 +3439,11 @@ struct EditorImageBlockProps {
   }
 };
 
-inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) {
-  const ui::Ref<ui::Element*> block_ref = ui.use_ref<ui::Element*>(nullptr);
-  const ui::Ref<ui::Element*> frame_ref = ui.use_ref<ui::Element*>(nullptr);
-  const ui::Ref<EditorImageMetaState> meta = ui.use_ref(EditorImageMetaState{});
-  const ui::StateHandle<u32> meta_tick = ui.use_state<u32>(0);
+inline ui::Node* editor_image_block(const EditorImageBlockProps& p) {
+  const ui::Ref<ui::Element*> block_ref = ui::use_ref<ui::Element*>(nullptr);
+  const ui::Ref<ui::Element*> frame_ref = ui::use_ref<ui::Element*>(nullptr);
+  const ui::Ref<EditorImageMetaState> meta = ui::use_ref(EditorImageMetaState{});
+  const ui::StateHandle<u32> meta_tick = ui::use_state<u32>(0);
   (void)meta_tick.get();
   EditorImageMetaState* ms = meta.ptr();
   if (ms) {
@@ -3470,7 +3466,7 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
   const bool can_decode =
       !src.empty() && !is_remote && editor_app::media_resolve_path(c ? c->doc_dir.str() : Str(), src, &resolved);
   // Unconditional hook call; empty Str returns ImageStatus::Idle without disk I/O.
-  const ui::ImageStatus status = ui::use_image_status(ui, can_decode ? resolved.str() : Str());
+  const ui::ImageStatus status = ui::use_image_status(can_decode ? resolved.str() : Str());
 
   const bool can_edit = p.editable != 0 && p.controls_disabled == 0;
   const bool meta_open = ms && ms->open && can_edit;
@@ -3485,18 +3481,18 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
     status_name = "loaded";
     const Str img_cls =
         active_w > 0.0f ? Str("block w-full h-auto rounded-md") : Str("block max-w-full h-auto rounded-md");
-    visual = ui::img(ui, img_cls, ui.str(resolved.str()), ui.str(alt))
+    visual = ui::img(img_cls, ui::str(resolved.str()), ui::str(alt))
                  ->data("slot", "image-img");
   } else if (can_decode && status == ui::ImageStatus::Loading) {
     status_name = "loading";
     const Str base = fs::path_name(src);
-    ui::Node** lk = ui.alloc<ui::Node*>(2);
-    lk[0] = ui.icon("size-5 text-muted-foreground", ui::icons::Image)->aria("hidden", "true");
-    lk[1] = ui.div("text-xs text-muted-foreground truncate max-w-full",
-                   ui.fmt("Loading %.*s...", (int)base.len(), base.ptr));
-    visual = ui.div("rounded-md border border-border bg-muted/40 px-4 py-6 flex flex-col items-center justify-center "
-                    "gap-1.5 text-center select-none",
-                    Slice<ui::Node*>(lk, 2))
+    ui::Node** lk = ui::alloc<ui::Node*>(2);
+    lk[0] = ui::icon("size-5 text-muted-foreground", ui::icons::Image)->aria("hidden", "true");
+    lk[1] = ui::div("text-xs text-muted-foreground truncate max-w-full",
+                    ui::fmt("Loading %.*s...", (int)base.len(), base.ptr));
+    visual = ui::div("rounded-md border border-border bg-muted/40 px-4 py-6 flex flex-col items-center justify-center "
+                     "gap-1.5 text-center select-none",
+                     Slice<ui::Node*>(lk, 2))
                  ->data("slot", "image-loading");
   } else {
     bool exists_file = false;
@@ -3512,17 +3508,17 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
     Str headline;
     Str detail;
     if (!alt.empty()) {
-      headline = ui.str(alt);
-      if (is_remote) detail = ui.fmt("Remote image: %.*s", (int)src.len(), src.ptr);
+      headline = ui::str(alt);
+      if (is_remote) detail = ui::fmt("Remote image: %.*s", (int)src.len(), src.ptr);
       else if (is_data_img) detail = "Embedded raster image";
       else if (src.empty()) detail = "Empty image source";
       else if (is_blocked) detail = "Blocked unsafe image source";
-      else if (!can_decode) detail = ui.fmt("Save document to resolve %.*s", (int)src.len(), src.ptr);
-      else if (exists_file) detail = ui.fmt("Could not decode image: %.*s", (int)src.len(), src.ptr);
-      else detail = ui.fmt("Image not found: %.*s", (int)src.len(), src.ptr);
+      else if (!can_decode) detail = ui::fmt("Save document to resolve %.*s", (int)src.len(), src.ptr);
+      else if (exists_file) detail = ui::fmt("Could not decode image: %.*s", (int)src.len(), src.ptr);
+      else detail = ui::fmt("Image not found: %.*s", (int)src.len(), src.ptr);
     } else if (is_remote) {
       headline = "Remote image preview unavailable";
-      detail = ui.str(src);
+      detail = ui::str(src);
     } else if (is_data_img) {
       headline = "Embedded raster image";
     } else if (src.empty()) {
@@ -3531,31 +3527,31 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
       headline = "Blocked unsafe image source";
     } else if (!can_decode) {
       headline = "Save document to load relative image";
-      detail = ui.str(src);
+      detail = ui::str(src);
     } else if (exists_file) {
       headline = "Could not decode image";
-      detail = ui.str(src);
+      detail = ui::str(src);
     } else {
       headline = "Image not found";
-      detail = ui.str(src);
+      detail = ui::str(src);
     }
-    ui::Node** fk = ui.alloc<ui::Node*>(3);
+    ui::Node** fk = ui::alloc<ui::Node*>(3);
     u32 fn = 0;
-    fk[fn++] = ui.icon("size-6 text-muted-foreground", ui::icons::Image)->aria("hidden", "true");
-    fk[fn++] = ui.div("text-sm font-medium text-foreground max-w-full truncate", headline)
+    fk[fn++] = ui::icon("size-6 text-muted-foreground", ui::icons::Image)->aria("hidden", "true");
+    fk[fn++] = ui::div("text-sm font-medium text-foreground max-w-full truncate", headline)
                    ->data("slot", "image-fallback-title");
     if (!detail.empty()) {
-      fk[fn++] = ui.div("text-xs text-muted-foreground max-w-full truncate", detail)
+      fk[fn++] = ui::div("text-xs text-muted-foreground max-w-full truncate", detail)
                      ->data("slot", "image-fallback-detail");
     }
-    visual = ui.div("rounded-md border border-dashed border-border bg-muted/40 px-4 py-6 flex flex-col items-center "
-                    "justify-center gap-1.5 text-center select-none",
-                    Slice<ui::Node*>(fk, fn))
+    visual = ui::div("rounded-md border border-dashed border-border bg-muted/40 px-4 py-6 flex flex-col items-center "
+                     "justify-center gap-1.5 text-center select-none",
+                     Slice<ui::Node*>(fk, fn))
                  ->data("slot", "image-fallback");
   }
 
   // Build frame children: visual + optional toolbar + optional resize handles + width badge.
-  ui::Node** frame_kids = ui.alloc<ui::Node*>(5);
+  ui::Node** frame_kids = ui::alloc<ui::Node*>(5);
   u32 fkn = 0;
   frame_kids[fkn++] = visual;
 
@@ -3565,7 +3561,7 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
       const Str bcls = active ? Str("inline-flex size-6 items-center justify-center rounded bg-accent text-foreground")
                               : Str("inline-flex size-6 items-center justify-center rounded text-muted-foreground "
                                     "hover:bg-accent hover:text-foreground");
-      ui::Node* b = ui.el(ui::Tag::Button, bcls, ui.icon("size-3.5", ic))
+      ui::Node* b = ui::el(ui::Tag::Button, bcls, ui::icon("size-3.5", ic))
                         ->aria("label", label)
                         ->aria("pressed", active ? Str("true") : Str("false"))
                         ->data("align-btn", target)
@@ -3593,7 +3589,7 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
         meta_open ? Str("inline-flex h-6 items-center gap-1 rounded bg-accent px-1.5 text-[11px] font-medium text-foreground")
                   : Str("inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium "
                         "text-muted-foreground hover:bg-accent hover:text-foreground");
-    ui::Node* edit_btn = ui.el(ui::Tag::Button, edit_cls, ui.icon("size-3", ui::icons::Pencil), ui.text("", "Details"))
+    ui::Node* edit_btn = ui::el(ui::Tag::Button, edit_cls, ui::icon("size-3", ui::icons::Pencil), ui::txt("", "Details"))
                              ->aria("label", "Edit alt text and caption")
                              ->aria("expanded", meta_open ? Str("true") : Str("false"))
                              ->data("slot", "image-edit-meta")
@@ -3610,18 +3606,18 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
                                editor_image_meta_open(ec, slot, st);
                              });
 
-    ui::Node** tb_kids = ui.alloc<ui::Node*>(5);
+    ui::Node** tb_kids = ui::alloc<ui::Node*>(5);
     tb_kids[0] = make_align_btn("left", ui::icons::AlignLeft, "Align image left");
     tb_kids[1] = make_align_btn("center", ui::icons::AlignCenter, "Align image center");
     tb_kids[2] = make_align_btn("right", ui::icons::AlignRight, "Align image right");
-    tb_kids[3] = ui.div("mx-0.5 h-3.5 w-px bg-border")->aria("hidden", "true");
+    tb_kids[3] = ui::div("mx-0.5 h-3.5 w-px bg-border")->aria("hidden", "true");
     tb_kids[4] = edit_btn;
     const Str tb_vis = (p.selected || meta_open) ? Str("opacity-100") : Str("opacity-0 group-hover:opacity-100");
     frame_kids[fkn++] =
-        ui.div(ui.fmt("absolute top-2 right-2 z-20 flex items-center gap-0.5 rounded-md border border-border "
-                      "bg-popover/95 p-0.5 shadow-sm transition-opacity %.*s",
-                      (int)tb_vis.len(), tb_vis.ptr),
-               Slice<ui::Node*>(tb_kids, 5))
+        ui::div(ui::fmt("absolute top-2 right-2 z-20 flex items-center gap-0.5 rounded-md border border-border "
+                        "bg-popover/95 p-0.5 shadow-sm transition-opacity %.*s",
+                        (int)tb_vis.len(), tb_vis.ptr),
+                Slice<ui::Node*>(tb_kids, 5))
             ->data("slot", "image-toolbar")
             ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); });
 
@@ -3629,10 +3625,10 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
     auto make_handle = [&](bool is_right) -> ui::Node* {
       const Str pos_cls = is_right ? Str("right-1") : Str("left-1");
       ui::Node* h =
-          ui.div(ui.fmt("absolute top-1/2 %.*s z-20 -translate-y-1/2 flex h-10 w-2.5 cursor-ew-resize items-center "
-                        "justify-center rounded-full border border-border bg-background/90 shadow-xs "
-                        "transition-opacity %.*s",
-                        (int)pos_cls.len(), pos_cls.ptr, (int)handle_vis.len(), handle_vis.ptr))
+          ui::div(ui::fmt("absolute top-1/2 %.*s z-20 -translate-y-1/2 flex h-10 w-2.5 cursor-ew-resize items-center "
+                          "justify-center rounded-full border border-border bg-background/90 shadow-xs "
+                          "transition-opacity %.*s",
+                          (int)pos_cls.len(), pos_cls.ptr, (int)handle_vis.len(), handle_vis.ptr))
               ->data("slot", "image-resize-handle")
               ->data("side", is_right ? Str("right") : Str("left"))
               ->aria("label", is_right ? Str("Resize image from right edge") : Str("Resize image from left edge"));
@@ -3664,48 +3660,48 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
 
   if (resizing) {
     frame_kids[fkn++] =
-        ui.div("pointer-events-none absolute bottom-2 right-2 z-20 rounded bg-popover/95 px-1.5 py-0.5 text-[11px] "
-               "font-mono text-foreground border border-border shadow-xs",
-               ui.fmt("%dpx", (int)lroundf(active_w)))
+        ui::div("pointer-events-none absolute bottom-2 right-2 z-20 rounded bg-popover/95 px-1.5 py-0.5 text-[11px] "
+                "font-mono text-foreground border border-border shadow-xs",
+                ui::fmt("%dpx", (int)lroundf(active_w)))
             ->data("slot", "image-width-badge");
   }
 
   Str width_cls;
   if (active_w > 0.0f) {
-    width_cls = ui.fmt("w-[%dpx] max-w-full", (int)lroundf(active_w));
+    width_cls = ui::fmt("w-[%dpx] max-w-full", (int)lroundf(active_w));
   } else if (can_decode && status == ui::ImageStatus::Loaded) {
     width_cls = "max-w-full";
   } else {
     width_cls = "w-full max-w-[480px]";
   }
   const Str ring_cls = p.selected ? Str("ring-2 ring-primary ring-offset-2 ring-offset-background rounded-md") : Str();
-  ui::Node* frame = ui.div(ui.fmt("relative %.*s %.*s", (int)width_cls.len(), width_cls.ptr,
-                                  (int)ring_cls.len(), ring_cls.ptr),
-                           Slice<ui::Node*>(frame_kids, fkn))
+  ui::Node* frame = ui::div(ui::fmt("relative %.*s %.*s", (int)width_cls.len(), width_cls.ptr,
+                                    (int)ring_cls.len(), ring_cls.ptr),
+                            Slice<ui::Node*>(frame_kids, fkn))
                         ->ref(frame_ref)
                         ->data("slot", "image-frame")
                         ->data("align", align)
                         ->data("status", status_name);
-  if (active_w > 0.0f) frame->data("width", ui.fmt("%d", (int)lroundf(active_w)));
+  if (active_w > 0.0f) frame->data("width", ui::fmt("%d", (int)lroundf(active_w)));
 
   // Outer column: frame + caption or inline alt/caption editor.
-  ui::Node** col_kids = ui.alloc<ui::Node*>(2);
+  ui::Node** col_kids = ui::alloc<ui::Node*>(2);
   u32 ckn = 0;
   col_kids[ckn++] = frame;
 
   if (meta_open) {
     ui::Node* alt_in =
-        ui::components::Input(ui, ui::components::InputProps{
-                                      .classes = "h-7 w-full border-border bg-background",
-                                      .placeholder = "Describe this image...",
-                                      .default_value = ui.str(ms->alt.str()),
-                                      .on_input =
-                                          [meta](ui::Event& e) {
-                                            if (EditorImageMetaState* st = meta.ptr()) {
-                                              st->alt.clear();
-                                              st->alt.append(e.text);
-                                            }
-                                          }})
+        ui::components::Input(ui::components::InputProps{
+                                  .classes = "h-7 w-full border-border bg-background",
+                                  .placeholder = "Describe this image...",
+                                  .default_value = ui::str(ms->alt.str()),
+                                  .on_input =
+                                      [meta](ui::Event& e) {
+                                        if (EditorImageMetaState* st = meta.ptr()) {
+                                          st->alt.clear();
+                                          st->alt.append(e.text);
+                                        }
+                                      }})
             ->key((u64)ms->rev * 2u + 1u)
             ->aria("label", "Alt text")
             ->test_id("image-alt-input")
@@ -3724,17 +3720,17 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
             });
 
     ui::Node* cap_in =
-        ui::components::Input(ui, ui::components::InputProps{
-                                      .classes = "h-7 w-full border-border bg-background",
-                                      .placeholder = "Optional caption...",
-                                      .default_value = ui.str(ms->caption.str()),
-                                      .on_input =
-                                          [meta](ui::Event& e) {
-                                            if (EditorImageMetaState* st = meta.ptr()) {
-                                              st->caption.clear();
-                                              st->caption.append(e.text);
-                                            }
-                                          }})
+        ui::components::Input(ui::components::InputProps{
+                                  .classes = "h-7 w-full border-border bg-background",
+                                  .placeholder = "Optional caption...",
+                                  .default_value = ui::str(ms->caption.str()),
+                                  .on_input =
+                                      [meta](ui::Event& e) {
+                                        if (EditorImageMetaState* st = meta.ptr()) {
+                                          st->caption.clear();
+                                          st->caption.append(e.text);
+                                        }
+                                      }})
             ->key((u64)ms->rev * 2u + 2u)
             ->aria("label", "Caption")
             ->test_id("image-caption-input")
@@ -3753,42 +3749,42 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
             });
 
     ui::Node* save_btn =
-        ui.el(ui::Tag::Button,
-              "inline-flex h-7 items-center rounded bg-primary px-2.5 text-xs font-medium text-primary-foreground "
-              "hover:bg-primary/90",
-              "Save")
+        ui::el(ui::Tag::Button,
+               "inline-flex h-7 items-center rounded bg-primary px-2.5 text-xs font-medium text-primary-foreground "
+               "hover:bg-primary/90",
+               "Save")
             ->test_id("image-meta-save")
             ->on_click([core, slot, meta](ui::Event& e) {
               e.stop_propagation();
               editor_image_meta_save(core.ptr(), slot, meta.ptr());
             });
     ui::Node* cancel_btn =
-        ui.el(ui::Tag::Button,
-              "inline-flex h-7 items-center rounded border border-border bg-background px-2.5 text-xs font-medium "
-              "text-foreground hover:bg-accent",
-              "Cancel")
+        ui::el(ui::Tag::Button,
+               "inline-flex h-7 items-center rounded border border-border bg-background px-2.5 text-xs font-medium "
+               "text-foreground hover:bg-accent",
+               "Cancel")
             ->test_id("image-meta-cancel")
             ->on_click([core, meta](ui::Event& e) {
               e.stop_propagation();
               editor_image_meta_cancel(core.ptr(), meta.ptr());
             });
 
-    ui::Node** rows = ui.alloc<ui::Node*>(3);
-    rows[0] = ui.div("flex flex-col gap-1",
-                     ui.div("text-[11px] font-medium text-muted-foreground", "Alt text"), alt_in);
-    rows[1] = ui.div("flex flex-col gap-1",
-                     ui.div("text-[11px] font-medium text-muted-foreground", "Caption"), cap_in);
-    rows[2] = ui.div("flex items-center justify-end gap-1.5 pt-0.5", cancel_btn, save_btn);
+    ui::Node** rows = ui::alloc<ui::Node*>(3);
+    rows[0] = ui::div("flex flex-col gap-1",
+                      ui::div("text-[11px] font-medium text-muted-foreground", "Alt text"), alt_in);
+    rows[1] = ui::div("flex flex-col gap-1",
+                      ui::div("text-[11px] font-medium text-muted-foreground", "Caption"), cap_in);
+    rows[2] = ui::div("flex items-center justify-end gap-1.5 pt-0.5", cancel_btn, save_btn);
     col_kids[ckn++] =
-        ui.div("mt-2 w-full max-w-[420px] rounded-md border border-border bg-popover p-2.5 shadow-sm flex flex-col gap-2",
-               Slice<ui::Node*>(rows, 3))
+        ui::div("mt-2 w-full max-w-[420px] rounded-md border border-border bg-popover p-2.5 shadow-sm flex flex-col gap-2",
+                Slice<ui::Node*>(rows, 3))
             ->data("slot", "image-meta-editor")
             ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); });
   } else if (!caption.empty()) {
     ui::Node* cap =
-        ui.div(can_edit ? Str("mt-1.5 max-w-full cursor-pointer text-xs text-muted-foreground hover:text-foreground")
-                        : Str("mt-1.5 max-w-full text-xs text-muted-foreground"),
-               ui.str(caption))
+        ui::div(can_edit ? Str("mt-1.5 max-w-full cursor-pointer text-xs text-muted-foreground hover:text-foreground")
+                         : Str("mt-1.5 max-w-full text-xs text-muted-foreground"),
+                ui::str(caption))
             ->data("slot", "image-caption");
     if (can_edit) {
       cap->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); })
@@ -3803,7 +3799,7 @@ inline ui::Node* editor_image_block(ui::Ui& ui, const EditorImageBlockProps& p) 
   const Str outer_cls = align == "left"    ? Str("group relative flex w-full flex-col items-start")
                         : align == "right" ? Str("group relative flex w-full flex-col items-end")
                                            : Str("group relative flex w-full flex-col items-center");
-  ui::Node* out = ui.div(outer_cls, Slice<ui::Node*>(col_kids, ckn))
+  ui::Node* out = ui::div(outer_cls, Slice<ui::Node*>(col_kids, ckn))
                       ->ref(block_ref)
                       ->data("slot", "image-block")
                       ->data("align", align);
@@ -3853,7 +3849,7 @@ struct EditorAttachmentBlockProps {
   }
 };
 
-inline ui::Node* editor_attachment_block(ui::Ui& ui, const EditorAttachmentBlockProps& p) {
+inline ui::Node* editor_attachment_block(const EditorAttachmentBlockProps& p) {
   EditorCore* c = p.core.ptr();
   const model::Node* node = p.node;
   const Str href = node ? node->attr("href").str() : Str();
@@ -3905,27 +3901,27 @@ inline ui::Node* editor_attachment_block(ui::Ui& ui, const EditorAttachmentBlock
   const u32 slot = p.slot;
   const bool actions_disabled = p.controls_disabled != 0 || href.empty();
 
-  ui::Node* icon_box = ui.div("flex size-9 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground",
-                              ui.icon("size-4", ic))
+  ui::Node* icon_box = ui::div("flex size-9 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground",
+                               ui::icon("size-4", ic))
                            ->aria("hidden", "true");
 
-  ui::Node** info_kids = ui.alloc<ui::Node*>(2);
+  ui::Node** info_kids = ui::alloc<ui::Node*>(2);
   u32 ik = 0;
-  info_kids[ik++] = ui.div("truncate text-sm font-medium text-foreground", ui.str(display_name))
+  info_kids[ik++] = ui::div("truncate text-sm font-medium text-foreground", ui::str(display_name))
                         ->data("slot", "attachment-name");
   if (meta_line.len()) {
-    info_kids[ik++] = ui.div("truncate text-xs text-muted-foreground", ui.str(meta_line.str()))
+    info_kids[ik++] = ui::div("truncate text-xs text-muted-foreground", ui::str(meta_line.str()))
                           ->data("slot", "attachment-meta");
   }
-  ui::Node* info_col = ui.div("min-w-0 flex-1 flex flex-col gap-0.5", Slice<ui::Node*>(info_kids, ik));
+  ui::Node* info_col = ui::div("min-w-0 flex-1 flex flex-col gap-0.5", Slice<ui::Node*>(info_kids, ik));
 
-  ui::Node** btn_kids = ui.alloc<ui::Node*>(2);
+  ui::Node** btn_kids = ui::alloc<ui::Node*>(2);
   u32 bk = 0;
   ui::Node* open_btn =
-      ui.el(ui::Tag::Button,
-            "inline-flex h-7 items-center gap-1 rounded border border-border bg-background px-2 text-xs "
-            "font-medium text-foreground hover:bg-accent disabled:opacity-50",
-            ui.icon("size-3.5", ui::icons::ExternalLink), ui.text("", "Open"))
+      ui::el(ui::Tag::Button,
+             "inline-flex h-7 items-center gap-1 rounded border border-border bg-background px-2 text-xs "
+             "font-medium text-foreground hover:bg-accent disabled:opacity-50",
+             ui::icon("size-3.5", ui::icons::ExternalLink), ui::txt("", "Open"))
           ->data("slot", "attachment-open")
           ->aria("label", "Open attachment")
           ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); })
@@ -3945,10 +3941,10 @@ inline ui::Node* editor_attachment_block(ui::Ui& ui, const EditorAttachmentBlock
 
   if (!is_remote && !href.empty()) {
     ui::Node* reveal_btn =
-        ui.el(ui::Tag::Button,
-              "inline-flex h-7 items-center gap-1 rounded border border-border bg-background px-2 text-xs "
-              "font-medium text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50",
-              ui.icon("size-3.5", ui::icons::FolderOpen), ui.text("", "Reveal"))
+        ui::el(ui::Tag::Button,
+               "inline-flex h-7 items-center gap-1 rounded border border-border bg-background px-2 text-xs "
+               "font-medium text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50",
+               ui::icon("size-3.5", ui::icons::FolderOpen), ui::txt("", "Reveal"))
             ->data("slot", "attachment-reveal")
             ->aria("label", "Reveal attachment in folder")
             ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); })
@@ -3967,9 +3963,9 @@ inline ui::Node* editor_attachment_block(ui::Ui& ui, const EditorAttachmentBlock
     btn_kids[bk++] = reveal_btn;
   }
 
-  ui::Node* actions = ui.div("flex shrink-0 items-center gap-1.5", Slice<ui::Node*>(btn_kids, bk));
+  ui::Node* actions = ui::div("flex shrink-0 items-center gap-1.5", Slice<ui::Node*>(btn_kids, bk));
 
-  ui::Node** card_kids = ui.alloc<ui::Node*>(3);
+  ui::Node** card_kids = ui::alloc<ui::Node*>(3);
   card_kids[0] = icon_box;
   card_kids[1] = info_col;
   card_kids[2] = actions;
@@ -3979,7 +3975,7 @@ inline ui::Node* editor_attachment_block(ui::Ui& ui, const EditorAttachmentBlock
                 "ring-2 ring-primary/30 shadow-xs select-none")
           : Str("flex items-center gap-3 rounded-lg border border-border bg-card px-3.5 py-2.5 text-card-foreground "
                 "shadow-xs hover:bg-accent/40 select-none");
-  ui::Node* card = ui.div(card_cls, Slice<ui::Node*>(card_kids, 3))
+  ui::Node* card = ui::div(card_cls, Slice<ui::Node*>(card_kids, 3))
                        ->data("slot", "attachment-card")
                        ->data("missing", missing_local ? Str("true") : Str("false"));
   if (p.selected) card->data("selected", "true");
@@ -3988,7 +3984,7 @@ inline ui::Node* editor_attachment_block(ui::Ui& ui, const EditorAttachmentBlock
 
 // pos: the position before block when the preedit shows in it, else -1. slot: block's owner; marks:
 // its drawn marks, shown after the children.
-inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
+inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
                                   const model::Node* block, i32 pos, u32 marks, bool nested, u8 parent_flags,
                                   u8 list_depth) {
   EditorShown* shown = &c->slots[slot].shown;  // children render later: no slot is added meanwhile
@@ -4022,7 +4018,7 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
     }
   }
 
-  ui::Node** kids = ui.alloc<ui::Node*>((u32)block->child_count() + marks + 2);
+  ui::Node** kids = ui::alloc<ui::Node*>((u32)block->child_count() + marks + 2);
   u32 k = 0;
   block->for_each([&](const model::Node* child, i32 offset, i32 index) {
     if (is_toggle && !toggle_open && index > 0) return;
@@ -4045,40 +4041,40 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                                  .parent = slot,
                                  .flags = cf,
                                  .list_depth = next_depth};
-    kids[k++] = ui.c(editor_block_child, props)->key(key);
+    kids[k++] = ui::component(editor_block_child, props)->key(key);
   });
   const bool editable = c->view.editable;
   if (is_table) {
     ui::Node* colgroup = nullptr;
     i32 total_w = 0;
     if (table_widths.len > 0) {
-      ui::Node** cols = ui.alloc<ui::Node*>(table_widths.len);
+      ui::Node** cols = ui::alloc<ui::Node*>(table_widths.len);
       for (u32 i = 0; i < table_widths.len; ++i) {
         if (table_widths[i] > 0) {
           total_w += table_widths[i];
-          cols[i] = ui.div("table-column w-[var(--col-w)]")->var("--col-w", ui.fmt("%dpx", table_widths[i]));
+          cols[i] = ui::div("table-column w-[var(--col-w)]")->var("--col-w", ui::fmt("%dpx", table_widths[i]));
         } else {
-          cols[i] = ui.div("table-column");
+          cols[i] = ui::div("table-column");
         }
       }
-      colgroup = ui.div("table-column-group", Slice<ui::Node*>(cols, table_widths.len));
+      colgroup = ui::div("table-column-group", Slice<ui::Node*>(cols, table_widths.len));
     }
-    ui::Node* tbody = ui.el(ui::Tag::TBody, "", Slice<ui::Node*>(kids, k))->data("slot", "table-body");
-    ui::Node** table_parts = ui.alloc<ui::Node*>(2);
+    ui::Node* tbody = ui::el(ui::Tag::TBody, "", Slice<ui::Node*>(kids, k))->data("slot", "table-body");
+    ui::Node** table_parts = ui::alloc<ui::Node*>(2);
     u32 tp = 0;
     if (colgroup) table_parts[tp++] = colgroup;
     table_parts[tp++] = tbody;
     ui::Node* table_el = nullptr;
     if (table_all_widths && total_w > 0) {
-      table_el = ui.el(ui::Tag::Table, "table-fixed border-collapse text-sm w-[var(--table-w)]",
-                       Slice<ui::Node*>(table_parts, tp))
-                     ->var("--table-w", ui.fmt("%dpx", total_w))
+      table_el = ui::el(ui::Tag::Table, "table-fixed border-collapse text-sm w-[var(--table-w)]",
+                        Slice<ui::Node*>(table_parts, tp))
+                     ->var("--table-w", ui::fmt("%dpx", total_w))
                      ->data("slot", "table");
     } else {
       table_el =
-          ui.el(ui::Tag::Table, "w-full border-collapse text-sm", Slice<ui::Node*>(table_parts, tp))->data("slot", "table");
+          ui::el(ui::Tag::Table, "w-full border-collapse text-sm", Slice<ui::Node*>(table_parts, tp))->data("slot", "table");
     }
-    ui::Node* scroll_el = ui.div("min-w-0 flex-1 overflow-x-auto scrollbar-thin", table_el)
+    ui::Node* scroll_el = ui::div("min-w-0 flex-1 overflow-x-auto scrollbar-thin", table_el)
                               ->data("slot", "table-scroll")
                               ->on(ui::EventType::Scroll, [core](ui::Event&) {
                                 if (EditorCore* ec = core.ptr(); ec && ec->on_scroll) {
@@ -4090,11 +4086,11 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
     ui::Node* main_row = nullptr;
     if (editable) {
       ui::Node* add_col_btn =
-          ui.el(ui::Tag::Button,
-                "ml-1 flex w-5 shrink-0 cursor-pointer items-center justify-center rounded-none border border-dashed "
-                "border-border/70 bg-transparent text-muted-foreground opacity-0 transition-opacity "
-                "group-hover/table:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground",
-                ui.icon("size-3", ui::icons::Plus))
+          ui::el(ui::Tag::Button,
+                 "ml-1 flex w-5 shrink-0 cursor-pointer items-center justify-center rounded-none border border-dashed "
+                 "border-border/70 bg-transparent text-muted-foreground opacity-0 transition-opacity "
+                 "group-hover/table:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground",
+                 ui::icon("size-3", ui::icons::Plus))
               ->tab_index(-1)
               ->disabled(!controls_enabled)
               ->aria("label", "Add column")
@@ -4108,30 +4104,30 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                 e.stop_propagation();
                 if (EditorCore* ec = core.ptr()) editor_table_append_col(ec, slot);
               });
-      main_row = ui.div("flex w-full items-stretch", scroll_el, add_col_btn);
+      main_row = ui::div("flex w-full items-stretch", scroll_el, add_col_btn);
     } else {
-      main_row = ui.div("flex w-full items-stretch", scroll_el);
+      main_row = ui::div("flex w-full items-stretch", scroll_el);
     }
 
     const bool menu_open = c->table_menu_slot == slot && controls_enabled;
-    ui::Node* menu_node = ui.c(editor_table_menu,
-                               EditorTableMenuProps{.core = core,
-                                                    .slot = slot,
-                                                    .open_serial = menu_open ? (u32)c->changes : 0u,
-                                                    .is_open = (u8)(menu_open ? 1 : 0),
-                                                    .disabled = (u8)(controls_enabled ? 0 : 1)})
+    ui::Node* menu_node = ui::component(editor_table_menu,
+                                        EditorTableMenuProps{.core = core,
+                                                             .slot = slot,
+                                                             .open_serial = menu_open ? (u32)c->changes : 0u,
+                                                             .is_open = (u8)(menu_open ? 1 : 0),
+                                                             .disabled = (u8)(controls_enabled ? 0 : 1)})
                               ->key(0x7461626C656D6E75ull);
 
-    ui::Node** wrap_kids = ui.alloc<ui::Node*>(3 + marks);
+    ui::Node** wrap_kids = ui::alloc<ui::Node*>(3 + marks);
     u32 wk = 0;
     wrap_kids[wk++] = main_row;
     if (editable) {
       ui::Node* add_row_btn =
-          ui.el(ui::Tag::Button,
-                "mt-1 mr-6 flex h-5 cursor-pointer items-center justify-center rounded-none border border-dashed "
-                "border-border/70 bg-transparent text-muted-foreground opacity-0 transition-opacity "
-                "group-hover/table:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground",
-                ui.icon("size-3", ui::icons::Plus))
+          ui::el(ui::Tag::Button,
+                 "mt-1 mr-6 flex h-5 cursor-pointer items-center justify-center rounded-none border border-dashed "
+                 "border-border/70 bg-transparent text-muted-foreground opacity-0 transition-opacity "
+                 "group-hover/table:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground",
+                 ui::icon("size-3", ui::icons::Plus))
               ->tab_index(-1)
               ->disabled(!controls_enabled)
               ->aria("label", "Add row")
@@ -4148,16 +4144,16 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
       wrap_kids[wk++] = add_row_btn;
     }
     wrap_kids[wk++] = menu_node;
-    (void)editor_mark_kids(ui, core, c, slot, block, marks, wrap_kids, &wk);
+    (void)editor_mark_kids(core, c, slot, block, marks, wrap_kids, &wk);
     const Str wrap_cls = nested ? Str("group/table relative isolate my-3 flex w-full flex-col")
                                 : Str("group/table relative isolate flex w-full flex-col");
-    return ui.div(wrap_cls, Slice<ui::Node*>(wrap_kids, wk))->data("slot", "table-wrapper");
+    return ui::div(wrap_cls, Slice<ui::Node*>(wrap_kids, wk))->data("slot", "table-wrapper");
   }
   if (is_table_row) {
-    const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
+    const bool marked = editor_mark_kids(core, c, slot, block, marks, kids, &k);
     const Str cls = marked ? Str("relative isolate border-b border-border transition-colors hover:bg-accent/50")
                            : Str("border-b border-border transition-colors hover:bg-accent/50");
-    return ui.el(ui::Tag::Tr, cls, Slice<ui::Node*>(kids, k))->data("slot", "table-row");
+    return ui::el(ui::Tag::Tr, cls, Slice<ui::Node*>(kids, k))->data("slot", "table-row");
   }
   if (is_table_header || is_table_cell) {
     const bool fixed_widths = (parent_flags & kChildTableFixed) != 0;
@@ -4171,8 +4167,8 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
     }
     if (editable) {
       // Placed before mark kids so pointer capture stays attached to the same Element during drag.
-      kids[k++] = ui.div("absolute top-0 right-0 bottom-0 z-10 w-[6px] cursor-col-resize select-none "
-                         "hover:bg-primary/40 active:bg-primary/60")
+      kids[k++] = ui::div("absolute top-0 right-0 bottom-0 z-10 w-[6px] cursor-col-resize select-none "
+                          "hover:bg-primary/40 active:bg-primary/60")
                       ->key(0x7461626C65726573ull)
                       ->data("slot", "table-col-resize")
                       ->aria("hidden", "true")
@@ -4203,7 +4199,7 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                         editor_table_resize_end(ec, e, false);
                       });
     }
-    (void)editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
+    (void)editor_mark_kids(core, c, slot, block, marks, kids, &k);
     Str cls;
     if (is_table_header) {
       if (cell_selected) {
@@ -4232,13 +4228,13 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                   : Str("relative isolate min-w-[88px] px-3 py-2 text-left align-top text-sm text-foreground");
       }
     }
-    ui::Node* cell_el = ui.el(is_table_header ? ui::Tag::Th : ui::Tag::Td, cls, Slice<ui::Node*>(kids, k))
+    ui::Node* cell_el = ui::el(is_table_header ? ui::Tag::Th : ui::Tag::Td, cls, Slice<ui::Node*>(kids, k))
                             ->data("slot", is_table_header ? Str("table-header") : Str("table-cell"));
     if (cell_selected) cell_el->data("selected", "true");
     const i32 colspan = block->attr("colspan").int_or(1);
     const i32 rowspan = block->attr("rowspan").int_or(1);
-    if (colspan > 1) cell_el->attr("colspan", ui.fmt("%d", colspan));
-    if (rowspan > 1) cell_el->attr("rowspan", ui.fmt("%d", rowspan));
+    if (colspan > 1) cell_el->attr("colspan", ui::fmt("%d", colspan));
+    if (rowspan > 1) cell_el->attr("rowspan", ui::fmt("%d", rowspan));
     return cell_el;
   }
   if (is_task_item) {
@@ -4256,8 +4252,8 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                    : Str("mt-[3px] flex size-4 shrink-0 cursor-default items-center justify-center rounded-none "
                          "border border-input bg-muted/40 opacity-70");
     }
-    ui::Node* checkbox = ui.el(ui::Tag::Button, cb_cls,
-                               task_checked ? ui.icon("size-3", ui::icons::Check) : nullptr)
+    ui::Node* checkbox = ui::el(ui::Tag::Button, cb_cls,
+                                task_checked ? ui::icon("size-3", ui::icons::Check) : nullptr)
                              ->tab_index(-1)
                              ->disabled(!editable)
                              ->role("checkbox")
@@ -4275,27 +4271,27 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                                e.stop_propagation();
                                if (EditorCore* ec = core.ptr()) editor_toggle_task(ec, slot);
                              });
-    ui::Node* body = ui.div("min-w-0 flex-1 flex flex-col gap-1.5", Slice<ui::Node*>(kids, k))->data("slot", "task-body");
-    ui::Node** ti_kids = ui.alloc<ui::Node*>(2 + marks);
+    ui::Node* body = ui::div("min-w-0 flex-1 flex flex-col gap-1.5", Slice<ui::Node*>(kids, k))->data("slot", "task-body");
+    ui::Node** ti_kids = ui::alloc<ui::Node*>(2 + marks);
     u32 tik = 0;
     ti_kids[tik++] = checkbox;
     ti_kids[tik++] = body;
-    const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, ti_kids, &tik);
-    return ui.el(ui::Tag::Li,
-                 marked ? Str("relative isolate flex min-h-6 list-none items-start gap-2")
-                        : Str("relative flex min-h-6 list-none items-start gap-2"),
-                 Slice<ui::Node*>(ti_kids, tik))
+    const bool marked = editor_mark_kids(core, c, slot, block, marks, ti_kids, &tik);
+    return ui::el(ui::Tag::Li,
+                  marked ? Str("relative isolate flex min-h-6 list-none items-start gap-2")
+                         : Str("relative flex min-h-6 list-none items-start gap-2"),
+                  Slice<ui::Node*>(ti_kids, tik))
         ->data("slot", "task-item")
         ->data("checked", task_checked ? Str("true") : Str("false"));
   }
   if (is_toggle) {
     ui::Node* chevron =
-        ui.el(ui::Tag::Button,
-              editable ? Str("mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
-                             "text-muted-foreground hover:bg-muted hover:text-foreground")
-                       : Str("mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none "
-                             "text-muted-foreground/50"),
-              ui.icon("size-4", toggle_open ? ui::icons::ChevronDown : ui::icons::ChevronRight))
+        ui::el(ui::Tag::Button,
+               editable ? Str("mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
+                              "text-muted-foreground hover:bg-muted hover:text-foreground")
+                        : Str("mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none "
+                              "text-muted-foreground/50"),
+               ui::icon("size-4", toggle_open ? ui::icons::ChevronDown : ui::icons::ChevronRight))
             ->tab_index(-1)
             ->disabled(!editable)
             ->data("slot", "toggle-chevron")
@@ -4311,33 +4307,33 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
               e.stop_propagation();
               if (EditorCore* ec = core.ptr()) editor_toggle_open(ec, slot);
             });
-    ui::Node* summary_wrap = ui.div("min-w-0 flex-1", k > 0 ? kids[0] : nullptr);
-    ui::Node* header = ui.div("flex items-start gap-1.5", chevron, summary_wrap)->data("slot", "toggle-header");
-    ui::Node** t_kids = ui.alloc<ui::Node*>(2 + marks);
+    ui::Node* summary_wrap = ui::div("min-w-0 flex-1", k > 0 ? kids[0] : nullptr);
+    ui::Node* header = ui::div("flex items-start gap-1.5", chevron, summary_wrap)->data("slot", "toggle-header");
+    ui::Node** t_kids = ui::alloc<ui::Node*>(2 + marks);
     u32 tk = 0;
     t_kids[tk++] = header;
     if (toggle_open && k > 1) {
-      t_kids[tk++] = ui.div("mt-1 ml-2.5 flex flex-col gap-1 border-l border-border/60 pl-4 text-foreground/90",
-                            Slice<ui::Node*>(kids + 1, k - 1))
+      t_kids[tk++] = ui::div("mt-1 ml-2.5 flex flex-col gap-1 border-l border-border/60 pl-4 text-foreground/90",
+                             Slice<ui::Node*>(kids + 1, k - 1))
                          ->data("slot", "toggle-body");
     }
-    const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, t_kids, &tk);
+    const bool marked = editor_mark_kids(core, c, slot, block, marks, t_kids, &tk);
     Str cls;
     if (nested) {
       cls = marked ? Str("relative isolate my-1.5 min-h-6") : Str("my-1.5 min-h-6");
     } else {
       cls = marked ? Str("relative isolate min-h-6") : Str("min-h-6");
     }
-    return ui.div(cls, Slice<ui::Node*>(t_kids, tk))
+    return ui::div(cls, Slice<ui::Node*>(t_kids, tk))
         ->data("slot", "toggle")
         ->data("open", toggle_open ? Str("true") : Str("false"));
   }
   if (is_callout) {
     const EditorCalloutLook look = editor_callout_look(block);
     const Str custom_icon = block->attr("icon").str();
-    ui::Node* glyph = custom_icon.len() ? ui.text("text-sm leading-none", ui.str(custom_icon))
-                                        : ui.icon("size-5", look.icon);
-    ui::Node* switcher = ui.el(ui::Tag::Button, editable ? look.icon_cls : look.icon_ro_cls, glyph)
+    ui::Node* glyph = custom_icon.len() ? ui::txt("text-sm leading-none", ui::str(custom_icon))
+                                        : ui::icon("size-5", look.icon);
+    ui::Node* switcher = ui::el(ui::Tag::Button, editable ? look.icon_cls : look.icon_ro_cls, glyph)
                              ->tab_index(-1)
                              ->disabled(!editable)
                              ->data("slot", "callout-variant")
@@ -4353,12 +4349,12 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                                if (EditorCore* ec = core.ptr()) editor_cycle_callout(ec, slot);
                              });
     ui::Node* unwrap =
-        ui.el(ui::Tag::Button,
-              editable ? Str("mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
-                             "text-muted-foreground/60 hover:bg-muted hover:text-foreground")
-                       : Str("mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none "
-                             "text-muted-foreground/30"),
-              ui.icon("size-3.5", ui::icons::X))
+        ui::el(ui::Tag::Button,
+               editable ? Str("mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
+                              "text-muted-foreground/60 hover:bg-muted hover:text-foreground")
+                        : Str("mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none "
+                              "text-muted-foreground/30"),
+               ui::icon("size-3.5", ui::icons::X))
             ->tab_index(-1)
             ->disabled(!editable)
             ->data("slot", "callout-unwrap")
@@ -4373,31 +4369,31 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
               e.stop_propagation();
               if (EditorCore* ec = core.ptr()) editor_unwrap_callout(ec, slot);
             });
-    ui::Node* accent = ui.div(look.accent_cls)->data("slot", "callout-accent")->aria("hidden", "true");
-    ui::Node* body = ui.div("min-w-0 flex-1 flex flex-col gap-1", Slice<ui::Node*>(kids, k))->data("slot", "callout-body");
-    ui::Node** card_kids = ui.alloc<ui::Node*>(4 + marks);
+    ui::Node* accent = ui::div(look.accent_cls)->data("slot", "callout-accent")->aria("hidden", "true");
+    ui::Node* body = ui::div("min-w-0 flex-1 flex flex-col gap-1", Slice<ui::Node*>(kids, k))->data("slot", "callout-body");
+    ui::Node** card_kids = ui::alloc<ui::Node*>(4 + marks);
     u32 ck = 0;
     card_kids[ck++] = accent;
     card_kids[ck++] = switcher;
     card_kids[ck++] = body;
     card_kids[ck++] = unwrap;
-    editor_mark_kids(ui, core, c, slot, block, marks, card_kids, &ck);
+    editor_mark_kids(core, c, slot, block, marks, card_kids, &ck);
     const Str cls = nested
                         ? Str("relative isolate my-3 flex w-full items-start gap-3 rounded-none border border-dashed "
                               "border-border bg-card p-4 text-sm text-muted-foreground shadow-sm")
                         : Str("relative isolate flex w-full items-start gap-3 rounded-none border border-dashed "
                               "border-border bg-card p-4 text-sm text-muted-foreground shadow-sm");
-    return ui.el(ui::Tag::Aside, cls, Slice<ui::Node*>(card_kids, ck))
+    return ui::el(ui::Tag::Aside, cls, Slice<ui::Node*>(card_kids, ck))
         ->role("note")
         ->data("slot", "callout")
         ->data("variant", look.variant);
   }
-  const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
+  const bool marked = editor_mark_kids(core, c, slot, block, marks, kids, &k);
   const bool follow = (parent_flags & kChildListFollow) != 0;
   if (is_bullet) {
     static constexpr Str kDepths[] = {"0", "1", "2"};
     const u8 d = min<u8>(list_depth, 2);
-    return ui.el(ui::Tag::Ul, editor_bullet_list_classes(d, nested, follow, marked), Slice<ui::Node*>(kids, k))
+    return ui::el(ui::Tag::Ul, editor_bullet_list_classes(d, nested, follow, marked), Slice<ui::Node*>(kids, k))
         ->data("slot", "bullet-list")
         ->data("depth", kDepths[d]);
   }
@@ -4409,9 +4405,9 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
                     : (max_num >= 10 || start < 0)     ? 1
                                                        : 0;
     ui::Node* ol =
-        ui.el(ui::Tag::Ol, editor_ordered_list_classes(tier, nested, follow, marked), Slice<ui::Node*>(kids, k))
+        ui::el(ui::Tag::Ol, editor_ordered_list_classes(tier, nested, follow, marked), Slice<ui::Node*>(kids, k))
             ->data("slot", "ordered-list");
-    if (start != 1) ol->attr("start", ui.fmt("%d", start));
+    if (start != 1) ol->attr("start", ui::fmt("%d", start));
     return ol;
   }
   if (is_task_list) {
@@ -4426,7 +4422,7 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
       cls = marked ? Str("relative isolate flex flex-col gap-1.5 list-none text-sm leading-relaxed")
                    : Str("flex flex-col gap-1.5 list-none text-sm leading-relaxed");
     }
-    return ui.el(ui::Tag::Ul, cls, Slice<ui::Node*>(kids, k))->data("slot", "task-list");
+    return ui::el(ui::Tag::Ul, cls, Slice<ui::Node*>(kids, k))->data("slot", "task-list");
   }
   if (is_list_item) {
     Str cls;
@@ -4435,7 +4431,7 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
     } else {
       cls = marked ? Str("relative isolate min-h-6") : Str("min-h-6");
     }
-    return ui.el(ui::Tag::Li, cls, Slice<ui::Node*>(kids, k))->data("slot", "list-item");
+    return ui::el(ui::Tag::Li, cls, Slice<ui::Node*>(kids, k))->data("slot", "list-item");
   }
   if (type_name == "blockquote") {
     Str cls;
@@ -4446,36 +4442,36 @@ inline ui::Node* editor_container(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCo
       cls = marked ? Str("relative isolate min-h-6 border-l-2 border-border pl-4 text-muted-foreground")
                    : Str("min-h-6 border-l-2 border-border pl-4 text-muted-foreground");
     }
-    return ui.el(ui::Tag::Blockquote, cls, Slice<ui::Node*>(kids, k))->data("slot", "blockquote");
+    return ui::el(ui::Tag::Blockquote, cls, Slice<ui::Node*>(kids, k))->data("slot", "blockquote");
   }
-  return ui.div(marked ? Str("relative isolate min-h-6 pl-4 text-foreground/90")
-                       : Str("min-h-6 pl-4 text-foreground/90"),
-                Slice<ui::Node*>(kids, k));
+  return ui::div(marked ? Str("relative isolate min-h-6 pl-4 text-foreground/90")
+                        : Str("min-h-6 pl-4 text-foreground/90"),
+                 Slice<ui::Node*>(kids, k));
 }
 
 // Builds block (a top-level block or a nested one) and records it in its owner's slot.
-inline ui::Node* editor_block_body(ui::Ui& ui, ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
+inline ui::Node* editor_block_body(ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
                                    const model::Node* block, i32 pos, bool nested = false, u8 child_flags = 0,
                                    u8 list_depth = 0) {
   ++c->stats.blocks_rendered;
-  if (const ui::Document* d = ui.document()) c->slots[slot].rendered_frame = d->frame;
+  if (const ui::Document* d = ui::document()) c->slots[slot].rendered_frame = d->frame;
   c->slots[slot].rendered_change = c->changes;
-  const u32 uses = editor_palette_follow(ui);
+  const u32 uses = editor_palette_follow();
   ui::Node* n = nullptr;
   const u32 marks = editor_draw(c, slot, block);
   if (block->is_textblock()) {
-    n = editor_textblock(ui, core, c, slot, block, pos < 0 ? -1 : pos + 1, marks, nested, child_flags);
+    n = editor_textblock(core, c, slot, block, pos < 0 ? -1 : pos + 1, marks, nested, child_flags);
     c->slots[slot].shown.keys.clear();
   } else if (block->is_leaf()) {
     editor_set_has_code(c, slot, false);
-    ui::Node** kids = ui.alloc<ui::Node*>(1 + marks);
+    ui::Node** kids = ui::alloc<ui::Node*>(1 + marks);
     u32 k = 0;
     if (block->type->name == "horizontal_rule") {
       const bool framed = editor_framed(c->slots[slot].drawn.data, marks, -1) != nullptr;
-      kids[k++] = ui.div(framed ? Str("h-px w-full border-t border-primary") : Str("h-px w-full border-t border-border"))
+      kids[k++] = ui::div(framed ? Str("h-px w-full border-t border-primary") : Str("h-px w-full border-t border-border"))
                       ->data("slot", "horizontal-rule-line")
                       ->aria("hidden", "true");
-      const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
+      const bool marked = editor_mark_kids(core, c, slot, block, marks, kids, &k);
       Str cls;
       if (nested) {
         cls = framed ? Str("relative isolate my-4 flex items-center bg-(--iw-sel) py-2")
@@ -4486,7 +4482,7 @@ inline ui::Node* editor_block_body(ui::Ui& ui, ui::Ref<EditorCore> core, EditorC
               : marked ? Str("relative isolate flex items-center py-2")
                        : Str("flex items-center py-2");
       }
-      n = ui.div(cls, Slice<ui::Node*>(kids, k))->role("separator")->data("slot", "horizontal-rule");
+      n = ui::div(cls, Slice<ui::Node*>(kids, k))->role("separator")->data("slot", "horizontal-rule");
       if (framed) n->data("selected", "true");
     } else if (block->type->name == "image") {
       const bool framed = editor_framed(c->slots[slot].drawn.data, marks, -1) != nullptr;
@@ -4501,11 +4497,11 @@ inline ui::Node* editor_block_body(ui::Ui& ui, ui::Ref<EditorCore> core, EditorC
           .editable = (u8)(c->view.editable ? 1 : 0),
           .controls_disabled = (u8)((c->view.composing || c->modal_open) ? 1 : 0),
       };
-      kids[k++] = ui.c(editor_image_block, ip);
-      const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
+      kids[k++] = ui::component(editor_image_block, ip);
+      const bool marked = editor_mark_kids(core, c, slot, block, marks, kids, &k);
       const Str cls = nested ? (marked ? Str("relative isolate my-3") : Str("my-3"))
                              : (marked ? Str("relative isolate") : Str());
-      n = ui.div(cls, Slice<ui::Node*>(kids, k));
+      n = ui::div(cls, Slice<ui::Node*>(kids, k));
     } else if (block->type->name == "attachment") {
       const bool framed = editor_framed(c->slots[slot].drawn.data, marks, -1) != nullptr;
       const EditorAttachmentBlockProps ap = {
@@ -4516,20 +4512,20 @@ inline ui::Node* editor_block_body(ui::Ui& ui, ui::Ref<EditorCore> core, EditorC
           .selected = (u8)(framed ? 1 : 0),
           .controls_disabled = (u8)((c->view.composing || c->modal_open) ? 1 : 0),
       };
-      kids[k++] = ui.c(editor_attachment_block, ap);
-      const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
+      kids[k++] = ui::component(editor_attachment_block, ap);
+      const bool marked = editor_mark_kids(core, c, slot, block, marks, kids, &k);
       const Str cls = nested ? (marked ? Str("relative isolate my-2") : Str("my-2"))
                              : (marked ? Str("relative isolate") : Str());
-      n = ui.div(cls, Slice<ui::Node*>(kids, k));
+      n = ui::div(cls, Slice<ui::Node*>(kids, k));
     } else {
-      kids[k++] = editor_chip(ui, c, block, false, false);
-      const bool marked = editor_mark_kids(ui, core, c, slot, block, marks, kids, &k);
-      n = ui.div(marked ? Str("relative isolate min-h-6") : Str("min-h-6"), Slice<ui::Node*>(kids, k));
+      kids[k++] = editor_chip(c, block, false, false);
+      const bool marked = editor_mark_kids(core, c, slot, block, marks, kids, &k);
+      n = ui::div(marked ? Str("relative isolate min-h-6") : Str("min-h-6"), Slice<ui::Node*>(kids, k));
     }
     c->slots[slot].shown.keys.clear();
   } else {
     editor_set_has_code(c, slot, false);
-    n = editor_container(ui, core, c, slot, block, pos, marks, nested, child_flags, list_depth);
+    n = editor_container(core, c, slot, block, pos, marks, nested, child_flags, list_depth);
   }
   // A range covering the whole block draws its chips (its own, or its descendants') in the
   // selection's color, as covered chips (editor_chip). Under a plugin's color (editor_hooks.h) they
@@ -4547,26 +4543,26 @@ inline ui::Node* editor_block_body(ui::Ui& ui, ui::Ref<EditorCore> core, EditorC
     shown.schema = model::SchemaRef(block->type->schema);
     editor_set_opaque(c, slot, editor_opaque(block));
   }
-  editor_palette_watch(ui, uses);
+  editor_palette_watch(uses);
   return n;
 }
 
-inline ui::Node* editor_block_child(ui::Ui& ui, const EditorChildProps& p) {
-  const ui::StateHandle<u32> tick = ui.use_state<u32>(0);
-  const ui::Ref<ui::Element*> element = ui.use_ref<ui::Element*>(nullptr);
-  const ui::Ref<ui::Element*> text_element = ui.use_ref<ui::Element*>(nullptr);
+inline ui::Node* editor_block_child(const EditorChildProps& p) {
+  const ui::StateHandle<u32> tick = ui::use_state<u32>(0);
+  const ui::Ref<ui::Element*> element = ui::use_ref<ui::Element*>(nullptr);
+  const ui::Ref<ui::Element*> text_element = ui::use_ref<ui::Element*>(nullptr);
   const ui::Ref<EditorCore> core = p.core;
   const u64 key = p.key;
-  ui.use_layout_effect([core, tick, key] {
+  ui::use_layout_effect([core, tick, key] {
     return [core, tick, key] {
       if (EditorCore* c = core.ptr()) editor_unregister(c, key, tick);
     };
   });
   EditorCore* c = core.ptr();
-  if (!c || !p.node) return ui.div("min-h-6");
+  if (!c || !p.node) return ui::div("min-h-6");
   EditorViewScope scope(c);
   const u32 slot = editor_register(c, key, p.parent, kEditorNoRow, tick, element, text_element);
-  return editor_block_body(ui, core, c, slot, p.node, p.pos, true, p.flags, p.list_depth)->ref(element);
+  return editor_block_body(core, c, slot, p.node, p.pos, true, p.flags, p.list_depth)->ref(element);
 }
 
 struct EditorRowProps {
@@ -4580,19 +4576,19 @@ struct EditorRowProps {
   }
 };
 
-inline ui::Node* editor_block_row(ui::Ui& ui, const EditorRowProps& p) {
-  const ui::StateHandle<u32> tick = ui.use_state<u32>(0);
-  const ui::Ref<ui::Element*> element = ui.use_ref<ui::Element*>(nullptr);
-  const ui::Ref<ui::Element*> text_element = ui.use_ref<ui::Element*>(nullptr);
+inline ui::Node* editor_block_row(const EditorRowProps& p) {
+  const ui::StateHandle<u32> tick = ui::use_state<u32>(0);
+  const ui::Ref<ui::Element*> element = ui::use_ref<ui::Element*>(nullptr);
+  const ui::Ref<ui::Element*> text_element = ui::use_ref<ui::Element*>(nullptr);
   const ui::Ref<EditorCore> core = p.core;
   const u64 key = p.key;
-  ui.use_layout_effect([core, tick, key] {
+  ui::use_layout_effect([core, tick, key] {
     return [core, tick, key] {
       if (EditorCore* c = core.ptr()) editor_unregister(c, key, tick);
     };
   });
   EditorCore* c = core.ptr();
-  if (!c) return ui.div("min-h-6");
+  if (!c) return ui::div("min-h-6");
   EditorViewScope scope(c);
   const u32 slot = editor_register(c, key, kEditorNoSlot, p.index, tick, element, text_element);
   ++c->stats.rows_rendered;
@@ -4601,13 +4597,13 @@ inline ui::Node* editor_block_row(ui::Ui& ui, const EditorRowProps& p) {
   if (!st || index == kEditorNoRow || index >= (u32)st->doc->child_count()) {
     editor_drop_drawn(c, c->slots[slot]);
     editor_set_has_code(c, slot, false);
-    return ui.div("min-h-6")->ref(element);
+    return ui::div("min-h-6")->ref(element);
   }
   const model::Node* block = st->doc->child((i32)index);
   const i32 pos = c->preedit.active && c->preedit.key == key ? st->doc->content().offset_at((i32)index) : -1;
-  ui::Node* body = editor_block_body(ui, core, c, slot, block, pos, false)->ref(element);
+  ui::Node* body = editor_block_body(core, c, slot, block, pos, false)->ref(element);
   const Str spacing = editor_row_spacing(block);
-  return spacing.empty() ? body : ui.div(spacing, body);
+  return spacing.empty() ? body : ui::div(spacing, body);
 }
 
 struct EditorViewComponentProps {
@@ -4704,15 +4700,15 @@ inline void editor_set_placeholder(EditorCore* c, const EditorPlaceholder& p) {
       if (s.live) editor_tick(s.tick);
 }
 
-inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProps& p) {
-  const ui::VirtualListHandle layout = ui::use_virtual_list(ui);
-  const ui::StateHandle<u64> structure = ui.use_state<u64>(0);
-  const ui::Ref<u8> owner = ui.use_ref<u8>(0);
-  const ui::Ref<ui::Element*> root = ui.use_ref<ui::Element*>(nullptr);
+inline ui::Node* editor_view_component(const EditorViewComponentProps& p) {
+  const ui::VirtualListHandle layout = ui::use_virtual_list();
+  const ui::StateHandle<u64> structure = ui::use_state<u64>(0);
+  const ui::Ref<u8> owner = ui::use_ref<u8>(0);
+  const ui::Ref<ui::Element*> root = ui::use_ref<ui::Element*>(nullptr);
   const ui::Ref<EditorCore> core = p.core;
   const ui::Site site = p.site;
-  const ui::Ime ime = ui::use_ime(ui, root, editor_ime_options(core, p.editable != 0), site);
-  ui.use_layout_effect([core, owner, site] {
+  const ui::Ime ime = ui::use_ime(root, editor_ime_options(core, p.editable != 0), site);
+  ui::use_layout_effect([core, owner, site] {
     EditorCore* c = core.ptr();
     if (c && !editor_owns(c, owner) && c->owner.ptr())
       editor_misuse(site, "render editor_view once per handle; this view stays empty until the other unmounts",
@@ -4764,7 +4760,7 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
   // whose rect count changes renders again). The view owns the editor after this render when it
   // does now or no view does.
   const bool owns = c && (editor_owns(c, owner) || !c->owner.ptr());
-  ui.use_layout_effect(
+  ui::use_layout_effect(
       [core, root] {
         EditorCore* c = core.ptr();
         ui::Element* el = root.get();
@@ -4778,11 +4774,11 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
         });
       },
       owns);
-  if (!c) return ui.div(p.classes);
+  if (!c) return ui::div(p.classes);
   if (!editor_owns(c, owner)) {
     if (c->owner.ptr()) {
       c->waiting = structure;
-      return ui.div(p.classes);
+      return ui::div(p.classes);
     }
     c->owner = owner;
     c->layout = layout;
@@ -4811,7 +4807,7 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
   editor_set_placeholder(c, p.placeholder);
   // A view turning read-only leaves out the edit-only plugins' hooks: the marks they colored change.
   if (editor_collect_hooks(c, site)) editor_tick(c->placer);
-  c->ui = &ui;
+  c->ui = &ui::current_ui();
   c->root = root;
   c->ime = ime;
   c->on_scroll = p.on_scroll;
@@ -4828,19 +4824,19 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
   c->caret_width = p.caret_width;
   // A theme change renders the view again, and through kEditorPaletteRows the blocks that drew a
   // palette color (editor_palette_watch).
-  (void)ui::use_theme(ui);
-  const ui::Document* d = ui.document();
+  (void)ui::use_theme();
+  const ui::Document* d = ui::document();
   const u32 rows = d ? (u32)d->palette[0] | (u32)d->palette[1] << 16 : kEditorPaletteRows.fallback;
   ui::Node* list = block_viewport(
-      ui, layout, c->keys.len,
+      layout, c->keys.len,
       [core](u32 i) -> u64 {
         EditorCore* c = core.ptr();
         return c && i < c->keys.len ? c->keys[i] : (1ull << 63) | i;
       },
-      [core](ui::Ui& ui, u32 i) -> ui::Node* {
+      [core](u32 i) -> ui::Node* {
         EditorCore* c = core.ptr();
         const u64 key = c && i < c->keys.len ? c->keys[i] : (1ull << 63) | i;
-        return ui.c(editor_block_row, EditorRowProps{.core = core, .key = key, .index = i});
+        return ui::component(editor_block_row, EditorRowProps{.core = core, .key = key, .index = i});
       },
       0, "h-full", p.on_scroll);
   const EditorPlacerProps placer{.core = core, .caret_width = p.caret_width, .reserved = 0};
@@ -4848,14 +4844,14 @@ inline ui::Node* editor_view_component(ui::Ui& ui, const EditorViewComponentProp
   // a focus change restyles the selection and renders no block. Chips read --iw-chip and
   // --iw-chip-ring, which a block a range covers whole sets to the selection's (editor_block_body).
   // Presses are the view's: the window's text selection (select-text regions) stays out of it.
-  const Str classes = ui.fmt("%.*s cursor-text select-none [--iw-sel:var(--muted)] focus-within:[--iw-sel:var(--selection)] "
-                             "[--iw-chip:var(--accent)] [--iw-chip-ring:transparent]",
-                             (int)p.classes.len(), p.classes.ptr);
-  return ui.div(classes, ui.provide(kEditorPaletteRows, rows, list), ui.c(editor_placer, placer))
+  const Str classes = ui::fmt("%.*s cursor-text select-none [--iw-sel:var(--muted)] focus-within:[--iw-sel:var(--selection)] "
+                              "[--iw-chip:var(--accent)] [--iw-chip-ring:transparent]",
+                              (int)p.classes.len(), p.classes.ptr);
+  return ui::div(classes, ui::provide(kEditorPaletteRows, rows, list), ui::component(editor_placer, placer))
       ->ref(root)
       ->tab_index(0)
       ->role("textbox")
-      ->aria("label", ui.str(p.label))
+      ->aria("label", ui::str(p.label))
       ->aria("multiline", "true")
       ->aria("readonly", p.editable ? Str("false") : Str("true"))
       ->on_focus([core] {
@@ -5257,14 +5253,14 @@ struct EditorHandle {
 };
 
 // The editor of the calling component (a hook): init() makes the first state, on mount only.
-//   editor::EditorHandle ed = editor::use_editor(ui, [] { return model::state_create({.plugins = plugins}); });
+//   editor::EditorHandle ed = editor::use_editor([] { return model::state_create({.plugins = plugins}); });
 // Passing a state instead of init fails to compile with the fix (tests/compile_fail/editor_init.cpp).
-template<typename F> EditorHandle use_editor(ui::Ui& ui, F&& init, ui::Site site = ui::Site()) {
+template<typename F> EditorHandle use_editor(F&& init, ui::Site site = ui::Site()) {
   constexpr bool returns_state = requires(F& f, model::StateRef& r) { r = f(); };
   static_assert(returns_state,
-                "use_editor(ui, init): init() must return a model::StateRef, for example from model::state_create");
-  ui::HookScope scope(ui, site);
-  const ui::Ref<detail::EditorCore> core = ui.use_ref(detail::EditorCore{});
+                "use_editor(init): init() must return a model::StateRef, for example from model::state_create");
+  ui::HookScope scope(site);
+  const ui::Ref<detail::EditorCore> core = ui::use_ref(detail::EditorCore{});
   detail::EditorCore* c = core.ptr();
   if (c && !c->initialized) {
     c->initialized = true;
@@ -5300,12 +5296,12 @@ template<typename F> EditorHandle use_editor(ui::Ui& ui, F&& init, ui::Site site
 
 // Shows the editor: a textbox of block rows that scrolls inside props.classes' box. One view per
 // editor: a second one stays empty (a misuse) until the first unmounts.
-inline ui::Node* editor_view(ui::Ui& ui, const EditorHandle& editor, const EditorViewProps& props = {},
+inline ui::Node* editor_view(const EditorHandle& editor, const EditorViewProps& props = {},
                              ui::Site site = ui::Site()) {
   if (!editor.core.ptr()) {
     detail::editor_misuse(site, "pass the handle use_editor returned in this component or a mounted parent",
                           "editor_view got a handle without an editor");
-    return ui.div(props.classes);
+    return ui::div(props.classes);
   }
   f32 caret_width = props.caret_width;
   if (!(caret_width > 0) || !__builtin_isfinite(caret_width)) {
@@ -5337,7 +5333,7 @@ inline ui::Node* editor_view(ui::Ui& ui, const EditorHandle& editor, const Edito
   // editor side by side keep distinct keys, so the misuse report is the only diagnostic).
   const u64 key = (((u64)editor.core.index << 32) | editor.core.gen) ^ ((u64)(usize)site.file * 0x9E3779B97F4A7C15ull) ^
                   ((u64)site.line << 20) ^ site.column;
-  return ui.c(detail::editor_view_component, p)->key(key);
+  return ui::component(detail::editor_view_component, p)->key(key);
 }
 
 }  // namespace iw::editor
