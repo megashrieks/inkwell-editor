@@ -103,7 +103,7 @@ inline constexpr Str kSample =
     "\n"
     "---\n"
     "\n"
-    "## Try Wave 3C Here\n"
+    "## Interactive Editing\n"
     "\n"
     "Select words in this sentence to open the floating toolbar, right-click for the context menu, or press `Ctrl+F` "
     "to open Find and Replace.\n";

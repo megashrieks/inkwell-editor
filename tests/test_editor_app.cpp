@@ -3130,8 +3130,11 @@ TEST(editor_app_screenshot_routes) {
       EXPECT_EQ(menu_rows(s).str(), "[Dana Whitfield]|Dario Costa");
       Element* menu = s.get_by_test_id("editor-menu");
       REQUIRE(menu && menu->first);
-      EXPECT(menu->style->radius[0] > 0.0f);
-      EXPECT(menu->first->style->radius[0] > 0.0f);
+      EXPECT_EQ(menu->style->radius[0], 0.0f);
+      EXPECT_EQ(menu->first->style->radius[0], 0.0f);
+      const Element* av = find_const_slot(menu->first, "suggest-avatar");
+      REQUIRE(av && av->style);
+      EXPECT(av->style->radius[0] > 0.0f);
     } else if (name == "slash") {
       const String rows = menu_rows(s);
       u32 bars = 0;
@@ -11476,7 +11479,7 @@ TEST(editor_app_parity_overlays_lists_tables_and_export) {
   EXPECT_EQ(th->style->layout.border[ui::SideBottom], 2.0f);
   EXPECT_EQ(td->style->layout.border[ui::SideBottom], 1.0f);
 
-  // 4. SuggestMenu renders slash descriptions (rounded-none) and mention initials avatars (rounded-md).
+  // 4. SuggestMenu renders slash descriptions and mention initials avatars (sharp popup/rows, round avatar).
   {
     model::Transaction tr = f.app.ed.state()->tr();
     tr.set_selection(model::text_selection(tr.doc.get(), f.end_of("Sample")));
@@ -11495,9 +11498,11 @@ TEST(editor_app_parity_overlays_lists_tables_and_export) {
   type_text(f.s, "@Da");
   Element* mention_menu = f.s.query_by_test_id("editor-menu");
   REQUIRE(mention_menu && mention_menu->first && mention_menu->style);
-  EXPECT(mention_menu->style->radius[0] > 0.0f);
+  EXPECT_EQ(mention_menu->style->radius[0], 0.0f);
+  EXPECT_EQ(mention_menu->first->style->radius[0], 0.0f);
   const Element* av = find_const_slot(mention_menu->first, "suggest-avatar");
-  REQUIRE(av);
+  REQUIRE(av && av->style);
+  EXPECT(av->style->radius[0] > 0.0f);
   EXPECT_EQ(ui::testing::text_content(av).str(), "DW");
   f.s.key(Key::Escape);
 
@@ -11506,7 +11511,318 @@ TEST(editor_app_parity_overlays_lists_tables_and_export) {
   editor_app::export_document_html(f.app.ed.state()->doc.get(), "Parity", html);
   EXPECT(find(html.str(), "cdn.") < 0);
   EXPECT(find(html.str(), "-webkit-") < 0);
+  EXPECT(find(html.str(), "border: 1px dashed var(--border)") >= 0);
   EXPECT(find(html.str(), "border-left: 2px dashed") >= 0);
   EXPECT(find(html.str(), "border-bottom: 2px solid var(--border)") >= 0);
+}
+
+TEST(editor_app_polish_heading_mark_weights_and_html_export) {
+  ArenaScope scope(scratch());
+  TempDir dir("ed_polish_weights");
+  const Str path = dir.at("weights.md");
+  REQUIRE(write_file(path,
+                     "# H1 **h1bold** `h1code` [h1link](https://example.com)\n\n"
+                     "### H3 **h3bold** `h3code` [h3link](https://example.com)\n\n"
+                     "Body **pbold** `pcode` [plink](https://example.com)\n\n"
+                     "| **thbold** `thcode` [thlink](https://example.com) |\n"
+                     "| --- |\n"
+                     "| cell |\n\n"
+                     "<details>\n<summary>**tsbold** `tscode` [tslink](https://example.com)</summary>\n\nInner\n\n</details>\n"));
+  Fixture f(path);
+  f.s.resize({1000, 900});
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  auto find_text_with = [](Element* root, Str needle) -> Element* {
+    Array<Element*> stack;
+    stack.push(root);
+    while (stack.len) {
+      Element* e = stack[stack.len - 1];
+      stack.pop();
+      if (e->tag == ui::Tag::Text && find(e->text, needle) >= 0) return e;
+      for (Element* c = e->last; c; c = c->prev) stack.push(c);
+    }
+    return nullptr;
+  };
+  auto effective_weight = [](Element* txt, Str needle, text::ColorRun* out_run = nullptr) -> u16 {
+    const i32 pos = find(txt->text, needle);
+    if (pos < 0 || !txt->style) return 0;
+    const u32 from = (u32)pos;
+    const u32 to = from + (u32)needle.len();
+    if (ui::TextRuns* tr = txt->text_runs()) {
+      const text::ColorRun* runs = tr->data();
+      for (u32 i = 0; i < tr->len; ++i) {
+        if (runs[i].from <= from && runs[i].to >= to) {
+          if (out_run) *out_run = runs[i];
+          return runs[i].weight ? runs[i].weight : txt->style->text.weight;
+        }
+      }
+    }
+    return txt->style->text.weight;
+  };
+
+  // H1 (base 700): strong, code, and link all preserve 700 instead of downgrading to 600/500.
+  Element* h1_txt = find_text_with(box, "h1bold");
+  REQUIRE(h1_txt && h1_txt->style);
+  EXPECT_EQ(h1_txt->style->text.weight, 700u);
+  EXPECT_EQ(effective_weight(h1_txt, "h1bold"), 700u);
+  text::ColorRun h1_code_run{};
+  EXPECT_EQ(effective_weight(h1_txt, "h1code", &h1_code_run), 700u);
+  EXPECT(h1_code_run.family == text::RunFamily::Mono);
+  text::ColorRun h1_link_run{};
+  EXPECT_EQ(effective_weight(h1_txt, "h1link", &h1_link_run), 700u);
+  EXPECT_EQ(h1_link_run.underline, 1u);
+
+  // H3 (base 600): strong, code, and link all preserve 600.
+  Element* h3_txt = find_text_with(box, "h3bold");
+  REQUIRE(h3_txt && h3_txt->style);
+  EXPECT_EQ(h3_txt->style->text.weight, 600u);
+  EXPECT_EQ(effective_weight(h3_txt, "h3bold"), 600u);
+  EXPECT_EQ(effective_weight(h3_txt, "h3code"), 600u);
+  EXPECT_EQ(effective_weight(h3_txt, "h3link"), 600u);
+
+  // Table header (base 600): strong, code, and link preserve 600.
+  Element* th_txt = find_text_with(box, "thbold");
+  REQUIRE(th_txt && th_txt->style);
+  EXPECT_EQ(th_txt->style->text.weight, 600u);
+  EXPECT_EQ(effective_weight(th_txt, "thbold"), 600u);
+  EXPECT_EQ(effective_weight(th_txt, "thcode"), 600u);
+  EXPECT_EQ(effective_weight(th_txt, "thlink"), 600u);
+
+  // Toggle summary (base 600): strong, code, and link preserve 600.
+  Element* ts_txt = find_text_with(box, "tsbold");
+  REQUIRE(ts_txt && ts_txt->style);
+  EXPECT_EQ(ts_txt->style->text.weight, 600u);
+  EXPECT_EQ(effective_weight(ts_txt, "tsbold"), 600u);
+  EXPECT_EQ(effective_weight(ts_txt, "tscode"), 600u);
+  EXPECT_EQ(effective_weight(ts_txt, "tslink"), 600u);
+
+  // Body paragraph (base 400): strong is 600, code is 500, link is 500.
+  Element* p_txt = find_text_with(box, "pbold");
+  REQUIRE(p_txt && p_txt->style);
+  EXPECT_EQ(p_txt->style->text.weight, 400u);
+  EXPECT_EQ(effective_weight(p_txt, "pbold"), 600u);
+  EXPECT_EQ(effective_weight(p_txt, "pcode"), 500u);
+  EXPECT_EQ(effective_weight(p_txt, "plink"), 500u);
+
+  // HTML export CSS: heading/th/summary weight overrides + dashed callout border + caution danger token.
+  String html;
+  editor_app::export_document_html(f.app.ed.state()->doc.get(), "Weights", html);
+  EXPECT(find(html.str(), "strong, b { font-weight: 600; }") >= 0);
+  EXPECT(find(html.str(), "h1 strong, h2 strong, h1 b, h2 b { font-weight: 700; }") >= 0);
+  EXPECT(find(html.str(), "h1 a.ink-link, h2 a.ink-link") >= 0);
+  EXPECT(find(html.str(), "th a.ink-link, summary a.ink-link") >= 0);
+  EXPECT(find(html.str(), "th code.ink-code, summary code.ink-code") >= 0);
+  EXPECT(find(html.str(), "font-weight: inherit;") >= 0);
+  EXPECT(find(html.str(), "border: 1px dashed var(--border);") >= 0);
+  EXPECT(find(html.str(), "--callout-danger: #ef4444;") >= 0);
+  EXPECT(find(html.str(), "--callout-danger: #f87171;") >= 0);
+  EXPECT(find(html.str(), "aside.ink-callout[data-callout=\"warning\"] { --callout-border: #f59e0b; }") >= 0);
+  EXPECT(find(html.str(),
+              "aside.ink-callout[data-callout=\"danger\"], aside.ink-callout[data-callout=\"error\"], "
+              "aside.ink-callout[data-callout=\"caution\"] { --callout-border: var(--callout-danger); }") >= 0);
+  EXPECT(find(html.str(), "#dc2626") < 0);
+}
+
+TEST(editor_app_polish_opaque_blockquote_and_chip_selection) {
+  ArenaScope scope(scratch());
+  TempDir dir("ed_polish_sel");
+  const Str path = dir.at("sel.md");
+  REQUIRE(write_file(path,
+                     "- Item lead\n\n"
+                     "  > Nested quote inside item\n\n"
+                     "Ask [@Dana Whitfield](mention:dana?kind=user) about [[Quick start]] today.\n"));
+  Fixture f(path);
+  f.s.resize({1000, 800});
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  f.s.focus(box);
+
+  // Capture unselected mention & page-link chip fills before selecting all.
+  Element* mention_chip = find_slot_el(box, "mention");
+  Element* page_chip = find_slot_el(box, "page-link");
+  REQUIRE(mention_chip && mention_chip->style && page_chip && page_chip->style);
+  auto theme_token_color = [&](Str token) -> Color {
+    const u16 row = f.s.rt.theme.dark() ? f.s.rt.theme.row().dark : f.s.rt.theme.row().light;
+    const Slice<const char* const> names = ui::theme_palette_tokens();
+    const Slice<const u32> pal = ui::theme_palette(row);
+    for (usize i = 0; i < names.len && i < pal.len; ++i)
+      if (Str{names[i], strlen(names[i])} == token) return rgb(pal[i]);
+    return Color{};
+  };
+  const Color sel_color = theme_token_color("selection");
+  const Color unselected_mention_bg = mention_chip->style->background;
+  const Color unselected_page_bg = page_chip->style->background;
+  EXPECT(unselected_mention_bg.a > 0 && unselected_mention_bg != sel_color);
+  EXPECT(unselected_page_bg.a > 0 && unselected_page_bg != sel_color);
+
+  // Select the entire document (Ctrl+A): covers both the list item containing the blockquote
+  // and the whole paragraph containing both inline chips.
+  f.s.key(Key::A, kMod);
+
+  // 1. Nested blockquote is opaque, so it receives its own -z-10 full-block selection overlay.
+  Element* bq = find_slot_el(box, "blockquote");
+  REQUIRE(bq);
+  bool bq_has_full_overlay = false;
+  for (Element* c = bq->first; c; c = c->next) {
+    const ui::Attr* hidden = ui::find_attr(c, "aria-hidden");
+    if (hidden && hidden->value == "true" && c->style && c->style->z_index == -10 &&
+        c->style->background == sel_color) {
+      bq_has_full_overlay = true;
+      break;
+    }
+  }
+  EXPECT(bq_has_full_overlay);
+
+  // 2. Mention and page-link chips inside the fully selected paragraph paint with selection fill.
+  mention_chip = find_slot_el(box, "mention");
+  page_chip = find_slot_el(box, "page-link");
+  REQUIRE(mention_chip && mention_chip->style && page_chip && page_chip->style);
+  EXPECT_EQ(mention_chip->style->background, sel_color);
+  EXPECT_EQ(page_chip->style->background, sel_color);
+}
+
+TEST(editor_app_polish_empty_code_placeholder_and_fmt_bar_flip) {
+  ArenaScope scope(scratch());
+  TempDir dir("ed_polish_geom");
+
+  // Part A: Empty code block placeholder aligns horizontally with the caret.
+  {
+    const Str path = dir.at("empty_code.md");
+    REQUIRE(write_file(path, "```cpp\n```\n"));
+    Fixture f(path);
+    f.s.resize({900, 600});
+    Element* box = document_box(f.s);
+    REQUIRE(box);
+    f.s.focus(box);
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), 1));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    Element* content = find_slot_el(box, "code-block-content");
+    REQUIRE(content);
+    Element* hint = f.s.get_by_text("Write code...");
+    REQUIRE(hint);
+    const Rect caret_r = f.app.ed.coords_at_pos(1);
+    REQUIRE(caret_r.y1 > caret_r.y0);
+    const Rect box_r = ui::element_box(box, &f.s.doc).border;
+    const Rect hint_box = ui::element_box(hint, &f.s.doc).border;
+    const f32 caret_x0 = box_r.x0 + caret_r.x0;
+    EXPECTF(fabsf(hint_box.x0 - caret_x0) < 1.0f, "hint.x0=%.2f caret.x0=%.2f", hint_box.x0, caret_x0);
+  }
+
+  // Part B: Tall selection spanning from near viewport top to near viewport bottom flips
+  // FloatingFormatBar to the bottom AND flips its Turn-into submenu upward (bottom-full).
+  {
+    const Str path = dir.at("tall_sel.md");
+    String md;
+    for (int i = 1; i <= 18; ++i) {
+      char buf[64];
+      const int n = snprintf(buf, sizeof(buf), "Paragraph %02d with selectable text.\n\n", i);
+      md.append(Str(buf, (usize)n));
+    }
+    REQUIRE(write_file(path, md.str()));
+    Fixture f(path);
+    f.s.resize({900, 340});
+    Element* box = document_box(f.s);
+    Element* col = f.app.column.get();
+    REQUIRE(box && col);
+    f.s.focus(box);
+
+    // Scroll until a paragraph sits near the top edge (y0 < 35) and select across several
+    // paragraphs down past the bottom edge so the bar flips to the bottom and Turn-into flips up.
+    f.s.wheel(box, {0, -5});
+    const model::Node* doc_root = f.app.ed.state()->doc.get();
+    i32 top_from = -1;
+    i32 bot_to = -1;
+    i32 cur_pos = 0;
+    for (i32 i = 0; i < doc_root->child_count(); ++i) {
+      const model::Node* ch = doc_root->child(i);
+      if (ch->type->name == "paragraph" && ch->content_size() >= 6) {
+        const Rect cr = f.app.ed.coords_at_pos(cur_pos + 1);
+        if (top_from < 0 && cr.y1 > cr.y0 && cr.y0 >= 0.0f && cr.y0 < 35.0f) top_from = cur_pos + 1;
+        if (top_from >= 0 && cr.y1 > col->rect.h() - 60.0f) {
+          bot_to = cur_pos + 1 + ch->content_size();
+          break;
+        }
+      }
+      cur_pos += ch->node_size();
+    }
+    REQUIRE(top_from > 0 && bot_to > top_from);
+    {
+      model::Transaction tr = f.app.ed.state()->tr();
+      tr.set_selection(model::text_selection(tr.doc.get(), top_from, bot_to));
+      f.app.ed.dispatch(tr);
+      f.s.act();
+    }
+    Element* bar = f.s.query_by_test_id("editor-fmt-bar");
+    REQUIRE(bar);
+    const Rect bar_box = ui::element_box(bar, &f.s.doc).border;
+    const Rect col_box = ui::element_box(col, &f.s.doc).border;
+    EXPECT(bar_box.y0 > col_box.y0 + col_box.h() * 0.5f);
+
+    f.s.click(f.s.get_by_test_id("editor-fmt-turn-into"));
+    Element* menu = f.s.query_by_test_id("editor-fmt-turn-menu");
+    REQUIRE(menu);
+    const Rect menu_box = ui::element_box(menu, &f.s.doc).border;
+    EXPECTF(menu_box.y1 <= bar_box.y0 + 1.0f, "menu.y1=%.2f bar.y0=%.2f", menu_box.y1, bar_box.y0);
+  }
+}
+
+TEST(editor_app_polish_rounded_none_overlays_and_image) {
+  ArenaScope scope(scratch());
+  TempDir dir("ed_polish_sharp");
+  const Str img_path = dir.at("pixel.png");
+  REQUIRE(write_test_png(img_path, 180, 90));
+  const Str path = dir.at("sharp.md");
+  REQUIRE(write_file(path,
+                     "Visit [Example](https://example.com) and [[Quick start]] now.\n\n"
+                     "![Photo](pixel.png \"Sample caption\")\n"));
+  Fixture f(path);
+  f.s.resize({1000, 800});
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  f.s.focus(box);
+
+  // 1 & 2. External link preview popover and page link preview popover use rounded-none.
+  i32 ext_from = -1, ext_to = -1;
+  REQUIRE(editor_app::shots::find_text(f.app.ed.state()->doc.get(), "Example", ext_from, ext_to));
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), ext_from + 2));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  Element* ext_pop = f.s.query_by_test_id("editor-link-preview");
+  REQUIRE(ext_pop && ext_pop->style);
+  EXPECT_EQ(ext_pop->style->radius[0], 0.0f);
+
+  Element* page_chip = find_slot_el(box, "page-link");
+  REQUIRE(page_chip);
+  const Rect chip_box = ui::element_box(page_chip, &f.s.doc).border;
+  f.s.pointer_move({(chip_box.x0 + chip_box.x1) * 0.5f, (chip_box.y0 + chip_box.y1) * 0.5f});
+  f.s.advance(350);
+  Element* page_pop = f.s.query_by_test_id("editor-link-preview");
+  REQUIRE(page_pop && page_pop->style);
+  EXPECT_EQ(page_pop->style->radius[0], 0.0f);
+
+  // Dismiss link preview, then verify selected image ring and inline metadata popover use rounded-none.
+  f.s.pointer_move({0.0f, 0.0f});
+  f.s.key(Key::Escape);
+  Element* frame = find_slot_el(box, "image-frame");
+  REQUIRE(frame);
+  f.s.click(frame);
+  frame = find_slot_el(box, "image-frame");
+  REQUIRE(frame && frame->style);
+  EXPECT_EQ(frame->style->radius[0], 0.0f);
+
+  Element* edit_btn = find_slot_el(box, "image-edit-meta");
+  REQUIRE(edit_btn);
+  f.s.click(edit_btn);
+  Element* meta_pop = find_slot_el(box, "image-meta-editor");
+  REQUIRE(meta_pop && meta_pop->style);
+  EXPECT_EQ(meta_pop->style->radius[0], 0.0f);
 }
 }  // namespace iw::test_editor_app
