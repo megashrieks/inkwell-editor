@@ -45,7 +45,6 @@ jobs:
           repository: megashrieks/inkwell
           ref: ${{ steps.meta.outputs.sha }}
           path: deps/inkwell
-          ssh-key: ${{ secrets.INKWELL_DEPLOY_KEY }}
 
       - name: Cache LLVM 23.1.7 (Windows)
         if: matrix.platform == 'windows-x64'
@@ -141,6 +140,11 @@ jobs:
           stage="build/dist/inkwell-editor-$ver-$plat"
           mkdir -p "$stage" build/artifacts
           cp build/release/editor LICENSE FONTS-LICENSE.txt README.md "$stage/"
+          if [ "$plat" = "linux-x64" ]; then
+            cp assets/icon.png assets/icon.svg assets/inkwell-editor.desktop "$stage/"
+          elif [ "$plat" = "macos-arm64" ]; then
+            cp assets/icon.icns "$stage/"
+          fi
           tar -czf "build/artifacts/inkwell-editor-$ver-$plat.tar.gz" -C build/dist "inkwell-editor-$ver-$plat"
 
       - name: Upload release archive

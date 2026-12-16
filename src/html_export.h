@@ -228,26 +228,20 @@ aside.ink-callout[data-callout="tip"], aside.ink-callout[data-callout="success"]
 aside.ink-callout[data-callout="warning"] { --callout-border: #f59e0b; }
 aside.ink-callout[data-callout="danger"], aside.ink-callout[data-callout="error"], aside.ink-callout[data-callout="caution"] { --callout-border: var(--callout-danger); }
 details.ink-toggle {
-  margin: 0.25rem 0;
+  margin: 0.125rem 0;
   padding: 0;
-  border-radius: 0;
-  border: 1px solid var(--border);
-  overflow: hidden;
-  font-size: 0.875rem;
 }
 details.ink-toggle > summary.ink-toggle-summary {
   cursor: pointer;
-  padding: 0.75rem 1rem;
-  background: var(--subtle);
+  padding: 0;
   font-weight: 600;
-  list-style-position: inside;
+  list-style-position: outside;
+  margin-left: 1rem;
 }
 details.ink-toggle[open] > :not(summary) {
-  margin-left: 1rem;
-  margin-right: 1rem;
+  margin-left: 1.5rem;
 }
-details.ink-toggle[open] > summary + * { margin-top: 0.5rem; }
-details.ink-toggle[open] > :last-child { margin-bottom: 1rem; }
+details.ink-toggle[open] > summary + * { margin-top: 0.125rem; }
 figure.ink-images-image { margin: 0.5rem 0; }
 figure.ink-images-image[data-align="center"] { text-align: center; }
 figure.ink-images-image[data-align="right"] { text-align: right; }
@@ -269,20 +263,22 @@ a[data-attachment] {
 a[data-attachment]:hover { text-decoration: underline; }
 span.ink-mention {
   display: inline-block;
-  padding: 0.05em 0.45em;
+  padding: 0 0.375em;
   border-radius: 9999px;
   background: color-mix(in srgb, var(--accent) 15%, transparent);
   color: var(--accent);
-  font-size: 0.92em;
+  font-size: 0.8125em;
+  line-height: 1.25;
   font-weight: 500;
 }
 span.ink-page-link {
   display: inline-block;
-  padding: 0.05em 0.42em;
+  padding: 0 0.28em;
   border-radius: 4px;
   background: color-mix(in srgb, var(--accent) 10%, transparent);
   color: var(--accent);
-  font-size: 0.92em;
+  font-size: 0.8125em;
+  line-height: 1.25;
   font-weight: 500;
 }
 @media print {

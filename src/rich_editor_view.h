@@ -2610,30 +2610,34 @@ inline ui::Node* editor_chip(EditorCore* c, const model::Node* node, bool framed
   const bool is_mention = node->type->name == "mention";
   const bool is_page_link = node->type->name == "page_link";
   static const Str mention_classes[] = {
-      "inline-block rounded-full bg-(--iw-mention-bg) px-1.5 py-0.5 text-primary-text font-medium ring-1 "
-      "ring-(--iw-chip-ring)",
-      "inline-block rounded-full bg-(--iw-sel) px-1.5 py-0.5 text-primary-text font-medium ring-1 ring-selection-foreground",
-      "inline-block rounded-full bg-primary/15 px-1.5 py-0.5 text-primary-text font-medium ring-2 ring-inset ring-ring",
-      "inline-block max-w-full rounded-full bg-(--iw-mention-bg) px-1.5 py-0.5 text-primary-text font-medium "
-      "whitespace-nowrap ring-1 ring-(--iw-chip-ring)",
-      "inline-block max-w-full rounded-full bg-(--iw-sel) px-1.5 py-0.5 text-primary-text font-medium whitespace-nowrap "
-      "ring-1 ring-selection-foreground",
-      "inline-block max-w-full rounded-full bg-primary/15 px-1.5 py-0.5 text-primary-text font-medium whitespace-nowrap "
-      "ring-2 ring-inset ring-ring",
+      "inline-block rounded-full bg-(--iw-mention-bg) px-1.5 text-[0.8125em]/[1.25] text-primary-text font-medium "
+      "ring-1 ring-(--iw-chip-ring)",
+      "inline-block rounded-full bg-(--iw-sel) px-1.5 text-[0.8125em]/[1.25] text-primary-text font-medium ring-1 "
+      "ring-selection-foreground",
+      "inline-block rounded-full bg-primary/15 px-1.5 text-[0.8125em]/[1.25] text-primary-text font-medium ring-2 "
+      "ring-inset ring-ring",
+      "inline-block max-w-full rounded-full bg-(--iw-mention-bg) px-1.5 text-[0.8125em]/[1.25] text-primary-text "
+      "font-medium whitespace-nowrap ring-1 ring-(--iw-chip-ring)",
+      "inline-block max-w-full rounded-full bg-(--iw-sel) px-1.5 text-[0.8125em]/[1.25] text-primary-text font-medium "
+      "whitespace-nowrap ring-1 ring-selection-foreground",
+      "inline-block max-w-full rounded-full bg-primary/15 px-1.5 text-[0.8125em]/[1.25] text-primary-text font-medium "
+      "whitespace-nowrap ring-2 ring-inset ring-ring",
   };
   static const Str page_link_classes[] = {
-      "inline-block cursor-pointer rounded-[4px] bg-(--iw-page-link-bg) hover:bg-primary/20 px-1.5 py-0.5 "
-      "text-primary-text font-medium hover:underline ring-1 ring-(--iw-chip-ring)",
-      "inline-block cursor-pointer rounded-[4px] bg-(--iw-sel) px-1.5 py-0.5 text-primary-text font-medium "
-      "hover:underline ring-1 ring-selection-foreground",
-      "inline-block cursor-pointer rounded-[4px] bg-primary/10 hover:bg-primary/20 px-1.5 py-0.5 text-primary-text "
-      "font-medium hover:underline ring-2 ring-inset ring-ring",
-      "inline-block max-w-full cursor-pointer rounded-[4px] bg-(--iw-page-link-bg) hover:bg-primary/20 px-1.5 py-0.5 "
-      "text-primary-text font-medium whitespace-nowrap hover:underline ring-1 ring-(--iw-chip-ring)",
-      "inline-block max-w-full cursor-pointer rounded-[4px] bg-(--iw-sel) px-1.5 py-0.5 text-primary-text font-medium "
-      "whitespace-nowrap hover:underline ring-1 ring-selection-foreground",
-      "inline-block max-w-full cursor-pointer rounded-[4px] bg-primary/10 hover:bg-primary/20 px-1.5 py-0.5 "
-      "text-primary-text font-medium whitespace-nowrap hover:underline ring-2 ring-inset ring-ring",
+      "inline-block cursor-pointer rounded-[4px] bg-(--iw-page-link-bg) hover:bg-primary/20 px-1 "
+      "text-[0.8125em]/[1.25] text-primary-text font-medium hover:underline ring-1 ring-(--iw-chip-ring)",
+      "inline-block cursor-pointer rounded-[4px] bg-(--iw-sel) px-1 text-[0.8125em]/[1.25] text-primary-text "
+      "font-medium hover:underline ring-1 ring-selection-foreground",
+      "inline-block cursor-pointer rounded-[4px] bg-primary/10 hover:bg-primary/20 px-1 text-[0.8125em]/[1.25] "
+      "text-primary-text font-medium hover:underline ring-2 ring-inset ring-ring",
+      "inline-block max-w-full cursor-pointer rounded-[4px] bg-(--iw-page-link-bg) hover:bg-primary/20 px-1 "
+      "text-[0.8125em]/[1.25] text-primary-text font-medium whitespace-nowrap hover:underline ring-1 "
+      "ring-(--iw-chip-ring)",
+      "inline-block max-w-full cursor-pointer rounded-[4px] bg-(--iw-sel) px-1 text-[0.8125em]/[1.25] "
+      "text-primary-text font-medium whitespace-nowrap hover:underline ring-1 ring-selection-foreground",
+      "inline-block max-w-full cursor-pointer rounded-[4px] bg-primary/10 hover:bg-primary/20 px-1 "
+      "text-[0.8125em]/[1.25] text-primary-text font-medium whitespace-nowrap hover:underline ring-2 ring-inset "
+      "ring-ring",
   };
   ui::Node* text = ui::txt(nowrap ? Str("max-w-full text-ellipsis") : Str(), ui::str(label.str()));
   const u32 idx = (nowrap ? 3u : 0u) + (framed ? 2u : covered ? 1u : 0u);
@@ -2797,7 +2801,7 @@ inline Str editor_row_spacing(const model::Node* block, bool is_first = false) {
   if (block->type->name == "horizontal_rule") return is_first ? Str("pb-2.5") : Str("py-2.5");
   if (block->type->name == "blockquote") return is_first ? Str("pb-2") : Str("py-2");
   if (block->type->name == "callout") return is_first ? Str("pb-1.5") : Str("py-1.5");
-  if (block->type->name == "toggle") return is_first ? Str("pb-1") : Str("py-1");
+  if (block->type->name == "toggle") return is_first ? Str("pb-0.5") : Str("py-0.5");
   if (block->type->name == "table") return is_first ? Str("pb-2") : Str("py-2");
   if (block->type->name == "image") return is_first ? Str("pb-2") : Str("py-2");
   if (block->type->name == "attachment") return is_first ? Str("pb-1.5") : Str("py-1.5");
@@ -2882,8 +2886,8 @@ inline Str editor_textblock_classes(const model::Node* block, bool marked, bool 
                   : Str("min-h-6 text-sm font-semibold leading-[1.4] text-muted-foreground");
   }
   if (block->type->name == "toggle_summary")
-    return marked ? Str("relative isolate min-h-5 text-sm font-semibold leading-5 text-foreground")
-                  : Str("min-h-5 text-sm font-semibold leading-5 text-foreground");
+    return marked ? Str("relative isolate min-h-5 text-base font-semibold leading-5 text-foreground")
+                  : Str("min-h-5 text-base font-semibold leading-5 text-foreground");
   if (nested) {
     const bool follow = (child_flags & kChildListFollow) != 0;
     if (child_flags & kChildInCallout)
@@ -2904,8 +2908,8 @@ inline Str editor_textblock_classes(const model::Node* block, bool marked, bool 
                     : Str("min-h-5 text-sm leading-5 text-foreground");
     }
     if (child_flags & kChildInToggle)
-      return marked ? Str("relative isolate min-h-5 text-sm leading-6")
-                    : Str("min-h-5 text-sm leading-6");
+      return marked ? Str("relative isolate min-h-5 text-base leading-6")
+                    : Str("min-h-5 text-base leading-6");
     if (child_flags & kChildInBlockquote)
       return marked ? Str("relative isolate min-h-6 text-base leading-7")
                     : Str("min-h-6 text-base leading-7");
@@ -4324,7 +4328,7 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
     ui::Node* chevron =
         ui::el(ui::Tag::Button,
                editable ? Str("flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
-                              "text-muted-foreground hover:text-foreground")
+                              "text-muted-foreground hover:bg-accent/60 hover:text-foreground")
                         : Str("flex size-5 shrink-0 cursor-default items-center justify-center rounded-none "
                               "text-muted-foreground/50"),
                ui::icon("size-4", toggle_open ? ui::icons::ChevronDown : ui::icons::ChevronRight))
@@ -4345,26 +4349,23 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
             });
     ui::Node* summary_wrap = ui::div("min-w-0 flex-1", k > 0 ? kids[0] : nullptr);
     ui::Node* header =
-        ui::div("flex w-full items-center gap-2 bg-muted/40 hover:bg-muted/70 px-4 py-3 text-sm font-semibold "
-                "text-foreground transition-colors",
-                chevron, summary_wrap)
+        ui::div("flex w-full min-w-0 items-start gap-1 text-foreground", chevron, summary_wrap)
             ->data("slot", "toggle-header");
     ui::Node** t_kids = ui::alloc<ui::Node*>(2 + marks);
     u32 tk = 0;
     t_kids[tk++] = header;
     if (toggle_open && k > 1) {
-      t_kids[tk++] = ui::div("flex flex-col gap-1.5 px-4 pt-2 pb-4 text-sm text-foreground",
-                             Slice<ui::Node*>(kids + 1, k - 1))
+      t_kids[tk++] = ui::div("ml-6 mt-0.5 flex flex-col gap-0.5 text-foreground", Slice<ui::Node*>(kids + 1, k - 1))
                          ->data("slot", "toggle-body");
     }
     const bool marked = editor_mark_kids(core, c, slot, block, marks, t_kids, &tk);
     Str cls;
     if (nested) {
-      cls = marked ? Str("relative isolate my-1.5 min-h-6 overflow-hidden rounded-none border border-border")
-                   : Str("my-1.5 min-h-6 overflow-hidden rounded-none border border-border");
+      cls = marked ? Str("relative isolate my-0.5 flex w-full min-w-0 flex-col")
+                   : Str("my-0.5 flex w-full min-w-0 flex-col");
     } else {
-      cls = marked ? Str("relative isolate min-h-6 overflow-hidden rounded-none border border-border")
-                   : Str("min-h-6 overflow-hidden rounded-none border border-border");
+      cls = marked ? Str("relative isolate flex w-full min-w-0 flex-col")
+                   : Str("flex w-full min-w-0 flex-col");
     }
     return ui::div(cls, Slice<ui::Node*>(t_kids, tk))
         ->data("slot", "toggle")

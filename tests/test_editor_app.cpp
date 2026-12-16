@@ -11825,4 +11825,63 @@ TEST(editor_app_polish_rounded_none_overlays_and_image) {
   REQUIRE(meta_pop && meta_pop->style);
   EXPECT_EQ(meta_pop->style->radius[0], 0.0f);
 }
+
+// Mentions and page links stay compact inline (smaller than prose, zero vertical padding), and
+// toggle blocks render simply without card borders or shaded header containers.
+TEST(editor_app_compact_chips_and_simple_toggle) {
+  ArenaScope scope(scratch());
+  TempDir dir("ed_compact_toggle");
+  const Str path = dir.at("doc.md");
+  REQUIRE(write_file(path,
+                     "Ask [@Dana Whitfield](mention:dana?kind=user) about [[Quick start]].\n\n"
+                     "<details open>\n"
+                     "<summary>Simple heading</summary>\n\n"
+                     "Body paragraph.\n"
+                     "</details>\n"));
+  Fixture f(path);
+  f.s.resize({960, 720});
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  Element* mention_chip = find_slot_el(box, "mention");
+  Element* page_chip = find_slot_el(box, "page-link");
+  REQUIRE(mention_chip && mention_chip->style && page_chip && page_chip->style);
+  REQUIRE(mention_chip->parent && mention_chip->parent->style);
+  const f32 prose_size = mention_chip->parent->style->text.size;
+  EXPECT(mention_chip->style->text.size < prose_size);
+  EXPECT(page_chip->style->text.size < prose_size);
+  EXPECT_EQ(mention_chip->style->layout.padding[0].px, 0.0f);
+  EXPECT_EQ(mention_chip->style->layout.padding[2].px, 0.0f);
+  EXPECT_EQ(page_chip->style->layout.padding[0].px, 0.0f);
+  EXPECT_EQ(page_chip->style->layout.padding[2].px, 0.0f);
+  const Rect m_box = ui::element_box(mention_chip, &f.s.doc).border;
+  const Rect p_box = ui::element_box(page_chip, &f.s.doc).border;
+  EXPECT((m_box.y1 - m_box.y0) <= 18.0f);
+  EXPECT((p_box.y1 - p_box.y0) <= 18.0f);
+
+  Element* toggle = find_slot_el(box, "toggle");
+  Element* header = find_slot_el(box, "toggle-header");
+  Element* body = find_slot_el(box, "toggle-body");
+  REQUIRE(toggle && toggle->style && header && header->style && body && body->style);
+  for (int i = 0; i < 4; ++i) EXPECT_EQ(toggle->style->layout.border[i], 0.0f);
+  EXPECT_EQ(toggle->style->background.a, 0u);
+  EXPECT_EQ(header->style->background.a, 0u);
+  for (int i = 0; i < 4; ++i) EXPECT_EQ(header->style->layout.padding[i].px, 0.0f);
+  const Rect t_box = ui::element_box(toggle, &f.s.doc).border;
+  const Rect h_box = ui::element_box(header, &f.s.doc).border;
+  const Rect b_box = ui::element_box(body, &f.s.doc).border;
+  EXPECT((h_box.y1 - h_box.y0) <= 22.0f);
+  EXPECT(b_box.x0 >= t_box.x0 + 20.0f);
+
+  String html;
+  editor_app::export_document_html(f.app.ed.state()->doc.get(), "doc", html);
+  EXPECT(find(html.str(), "font-size: 0.8125em;") >= 0);
+  EXPECT(find(html.str(), "line-height: 1.25;") >= 0);
+  const i32 det_pos = find(html.str(), "details.ink-toggle {");
+  REQUIRE(det_pos >= 0);
+  const i32 det_end = find(sub(html.str(), (usize)det_pos), "}");
+  REQUIRE(det_end > 0);
+  const Str det_rule = sub(html.str(), (usize)det_pos, (usize)det_end);
+  EXPECT(find(det_rule, "border:") < 0);
+}
 }  // namespace iw::test_editor_app

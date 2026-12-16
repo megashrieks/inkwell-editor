@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Inkwell Editor
+Comment=Fast native rich-text and Markdown editor built with Inkwell
+Exec=editor %F
+Icon=inkwell-editor
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/markdown;text/plain;

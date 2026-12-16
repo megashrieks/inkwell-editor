@@ -146,6 +146,10 @@ if not defined TESTS_ONLY goto :build_app
 exit /b 0
 :build_app
 
+set "RC=rc"
+where rc >nul 2>nul || set "RC=%WindowsSdkVerBinPath%x64\rc.exe"
+"%RC%" /nologo /fo "%OBJ%\editor.res" assets\editor.rc || exit /b 1
+
 if "%CONFIG%"=="release" (
   set "INKWELL_TU=src\inkwell_ship.cpp"
 ) else (
@@ -154,7 +158,7 @@ if "%CONFIG%"=="release" (
 "%CC%" %FLAGS% %INCLUDES% /c "%INKWELL_TU%" /Fo"%OBJ%\inkwell.obj" || exit /b 1
 "%CC%" %FLAGS% %INCLUDES% "/clang:--embed-dir=%INKWELL_ABS%\tools\docsite\assets\fonts" /c src\editor_fonts.cpp /Fo"%OBJ%\editor_fonts.obj" || exit /b 1
 "%CC%" %FLAGS% %INCLUDES% %VERSION_DEF% /c src\editor.cpp /Fo"%OBJ%\editor.obj" || exit /b 1
-"%CC%" %RTFLAGS% "%OBJ%\editor.obj" "%OBJ%\editor_fonts.obj" "%OBJ%\inkwell.obj" /Fe"%OUT%\editor.exe" %LFLAGS% %GUI% user32.lib gdi32.lib dwmapi.lib || exit /b 1
+"%CC%" %RTFLAGS% "%OBJ%\editor.obj" "%OBJ%\editor_fonts.obj" "%OBJ%\inkwell.obj" "%OBJ%\editor.res" /Fe"%OUT%\editor.exe" %LFLAGS% %GUI% user32.lib gdi32.lib dwmapi.lib || exit /b 1
 for %%f in ("%OUT%\editor.exe") do echo %OUT%\editor.exe: %%~zf bytes
 exit /b 0
 
