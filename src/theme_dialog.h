@@ -328,7 +328,8 @@ inline Node* ThemeDialogBody(const ThemeDialogProps& p) {
        .row_height = 32,
        .initial_index = cursor_row != kNoIndex ? cursor_row : 0,
        .version = (m.version << 1) | (u64)theme->dark(themes()[0]),
-       .classes = "h-80 rounded-none border border-border bg-background",
+       .classes = "h-80 rounded-none border border-border bg-background scrollbar-thin scrollbar-thumb-foreground/12 "
+                  "scrollbar-hover:scrollbar-thumb-foreground/25 scrollbar-thumb-rounded-full",
        .handle = list,
        .row_state =
            [model](u32 i) -> u32 {

@@ -409,7 +409,7 @@ inline Node* status_line(App* app, bool dirty) {
   else if (app->status.len()) text = ui::str(app->status.str());
   else if (dirty) text = "Unsaved";
   else if (app->on_disk) text = "Saved";
-  return ui::div("flex h-6 shrink-0 items-center gap-3 border-t border-border bg-background px-3 text-xs text-muted-foreground",
+  return ui::div("flex h-6 shrink-0 items-center gap-3 border-t border-border/60 bg-background px-3 text-xs text-muted-foreground",
                  ui::txt("min-w-0 flex-1 truncate", text)->role("status")->test_id("editor-status"),
                  ui::component(WordCount, WordCountProps{.app = app}),
                  app->front.len() ? ui::txt("shrink-0", "Front matter") : nullptr,
@@ -536,19 +536,18 @@ struct OutlineItemProps {
   }
 };
 
-// 12 px a level, past the 2 px bar and 8 px of space.
-inline constexpr Str kOutlineIndent[] = {"pl-[10px]", "pl-[22px]", "pl-[34px]", "pl-[46px]", "pl-[58px]", "pl-[70px]"};
+// 16 px per nesting level (pl-0 / pl-4 / pl-8 ...).
+inline constexpr Str kOutlineIndent[] = {"pl-0", "pl-4", "pl-8", "pl-12", "pl-16", "pl-20"};
 
 inline Node* OutlineItem(const OutlineItemProps& p) {
   App* app = p.app;
   Document* doc = ui::document();
-  const Str state = p.active ? Str("border-primary-text font-medium text-primary-text")
-                             : Str("border-border text-muted-foreground hover:bg-primary-text/10 hover:text-primary-text");
+  const Str state = p.active ? Str("font-medium text-primary-text")
+                             : Str("text-muted-foreground hover:text-foreground");
   const Str indent = kOutlineIndent[min(p.depth, (u32)IW_COUNT(kOutlineIndent) - 1)];
   Node* entry = ui::el(Tag::Button,
-                       ui::fmt("flex w-full shrink-0 cursor-pointer rounded-none border-l-2 py-1 pr-2 text-xs leading-5 "
-                               "transition-colors outline-none focus-visible:bg-primary-text/10 "
-                               "focus-visible:text-primary-text %.*s %.*s",
+                       ui::fmt("flex w-full shrink-0 cursor-pointer rounded-none py-1 pr-2 text-xs leading-snug "
+                               "transition-colors outline-none focus-visible:text-primary-text %.*s %.*s",
                                (int)state.len(), state.ptr, (int)indent.len(), indent.ptr),
                        ui::txt("min-w-0 truncate", p.text))
                     ->on_click([app, doc, index = p.index, popover = (u32)p.popover] {
@@ -576,12 +575,16 @@ inline Node* outline_entries(App* app, const Outline* o, u32 active, bool popove
                                                           .popover = (u8)popover})
                   ->key(i);
   }
-  return ui::div("pointer-events-auto flex min-h-0 flex-col overflow-y-auto", Slice<Node*>(kids, o->headings.len));
+  return ui::div("pointer-events-auto flex min-h-0 flex-col gap-0.5 overflow-y-auto scrollbar-thin "
+                 "scrollbar-thumb-foreground/12 scrollbar-hover:scrollbar-thumb-foreground/25 "
+                 "scrollbar-thumb-rounded-full",
+                 Slice<Node*>(kids, o->headings.len));
 }
 
 inline Node* outline_title() {
-  return ui::div("flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-wider text-muted-foreground uppercase",
-                 ui::icon("size-3.5", icons::List), "On this page");
+  return ui::div("mb-3 flex shrink-0 items-center gap-1.5 text-[10px] font-semibold tracking-wider "
+                 "text-muted-foreground uppercase",
+                 ui::icon("size-3.5", icons::AlignLeft), "On this page");
 }
 
 // The marked entry of a list stays in view: with 50 headings in a 400 px column, marking Part 40
@@ -605,7 +608,7 @@ struct OutlineAreaProps {
   bool operator==(const OutlineAreaProps&) const = default;
 };
 
-// The outline over the textbox's right padding (the column is 200 px, 40 px in from the window's
+// The outline over the textbox's right padding (the column is 224 px, 40 px in from the window's
 // right edge), or below 900 px its button there. Nothing without a heading. Its empty space lets
 // presses through to the document.
 inline Node* OutlineArea(const OutlineAreaProps& p) {
@@ -625,13 +628,13 @@ inline Node* OutlineArea(const OutlineAreaProps& p) {
   if (!o || !o->headings.len) return nullptr;
   Document* doc = ui::document();
   Node* column =
-      ui::el(Tag::Nav, "pointer-events-none absolute top-6 right-10 bottom-6 hidden w-[200px] flex-col gap-2 min-[900px]:flex",
+      ui::el(Tag::Nav, "pointer-events-none absolute top-6 right-10 bottom-6 hidden w-56 flex-col min-[900px]:flex",
              outline_title(), outline_entries(app, o, active, false)->ref(list))
           ->aria("label", "On this page")
           ->test_id("editor-outline");
   const ButtonProps open{
       .variant = ButtonVariant::Ghost, .size = ButtonSize::IconXs, .classes = "absolute top-6 right-2 min-[900px]:hidden"};
-  Node* button = Button(open, ui::icon("", icons::List))->aria("label", "On this page")->test_id("editor-outline-button");
+  Node* button = Button(open, ui::icon("", icons::AlignLeft))->aria("label", "On this page")->test_id("editor-outline-button");
   Node* popover =
       Popover(PopoverProps{}, PopoverTrigger(PopoverPartProps{}, button),
               PopoverContent(PopoverContentProps{.classes = "flex max-h-(--ui-popover-content-available-height) w-60 flex-col p-3",
@@ -643,7 +646,7 @@ inline Node* OutlineArea(const OutlineAreaProps& p) {
                                                        e.prevent_default();
                                                        focus_document(app, doc, last_input_keyboard(doc));
                                                      }},
-                             ui::el(Tag::Nav, "flex min-h-0 flex-col gap-2", outline_title(), outline_entries(app, o, active, true))
+                             ui::el(Tag::Nav, "flex min-h-0 flex-col", outline_title(), outline_entries(app, o, active, true))
                                  ->aria("label", "On this page")));
   return ui::fragment(column, popover);
 }
@@ -749,22 +752,67 @@ inline Node* SuggestMenu(const SuggestMenuProps& p) {
   for (u32 i = 0; i < n; ++i) {
     const MenuItem& item = app->menu_list[i];
     const bool selected = i == marked;
-    rows[i] = ui::div("flex shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1.5 text-sm select-none "
-                      "hover:bg-primary-text/10 hover:text-primary-text "
-                      "aria-selected:bg-primary-text/10 aria-selected:text-primary-text",
-                      ui::icon(selected ? Str("size-4 shrink-0 text-primary-text") : Str("size-4 shrink-0 text-muted-foreground"),
-                               item.icon),
-                      ui::txt("min-w-0 truncate", ui::str(item.label)))
-                  ->role("option")
+    Node* row = nullptr;
+    if (kind == MenuKind::People) {
+      char init[2] = {};
+      const usize init_n = person_initials(item.label, init);
+      Node* avatar = ui::div("flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/15 "
+                             "text-[11px] font-semibold text-primary-text",
+                             ui::str(Str(init, init_n)))
+                         ->attr("data-slot", "suggest-avatar");
+      Node* handle = item.detail.len()
+                         ? ui::txt("min-w-0 truncate text-xs leading-tight text-muted-foreground",
+                                   ui::fmt("@%.*s", (int)item.detail.len(), item.detail.ptr))
+                               ->attr("data-slot", "suggest-desc")
+                         : nullptr;
+      row = ui::div("flex shrink-0 cursor-default items-center gap-2.5 rounded-sm px-3 py-2 text-sm select-none "
+                    "hover:bg-primary/10 hover:text-primary-text "
+                    "aria-selected:bg-primary/10 aria-selected:text-primary-text",
+                    avatar,
+                    ui::div("flex min-w-0 flex-1 flex-col gap-0.5",
+                            ui::txt("min-w-0 truncate text-sm leading-tight font-medium", ui::str(item.label))
+                                ->attr("data-slot", "suggest-label"),
+                            handle));
+    } else if (kind == MenuKind::Insert) {
+      Node* desc = item.detail.len()
+                       ? ui::txt("min-w-0 truncate text-xs leading-tight text-muted-foreground", ui::str(item.detail))
+                             ->attr("data-slot", "suggest-desc")
+                       : nullptr;
+      row = ui::div("flex shrink-0 cursor-default items-center gap-2.5 rounded-none px-3 py-2 text-sm select-none "
+                    "hover:bg-primary/10 hover:text-primary-text "
+                    "aria-selected:bg-primary/10 aria-selected:text-primary-text",
+                    ui::icon(selected ? Str("size-4 shrink-0 text-primary-text") : Str("size-4 shrink-0 text-muted-foreground"),
+                             item.icon),
+                    ui::div("flex min-w-0 flex-1 flex-col gap-0.5",
+                            ui::txt("min-w-0 truncate font-mono text-sm leading-tight", ui::str(item.label))
+                                ->attr("data-slot", "suggest-label"),
+                            desc));
+    } else {
+      row = ui::div("flex shrink-0 cursor-default items-center gap-2.5 rounded-none px-3 py-2 text-sm select-none "
+                    "hover:bg-primary/10 hover:text-primary-text "
+                    "aria-selected:bg-primary/10 aria-selected:text-primary-text",
+                    ui::icon(selected ? Str("size-4 shrink-0 text-primary-text") : Str("size-4 shrink-0 text-muted-foreground"),
+                             item.icon),
+                    ui::txt("min-w-0 truncate", ui::str(item.label))->attr("data-slot", "suggest-label"));
+    }
+    rows[i] = row->role("option")
                   ->attr("aria-selected", selected ? Str("true") : Str("false"))
                   // The focus stays in the document.
                   ->on_pointer_down([](Event& e) { e.prevent_default(); })
                   ->on_click([app, index = (usize)i] { menu_click(app, (u32)index); })
                   ->key(i);
   }
-  return ui::div("absolute top-0 left-0 z-10 flex max-h-72 w-72 flex-col overflow-y-auto rounded-none border "
-                 "border-border bg-popover p-1 text-popover-foreground shadow-lg",
-                 Slice<Node*>(rows, n))
+  const Str box_cls =
+      kind == MenuKind::People
+          ? Str("absolute top-0 left-0 z-10 flex max-h-60 min-w-60 w-64 flex-col overflow-y-auto rounded-md border "
+                "border-border bg-popover p-1 text-popover-foreground shadow-lg scrollbar-thin "
+                "scrollbar-thumb-foreground/12 scrollbar-hover:scrollbar-thumb-foreground/25 "
+                "scrollbar-thumb-rounded-full")
+          : Str("absolute top-0 left-0 z-10 flex max-h-72 min-w-64 w-72 flex-col overflow-y-auto rounded-none border "
+                "border-border bg-popover p-1 text-popover-foreground shadow-lg scrollbar-thin "
+                "scrollbar-thumb-foreground/12 scrollbar-hover:scrollbar-thumb-foreground/25 "
+                "scrollbar-thumb-rounded-full");
+  return ui::div(box_cls, Slice<Node*>(rows, n))
       ->role("listbox")
       ->aria("label", kMenuLabels[(u32)kind])
       ->ref(app->menu_el)
@@ -1074,7 +1122,7 @@ inline Node* FindBar(const FindBarProps& p) {
                       ->test_id("editor-replace-row");
   }
   return ui::div(p.outline ? Str("absolute top-2 right-10 z-20 flex flex-col gap-1 rounded-none border border-border "
-                                 "bg-popover p-1 text-popover-foreground shadow-lg min-[900px]:right-[264px]")
+                                 "bg-popover p-1 text-popover-foreground shadow-lg min-[900px]:right-[288px]")
                            : Str("absolute top-2 right-10 z-20 flex flex-col gap-1 rounded-none border border-border "
                                  "bg-popover p-1 text-popover-foreground shadow-lg"),
                  find_row, replace_row)
@@ -1450,7 +1498,7 @@ inline Node* LinkPopover(const LinkPopoverProps& p) {
                                status_note)
                            ->test_id("editor-page-link-status")
                      : nullptr;
-    return ui::div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-none border border-border bg-popover px-1.5 "
+    return ui::div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-md border border-border bg-popover px-1.5 "
                    "py-1 text-popover-foreground shadow-lg",
                    ui::icon("size-3.5 shrink-0 text-muted-foreground",
                             st == PageLinkStatus::Missing ? icons::FilePlus : icons::FileText),
@@ -1524,7 +1572,7 @@ inline Node* LinkPopover(const LinkPopoverProps& p) {
                          ->aria("label", "Unlink")
                          ->test_id("editor-link-preview-unlink")
                          ->on_pointer_down([](Event& e) { e.prevent_default(); });
-  return ui::div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-none border border-border bg-popover px-1.5 "
+  return ui::div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-md border border-border bg-popover px-1.5 "
                  "py-1 text-popover-foreground shadow-lg",
                  ui::icon("size-3.5 shrink-0 text-muted-foreground", icons::Link),
                  ui::txt(url_ok ? Str("max-w-[260px] truncate text-xs text-foreground")
@@ -1690,11 +1738,10 @@ inline Node* FloatingFormatBar(const FloatingFormatBarProps& p) {
   auto fmt_btn = [&](const char* mark_name, const char* label, const char* tid, IconId icon) -> Node* {
     if (!state->schema()->mark_type(cstr(mark_name))) return nullptr;
     const bool active = editor_mark_active(*state, cstr(mark_name));
-    const Str cls = active ? Str("rounded-none bg-primary-text/15 text-primary-text hover:bg-primary-text/20 "
-                                 "hover:text-primary-text")
-                           : Str("rounded-none text-foreground hover:bg-primary-text/10 hover:text-primary-text");
-    return Button(ButtonProps{.variant = ButtonVariant::Ghost,
-                              .size = ButtonSize::IconXs,
+    const Str cls = active ? Str("rounded-none")
+                           : Str("rounded-none text-foreground hover:bg-primary/10 hover:text-primary-text");
+    return Button(ButtonProps{.variant = active ? ButtonVariant::Default : ButtonVariant::Ghost,
+                              .size = ButtonSize::IconSm,
                               .classes = cls,
                               .on_click =
                                   [app, doc, mark_name] {
@@ -1704,7 +1751,7 @@ inline Node* FloatingFormatBar(const FloatingFormatBarProps& p) {
                                       focus_document(app, doc, false);
                                     }
                                   }},
-                  ui::icon("", icon))
+                  ui::icon("size-3.5", icon))
         ->aria("label", cstr(label))
         ->attr("aria-pressed", active ? Str("true") : Str("false"))
         ->test_id(cstr(tid))
@@ -1721,16 +1768,16 @@ inline Node* FloatingFormatBar(const FloatingFormatBarProps& p) {
       if (!turn_into_available(*state, cstr(it.kind))) continue;
       const bool active = cur_kind == cstr(it.kind);
       const Str row_cls =
-          active ? Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none bg-primary-text/15 px-2 "
-                       "py-1 text-left text-xs text-primary-text outline-none hover:bg-primary-text/20")
-                 : Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1 text-left "
-                       "text-xs text-popover-foreground outline-none hover:bg-primary-text/10 hover:text-primary-text");
+          active ? Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none bg-primary/15 px-2 "
+                       "py-1.5 text-left text-sm text-primary-text outline-none hover:bg-primary/20")
+                 : Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1.5 text-left "
+                       "text-sm text-popover-foreground outline-none hover:bg-primary/10 hover:text-primary-text");
       String tid;
       tid.append("editor-fmt-turn-");
       tid.append(cstr(it.kind));
       items[n_items++] =
           ui::el(Tag::Button, row_cls,
-                 ui::icon(active ? Str("size-3.5 shrink-0 text-primary-text") : Str("size-3.5 shrink-0 text-muted-foreground"),
+                 ui::icon(active ? Str("size-4 shrink-0 text-primary-text") : Str("size-4 shrink-0 text-muted-foreground"),
                           it.icon),
                  ui::txt("min-w-0 truncate", cstr(it.label)))
               ->role("menuitem")
@@ -1745,8 +1792,20 @@ inline Node* FloatingFormatBar(const FloatingFormatBarProps& p) {
               ->key((u32)i);
     }
     if (n_items) {
-      turn_menu = ui::div("absolute top-full left-0 z-30 mt-1 flex w-44 flex-col rounded-none border border-border "
-                          "bg-popover p-1 text-popover-foreground shadow-lg",
+      const f32 bar_est_y = max(8.0f, sel_r.y0 - 44.0f);
+      const f32 est_menu_h = (f32)n_items * 32.0f + 10.0f;
+      const f32 avail_below = col_h > 0.0f ? col_h - (bar_est_y + 38.0f) - 8.0f : est_menu_h;
+      const f32 avail_above = bar_est_y - 8.0f;
+      const bool flip_up = col_h > 0.0f && avail_below < est_menu_h && avail_above > avail_below;
+      turn_menu = ui::div(flip_up
+                              ? Str("absolute bottom-full left-0 z-30 mb-1 flex max-h-[70vh] w-48 flex-col overflow-y-auto "
+                                    "rounded-none border border-border bg-popover p-1 text-popover-foreground shadow-lg "
+                                    "scrollbar-thin scrollbar-thumb-foreground/12 scrollbar-hover:scrollbar-thumb-foreground/25 "
+                                    "scrollbar-thumb-rounded-full")
+                              : Str("absolute top-full left-0 z-30 mt-1 flex max-h-[70vh] w-48 flex-col overflow-y-auto "
+                                    "rounded-none border border-border bg-popover p-1 text-popover-foreground shadow-lg "
+                                    "scrollbar-thin scrollbar-thumb-foreground/12 scrollbar-hover:scrollbar-thumb-foreground/25 "
+                                    "scrollbar-thumb-rounded-full"),
                           Slice<Node*>(items, n_items))
                       ->role("menu")
                       ->aria("label", "Turn into")
@@ -1756,20 +1815,21 @@ inline Node* FloatingFormatBar(const FloatingFormatBarProps& p) {
 
   Node* turn_trigger =
       ui::div("relative flex shrink-0 items-center",
-              Button(ButtonProps{.variant = ButtonVariant::Ghost,
+              Button(ButtonProps{.variant = app->fmt_turn_open ? ButtonVariant::Default : ButtonVariant::Ghost,
                                  .size = ButtonSize::Xs,
                                  .classes = app->fmt_turn_open
-                                                ? Str("h-6 gap-1 rounded-none bg-primary-text/15 px-1.5 text-xs "
-                                                      "text-primary-text hover:bg-primary-text/20")
-                                                : Str("h-6 gap-1 rounded-none px-1.5 text-xs text-foreground "
-                                                      "hover:bg-primary-text/10 hover:text-primary-text"),
+                                                ? Str("h-7 gap-1 rounded-none px-2 text-xs")
+                                                : Str("h-7 gap-1 rounded-none px-2 text-xs text-foreground "
+                                                      "hover:bg-primary/10 hover:text-primary-text"),
                                  .on_click =
                                      [app] {
                                        app->fmt_turn_open = !app->fmt_turn_open;
                                        fmt_bar_bump(app);
                                      }},
                      ui::txt("whitespace-nowrap", ui::str(active_block_label(*state))),
-                     ui::icon("size-3 text-muted-foreground", icons::ChevronDown))
+                     ui::icon(app->fmt_turn_open ? Str("size-3.5 text-primary-foreground")
+                                                 : Str("size-3.5 text-muted-foreground"),
+                              icons::ChevronDown))
                   ->aria("label", "Turn into")
                   ->attr("aria-expanded", app->fmt_turn_open ? Str("true") : Str("false"))
                   ->test_id("editor-fmt-turn-into")
@@ -1779,18 +1839,17 @@ inline Node* FloatingFormatBar(const FloatingFormatBarProps& p) {
   Node* link_btn = nullptr;
   if (state->config->command("openLinkEditor")) {
     const bool linked = editor_mark_active(*state, "link");
-    const Str cls = linked ? Str("rounded-none bg-primary-text/15 text-primary-text hover:bg-primary-text/20 "
-                                 "hover:text-primary-text")
-                           : Str("rounded-none text-foreground hover:bg-primary-text/10 hover:text-primary-text");
-    link_btn = Button(ButtonProps{.variant = ButtonVariant::Ghost,
-                                  .size = ButtonSize::IconXs,
+    const Str cls = linked ? Str("rounded-none")
+                           : Str("rounded-none text-foreground hover:bg-primary/10 hover:text-primary-text");
+    link_btn = Button(ButtonProps{.variant = linked ? ButtonVariant::Default : ButtonVariant::Ghost,
+                                  .size = ButtonSize::IconSm,
                                   .classes = cls,
                                   .on_click =
                                       [app] {
                                         app->fmt_turn_open = false;
                                         run_named_editor_cmd(app, "openLinkEditor");
                                       }},
-                      ui::icon("", icons::Link))
+                      ui::icon("size-3.5", icons::Link))
                    ->aria("label", "Link")
                    ->attr("aria-pressed", linked ? Str("true") : Str("false"))
                    ->test_id("editor-fmt-link")
@@ -1802,6 +1861,7 @@ inline Node* FloatingFormatBar(const FloatingFormatBarProps& p) {
                  turn_trigger, ui::div("mx-0.5 h-4 w-px shrink-0 bg-border"),
                  fmt_btn("strong", "Bold", "editor-fmt-bold", icons::Bold),
                  fmt_btn("em", "Italic", "editor-fmt-italic", icons::Italic),
+                 fmt_btn("underline", "Underline", "editor-fmt-underline", icons::Underline),
                  fmt_btn("code", "Inline code", "editor-fmt-code", icons::Code),
                  fmt_btn("strike", "Strikethrough", "editor-fmt-strike", icons::Strikethrough),
                  fmt_btn("highlight", "Highlight", "editor-fmt-highlight", icons::Highlighter), link_btn)
@@ -1894,11 +1954,11 @@ inline Node* DocContextMenu(const DocContextMenuProps& p) {
 
   auto item_row = [&](const char* label, IconId icon, bool disabled, const char* tid, Fn<void()> fn) -> Node* {
     const Str cls =
-        disabled ? Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1 text-left "
-                       "text-xs text-muted-foreground opacity-50 outline-none")
-                 : Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1 text-left "
-                       "text-xs text-popover-foreground outline-none hover:bg-primary-text/10 hover:text-primary-text");
-    Node* n = ui::el(Tag::Button, cls, ui::icon("size-3.5 shrink-0 text-muted-foreground", icon),
+        disabled ? Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1.5 text-left "
+                       "text-sm text-muted-foreground opacity-50 outline-none")
+                 : Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1.5 text-left "
+                       "text-sm text-popover-foreground outline-none hover:bg-primary/10 hover:text-primary-text");
+    Node* n = ui::el(Tag::Button, cls, ui::icon("size-4 shrink-0 text-muted-foreground", icon),
                      ui::txt("min-w-0 flex-1 truncate", cstr(label)))
                   ->role("menuitem")
                   ->test_id(cstr(tid))
@@ -1912,7 +1972,7 @@ inline Node* DocContextMenu(const DocContextMenuProps& p) {
     return n;
   };
 
-  auto sep = [&]() -> Node* { return ui::div("my-1 h-px w-full shrink-0 bg-border"); };
+  auto sep = [&]() -> Node* { return ui::div("-mx-1 my-1 h-px shrink-0 bg-border"); };
 
   Node** rows = ui::alloc<Node*>(32);
   usize nr = 0;
@@ -1943,10 +2003,10 @@ inline Node* DocContextMenu(const DocContextMenuProps& p) {
       auto mark_btn = [&](const char* mark_name, const char* label, const char* tid, IconId icon) -> Node* {
         if (!state->schema()->mark_type(cstr(mark_name))) return nullptr;
         const bool active = editor_mark_active(*state, cstr(mark_name));
-        const Str cls = active ? Str("rounded-none bg-primary-text/15 text-primary-text hover:bg-primary-text/20")
-                               : Str("rounded-none text-popover-foreground hover:bg-primary-text/10 hover:text-primary-text");
-        return Button(ButtonProps{.variant = ButtonVariant::Ghost,
-                                  .size = ButtonSize::IconXs,
+        const Str cls = active ? Str("rounded-none")
+                               : Str("rounded-none text-popover-foreground hover:bg-primary/10 hover:text-primary-text");
+        return Button(ButtonProps{.variant = active ? ButtonVariant::Default : ButtonVariant::Ghost,
+                                  .size = ButtonSize::IconSm,
                                   .classes = cls,
                                   .on_click =
                                       [app, doc, mark_name] {
@@ -1954,19 +2014,20 @@ inline Node* DocContextMenu(const DocContextMenuProps& p) {
                                         run_mark_editor_cmd(app, mark_name);
                                         focus_document(app, doc, false);
                                       }},
-                      ui::icon("", icon))
+                      ui::icon("size-3.5", icon))
             ->aria("label", cstr(label))
             ->attr("aria-pressed", active ? Str("true") : Str("false"))
             ->test_id(cstr(tid))
             ->on_pointer_down([](Event& e) { e.prevent_default(); });
       };
-      Node** fmt_btns = ui::alloc<Node*>(5);
+      Node** fmt_btns = ui::alloc<Node*>(6);
       usize nf = 0;
       auto push_fmt = [&](Node* b) {
         if (b) fmt_btns[nf++] = b;
       };
       push_fmt(mark_btn("strong", "Bold", "editor-ctx-bold", icons::Bold));
       push_fmt(mark_btn("em", "Italic", "editor-ctx-italic", icons::Italic));
+      push_fmt(mark_btn("underline", "Underline", "editor-ctx-underline", icons::Underline));
       push_fmt(mark_btn("code", "Inline code", "editor-ctx-code", icons::Code));
       push_fmt(mark_btn("strike", "Strikethrough", "editor-ctx-strike", icons::Strikethrough));
       push_fmt(mark_btn("highlight", "Highlight", "editor-ctx-highlight", icons::Highlighter));
@@ -2013,11 +2074,11 @@ inline Node* DocContextMenu(const DocContextMenuProps& p) {
       rows[nr++] = sep();
       rows[nr++] =
           ui::el(Tag::Button,
-                 "flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1 text-left text-xs "
-                 "text-popover-foreground outline-none hover:bg-primary-text/10 hover:text-primary-text",
-                 ui::icon("size-3.5 shrink-0 text-muted-foreground", icons::Pilcrow),
+                 "flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1.5 text-left text-sm "
+                 "text-popover-foreground outline-none hover:bg-primary/10 hover:text-primary-text",
+                 ui::icon("size-4 shrink-0 text-muted-foreground", icons::Pilcrow),
                  ui::txt("min-w-0 flex-1 truncate", "Turn into"),
-                 ui::icon("size-3 shrink-0 text-muted-foreground",
+                 ui::icon("size-3.5 shrink-0 text-muted-foreground",
                           app->ctx_turn_open ? icons::ChevronDown : icons::ChevronRight))
               ->role("menuitem")
               ->attr("aria-expanded", app->ctx_turn_open ? Str("true") : Str("false"))
@@ -2041,12 +2102,12 @@ inline Node* DocContextMenu(const DocContextMenuProps& p) {
           t_items[nt++] =
               ui::el(Tag::Button,
                      active ? Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none "
-                                  "bg-primary-text/15 py-1 pr-2 pl-6 text-left text-xs text-primary-text outline-none "
-                                  "hover:bg-primary-text/20")
-                            : Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none py-1 pr-2 pl-6 "
-                                  "text-left text-xs text-popover-foreground outline-none hover:bg-primary-text/10 "
+                                  "bg-primary/15 py-1.5 pr-2 pl-6 text-left text-sm text-primary-text outline-none "
+                                  "hover:bg-primary/20")
+                            : Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none py-1.5 pr-2 pl-6 "
+                                  "text-left text-sm text-popover-foreground outline-none hover:bg-primary/10 "
                                   "hover:text-primary-text"),
-                     ui::icon("size-3.5 shrink-0 text-muted-foreground", it.icon),
+                     ui::icon("size-4 shrink-0 text-muted-foreground", it.icon),
                      ui::txt("min-w-0 truncate", cstr(it.label)))
                   ->role("menuitem")
                   ->test_id(ui::str(tid.str()))
@@ -2073,8 +2134,10 @@ inline Node* DocContextMenu(const DocContextMenuProps& p) {
     }
   }
 
-  return ui::div("absolute top-0 left-0 z-30 flex max-h-[80vh] w-56 flex-col overflow-y-auto rounded-none border "
-                 "border-border bg-popover p-1 text-popover-foreground shadow-lg",
+  return ui::div("absolute top-0 left-0 z-30 flex max-h-[80vh] w-60 flex-col overflow-y-auto rounded-none border "
+                 "border-border bg-popover p-1 text-popover-foreground shadow-lg scrollbar-thin "
+                 "scrollbar-thumb-foreground/12 scrollbar-hover:scrollbar-thumb-foreground/25 "
+                 "scrollbar-thumb-rounded-full",
                  Slice<Node*>(rows, nr))
       ->ref(app->ctx_el)
       ->role("menu")
@@ -2147,7 +2210,7 @@ inline Node* MediaDialog(const MediaDialogProps& p) {
           : nullptr;
   Node* src_row = ui::div(
       "flex items-center gap-2",
-      Input(InputProps{.classes = "h-8 flex-1 text-xs",
+      Input(InputProps{.classes = "h-8 flex-1 text-sm",
                        .placeholder = is_image ? Str("Path or image URL (e.g. assets/photo.png)")
                                                : Str("File path or URL (e.g. docs/report.pdf)"),
                        .default_value = ui::str(app->media_src.str()),
@@ -2172,7 +2235,7 @@ inline Node* MediaDialog(const MediaDialogProps& p) {
   Node* alt_row = ui::div(
       "flex flex-col gap-1",
       ui::txt("text-xs font-medium text-foreground", is_image ? Str("Alt text") : Str("Display name")),
-      Input(InputProps{.classes = "h-8 text-xs",
+      Input(InputProps{.classes = "h-8 text-sm",
                        .placeholder = is_image ? Str("Describe the image for accessibility")
                                                : Str("Shown on the attachment card"),
                        .default_value = ui::str(app->media_alt.str()),
@@ -2189,7 +2252,7 @@ inline Node* MediaDialog(const MediaDialogProps& p) {
       is_image
           ? ui::div("flex flex-col gap-1",
                     ui::txt("text-xs font-medium text-foreground", "Caption (optional)"),
-                    Input(InputProps{.classes = "h-8 text-xs",
+                    Input(InputProps{.classes = "h-8 text-sm",
                                      .placeholder = "Optional caption shown below the image",
                                      .default_value = ui::str(app->media_caption.str()),
                                      .on_input =
@@ -2277,9 +2340,11 @@ inline Node* EditorApp(const EditorAppProps& p) {
   for (u32 m = 0; m < kMenuCount; ++m) {
     if (!state || !menu_available(m, *state)) continue;
     const Str name = cstr(kMenuNames[m]);
-    menus[count++] = MenubarMenu(MenubarMenuProps{.value = name}, MenubarTrigger(MenuTriggerProps{}, name),
-                                 MenubarContent(MenubarContentProps{.on = on}, ui::component(MenuList, MenuListProps{.app = app, .menu = m})))
-                         ->key(name);
+    menus[count++] =
+        MenubarMenu(MenubarMenuProps{.value = name},
+                    MenubarTrigger(MenuTriggerProps{.classes = "text-muted-foreground hover:text-foreground hover:bg-primary/10"}, name),
+                    MenubarContent(MenubarContentProps{.on = on}, ui::component(MenuList, MenuListProps{.app = app, .menu = m})))
+            ->key(name);
   }
   Node* bar = ui::div("flex shrink-0 items-center",
                       Menubar(MenubarProps{.classes = "h-8 border-0 bg-transparent p-0 shadow-none"},
@@ -2303,13 +2368,13 @@ inline Node* EditorApp(const EditorAppProps& p) {
                             ->test_id("editor-title"),
                         dot);
   // The textbox spans the window, so a press beside the text lands in the document. Its padding
-  // leaves 40 px on each side, and on the right the outline's column too (200 px and a 24 px gap)
+  // leaves 40 px on each side, and on the right the outline's column too (224 px and a 24 px gap)
   // when the window is at least 900 px wide and the document has a heading: in a 1366 px window
-  // the text runs from x 40 to 1326, or to 1102 beside the outline; at 800 px from 40 to 760. The
+  // the text runs from x 40 to 1326, or to 1078 beside the outline; at 800 px from 40 to 760. The
   // first heading typed moves the right edge once (the outline plugin re-renders the window).
   const bool outline = state && has_outline(*state);
   app->shown_outline = outline;
-  const Str box = outline ? Str("min-h-0 w-full flex-1 pl-10 pr-10 py-6 outline-none min-[900px]:pr-[264px]")
+  const Str box = outline ? Str("min-h-0 w-full flex-1 pl-10 pr-10 py-6 outline-none min-[900px]:pr-[288px]")
                           : Str("min-h-0 w-full flex-1 pl-10 pr-10 py-6 outline-none");
   const Ref<Element*> observed_col = ui::use_ref<Element*>(nullptr);
   ui::use_layout_effect(
@@ -2384,8 +2449,8 @@ inline Node* EditorApp(const EditorAppProps& p) {
               TooltipTrigger(TooltipTriggerProps{},
                              ui::el(Tag::Button,
                                     "me-1 inline-flex size-8 shrink-0 items-center justify-center rounded-none text-muted-foreground "
-                                    "transition-colors outline-none hover:bg-primary-text/10 hover:text-primary-text "
-                                    "active:bg-primary-text/15 focus-visible:ring-1 focus-visible:ring-ring [&_svg]:size-4",
+                                    "transition-colors outline-none hover:bg-primary/10 hover:text-primary-text "
+                                    "active:bg-primary/15 focus-visible:ring-1 focus-visible:ring-ring [&_svg]:size-4",
                                     ui::icon("", icons::Palette))
                                  ->aria("label", "Theme")
                                  ->test_id("editor-theme-button")
@@ -2397,8 +2462,8 @@ inline Node* EditorApp(const EditorAppProps& p) {
   const bool menu_open = state && menu_is_visible(app, *state);
   const bool can_edit_doc = editable(app);
   return ui::div("flex h-screen flex-col overflow-hidden bg-background text-sm text-foreground",
-                 TitleBar(TitleBarProps{.classes = "h-10 gap-1 ps-2"}, bar, ui::div("flex-1"), title, ui::div("flex-1"),
-                          theme_btn),
+                 TitleBar(TitleBarProps{.classes = "h-10 gap-1 ps-2 border-border/60"}, bar, ui::div("flex-1"), title,
+                          ui::div("flex-1"), theme_btn),
                  file_banner(app),
                  ui::div("relative flex min-h-0 flex-1 flex-col", editor::editor_view(app->ed, view),
                          ui::component(FindHighlights, FindHighlightsProps{.app = app, .outline = outline}),

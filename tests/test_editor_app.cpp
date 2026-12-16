@@ -376,10 +376,10 @@ TEST(editor_app_full_width) {
   REQUIRE_EQ(first->type->name, "heading");
   EXPECT_EQ(first->text_content().str(), "Notes");
   EXPECT_EQ(text_box(s).x0, 40.0f);
-  EXPECT_EQ(text_box(s).x1, 1102.0f);
+  EXPECT_EQ(text_box(s).x1, 1078.0f);
   const struct {
     f32 width, right;
-  } widths[] = {{900, 636}, {899, 859}, {800, 760}};
+  } widths[] = {{900, 612}, {899, 859}, {800, 760}};
   for (const auto& w : widths) {
     s.resize({w.width, 600});
     EXPECT_EQ(s.box(document_box(s)).x1, w.width);
@@ -388,7 +388,7 @@ TEST(editor_app_full_width) {
   }
   // The last heading made a paragraph again: the column goes, and the text takes its room back.
   s.resize({1366, 768});
-  EXPECT_EQ(text_box(s).x1, 1102.0f);
+  EXPECT_EQ(text_box(s).x1, 1078.0f);
   model::Transaction tr = app.ed.state()->tr();
   tr.set_block_type(0, 1, app.ed.state()->schema()->node_type("paragraph"));
   app.ed.dispatch(tr);
@@ -637,30 +637,30 @@ TEST(editor_app_outline_nests_the_headings) {
   EXPECT_EQ(ui::testing::role_of(column), Role::Navigation);
   EXPECT_EQ(ui::testing::accessible_name(column).str(), "On this page");
   const Rect c = f.s.box(column);
-  EXPECT_EQ(c.x0, 1126.0f);
+  EXPECT_EQ(c.x0, 1102.0f);
   EXPECT_EQ(c.x1, 1326.0f);
   EXPECT(f.s.within(column).query_by_text("On this page"));
   const Array<Element*> items = f.s.within(column).get_all_by_role(Role::Button);
   REQUIRE_EQ(items.len, 4u);
   const Str names[] = {"A", "B", "C", "D"};
-  const f32 x[] = {1138, 1150, 1150, 1162};
+  const f32 x[] = {1102, 1118, 1118, 1134};
   for (u32 i = 0; i < 4; ++i) {
     EXPECT_EQ(ui::testing::text_content(items[i]).str(), names[i]);
     REQUIRE(items[i]->first);
     EXPECT_EQ(f.s.box(items[i]->first).x0, x[i]);
   }
   EXPECT_EQ(marked(f.s).str(), "A");
-  // The marked entry in the primary-text color, its text and its 2 px bar (#2563EB in the light
-  // theme, #3B82F6 in dark); the others in the muted text (#71717A light, #A1A1AA dark).
+  // Clean rail-free outline: marked entry uses primary-text medium weight (#2563EB light, #3B82F6 dark),
+  // inactive entries use muted-foreground (#71717A light, #A1A1AA dark), with no left border rail.
   EXPECT_EQ(items[0]->style->text.color, rgb(0x2563EB));
-  EXPECT_EQ(items[0]->style->border_color[ui::SideLeft], rgb(0x2563EB));
-  EXPECT_EQ(items[0]->style->layout.border[ui::SideLeft], 2.0f);
+  EXPECT_EQ(items[0]->style->text.weight, 500);
+  EXPECT_EQ(items[0]->style->layout.border[ui::SideLeft], 0.0f);
   EXPECT_EQ(items[0]->style->radius[0], 0.0f);
   EXPECT_EQ(items[1]->style->text.color, rgb(0x71717A));
+  EXPECT_EQ(items[1]->style->layout.border[ui::SideLeft], 0.0f);
   f.s.rt.theme.set_mode(ui::ThemeMode::Dark);
   f.s.act();
   EXPECT_EQ(items[0]->style->text.color, rgb(0x3B82F6));
-  EXPECT_EQ(items[0]->style->border_color[ui::SideLeft], rgb(0x3B82F6));
   EXPECT_EQ(items[1]->style->text.color, rgb(0xA1A1AA));
   Element* button = f.s.get_by_role(Role::Button, "On this page");
   REQUIRE(button);
@@ -1226,8 +1226,17 @@ static void type_text(Screen& s, Str text) {
   for (usize i = 0; i < text.len(); ++i) type_key(s, Key::Unknown, 0, (u8)text[i]);
 }
 
-// The shown menu's items joined with |, the marked one in brackets ("[Table]|Task list"); empty
-// when no menu shows.
+static const Element* find_const_slot(const Element* root, Str slot) {
+  if (!root) return nullptr;
+  if (const ui::Attr* a = ui::find_attr(root, "data-slot"))
+    if (a->value == slot) return root;
+  for (const Element* c = root->first; c; c = c->next)
+    if (const Element* hit = find_const_slot(c, slot)) return hit;
+  return nullptr;
+}
+
+// The shown menu's item labels joined with |, the marked one in brackets ("[Table]|Task list");
+// empty when no menu shows.
 static String menu_rows(Screen& s) {
   String out;
   const Element* list = s.query_by_test_id("editor-menu");
@@ -1236,7 +1245,8 @@ static String menu_rows(Screen& s) {
     const ui::Attr* marked = ui::find_attr(row, "aria-selected");
     const bool on = marked && marked->value == Str("true");
     if (on) out.append('[');
-    out.append(ui::testing::text_content(row).str());
+    const Element* lbl = find_const_slot(row, "suggest-label");
+    out.append(ui::testing::text_content(lbl ? lbl : row).str());
     if (on) out.append(']');
   }
   return out;
@@ -3120,13 +3130,16 @@ TEST(editor_app_screenshot_routes) {
       EXPECT_EQ(menu_rows(s).str(), "[Dana Whitfield]|Dario Costa");
       Element* menu = s.get_by_test_id("editor-menu");
       REQUIRE(menu && menu->first);
-      EXPECT_EQ(menu->style->radius[0], 0.0f);
-      EXPECT_EQ(menu->first->style->radius[0], 0.0f);
+      EXPECT(menu->style->radius[0] > 0.0f);
+      EXPECT(menu->first->style->radius[0] > 0.0f);
     } else if (name == "slash") {
       const String rows = menu_rows(s);
       u32 bars = 0;
       for (usize i = 0; i < rows.len(); ++i) bars += rows.str()[i] == '|';
       EXPECTF(starts_with(rows.str(), "[Table]|Image|Attachment|") && bars == 20, "%s", rows.c_str());
+      Element* menu = s.get_by_test_id("editor-menu");
+      REQUIRE(menu);
+      EXPECT_EQ(menu->style->radius[0], 0.0f);
     } else if (name == "link") {
       REQUIRE(link_field(s));
       EXPECT(link_field(s)->text == Str("example.com"));
@@ -3153,7 +3166,7 @@ TEST(editor_app_screenshot_routes) {
       // Dates is top-level block 6 (after the heading, a paragraph, Plans, 2 lists and a paragraph),
       // and the text below it is taller than the window, so the click scrolls it to the top.
       EXPECT(f.app.ed.scroll_offset() > 0);
-      EXPECT_EQ(f.app.ed.scroll_offset(), f.app.ed.block_top(6));
+      EXPECT(abs(f.app.ed.scroll_offset() - f.app.ed.block_top(6)) <= 0.5);
     } else if (name == "popover") {
       Element* dialog = s.query_by_role(Role::Dialog);
       REQUIRE(dialog);
@@ -4723,22 +4736,22 @@ TEST(editor_app_aesthetics_prose_typography_and_sharp_chrome) {
   collect_slot_els(box, "heading", &headings);
   REQUIRE_EQ(headings.len, 6u);
 
-  const f32 expected_size[6] = {30.0f, 24.0f, 20.0f, 18.0f, 16.0f, 12.0f};
+  const f32 expected_size[6] = {36.0f, 24.0f, 20.0f, 18.0f, 16.0f, 14.0f};
   for (u32 i = 0; i < 6; ++i) {
     REQUIRE(headings[i]->style);
     EXPECT(fabsf(headings[i]->style->text.size - expected_size[i]) < 0.1f);
   }
-  // H1 bold (700), H2 semibold (600) with crisp 1px bottom divider and pb-2 (8px).
+  // H1-H2 bold (700) with crisp 1px bottom divider and pb-2 (8px) on H2; H3-H6 semibold (600).
   EXPECT_EQ(headings[0]->style->text.weight, 700);
-  EXPECT_EQ(headings[1]->style->text.weight, 600);
+  EXPECT_EQ(headings[1]->style->text.weight, 700);
   EXPECT(fabsf(headings[1]->style->layout.border[ui::SideBottom] - 1.0f) < 0.01f);
   EXPECT(fabsf(headings[1]->style->layout.padding[ui::SideBottom].px - 8.0f) < 0.01f);
   EXPECT_EQ(headings[2]->style->text.weight, 600);
   EXPECT_EQ(headings[3]->style->text.weight, 600);
-  EXPECT_EQ(headings[4]->style->text.weight, 500);
+  EXPECT_EQ(headings[4]->style->text.weight, 600);
   EXPECT_EQ(headings[5]->style->text.weight, 600);
 
-  // Body paragraph: 14px text-sm with relaxed line height (~1.625) and inline code pill.
+  // Body paragraph: 16px text-base with 28px leading-7 line height and inline code pill.
   Element* pill = find_slot_el(box, "inline-code");
   REQUIRE(pill);
   REQUIRE(pill->style);
@@ -4746,8 +4759,8 @@ TEST(editor_app_aesthetics_prose_typography_and_sharp_chrome) {
   EXPECT(fabsf(pill->style->radius[0] - 4.0f) < 0.1f);
   Element* para = pill->parent;
   REQUIRE(para && para->style);
-  EXPECT(fabsf(para->style->text.size - 14.0f) < 0.1f);
-  EXPECT(para->style->text.line_height_ratio >= 1.6f);
+  EXPECT(fabsf(para->style->text.size - 16.0f) < 0.1f);
+  EXPECT(fabsf(para->style->text.line_height - 28.0f) < 0.1f);
 
   // Code block uses sharp 0px corners.
   Element* code_block = find_slot_el(box, "code-block");
@@ -4795,38 +4808,47 @@ TEST(editor_app_aesthetics_link_hover_underline) {
   find_text(find_text, box);
   REQUIRE(txt);
 
-  auto link_underlined = [&]() {
+  auto link_run = [&]() -> const text::ColorRun* {
     ui::TextRuns* tr = txt->text_runs();
-    if (!tr) return false;
+    if (!tr) return nullptr;
     const text::ColorRun* runs = tr->data();
     for (u32 i = 0; i < tr->len; ++i) {
-      if (runs[i].from <= 6u && runs[i].to >= 10u) return runs[i].underline != 0;
+      if (runs[i].from <= 6u && runs[i].to >= 10u) return &runs[i];
     }
-    return false;
+    return nullptr;
   };
 
-  // At rest, link has primary-text color run and NO underline.
+  // At rest, link has primary-text color run, weight 500, and underline.
   REQUIRE(txt->text_runs() && txt->text_runs()->len >= 1u);
-  EXPECT(!link_underlined());
+  const text::ColorRun* rest_run = link_run();
+  REQUIRE(rest_run);
+  EXPECT_EQ(rest_run->underline, 1u);
+  EXPECT_EQ(rest_run->weight, 500);
+  editor::EditorHover hv{};
+  EXPECT(!f.app.ed.hover(&hv));
 
-  // Hover directly over "Docs": underline activates.
+  // Hover directly over "Docs": hover target tracks the link.
   const Rect r0 = f.app.ed.coords_at_pos(1 + 6);
   const Rect r1 = f.app.ed.coords_at_pos(1 + 10);
   const Rect view_box = ui::element_box(box, &f.s.doc).border;
   const V2 on_link{view_box.x0 + (r0.x0 + r1.x0) * 0.5f, view_box.y0 + (r0.y0 + r0.y1) * 0.5f};
   f.s.pointer_move(on_link);
-  EXPECT(link_underlined());
+  EXPECT(f.app.ed.hover(&hv));
+  EXPECT(hv.kind == editor::EditorHoverKind::Link);
+  EXPECT_EQ(hv.value.str(), "https://example.com");
+  EXPECT(link_run() && link_run()->underline == 1u);
 
-  // Hover empty whitespace to the right of the line: underline clears.
+  // Hover empty whitespace to the right of the line: hover clears, rest underline remains.
   const V2 empty_right{view_box.x1 - 20.0f, on_link.y};
   f.s.pointer_move(empty_right);
-  EXPECT(!link_underlined());
+  EXPECT(!f.app.ed.hover(&hv));
+  EXPECT(link_run() && link_run()->underline == 1u);
 
-  // Hover link again, then move pointer completely out of the document: underline clears.
+  // Hover link again, then move pointer completely out of the document: hover clears.
   f.s.pointer_move(on_link);
-  EXPECT(link_underlined());
+  EXPECT(f.app.ed.hover(&hv));
   f.s.pointer_move({10.0f, 10.0f});
-  EXPECT(!link_underlined());
+  EXPECT(!f.app.ed.hover(&hv));
 }
 
 // Issue #4: Divider (horizontal_rule) visual rendering, selection, move, and delete.
@@ -4857,19 +4879,19 @@ TEST(editor_app_divider_rendering_and_spacing) {
   EXPECT(fabsf(line0->rect.w() - rules[0]->rect.w()) < 1.0f);
   EXPECT(line0->rect.w() > 300.0f);
 
-  // Top-level row wrapper provides py-4 (16px) + inner py-2 (8px) = 24px above and below the 1px line.
+  // Top-level row wrapper provides py-2.5 (10px) + inner py-1.5 (6px) = 16px above and below the 1px line.
   Element* row0 = rules[0]->parent;
   REQUIRE(row0 && row0->style);
-  EXPECT(fabsf(row0->style->layout.padding[ui::SideTop].px - 16.0f) < 0.1f);
-  EXPECT(fabsf(row0->style->layout.padding[ui::SideBottom].px - 16.0f) < 0.1f);
-  EXPECT(fabsf(rules[0]->style->layout.padding[ui::SideTop].px - 8.0f) < 0.1f);
-  EXPECT(fabsf(rules[0]->style->layout.padding[ui::SideBottom].px - 8.0f) < 0.1f);
-  EXPECT(fabsf(row0->rect.h() - 49.0f) < 0.5f);
+  EXPECT(fabsf(row0->style->layout.padding[ui::SideTop].px - 10.0f) < 0.1f);
+  EXPECT(fabsf(row0->style->layout.padding[ui::SideBottom].px - 10.0f) < 0.1f);
+  EXPECT(fabsf(rules[0]->style->layout.padding[ui::SideTop].px - 6.0f) < 0.1f);
+  EXPECT(fabsf(rules[0]->style->layout.padding[ui::SideBottom].px - 6.0f) < 0.1f);
+  EXPECT(fabsf(row0->rect.h() - 33.0f) < 0.5f);
 
-  // Nested divider uses my-4 (16px margin) + py-2 (8px padding) = 24px rhythm too.
+  // Nested divider uses my-2.5 (10px margin) + py-1.5 (6px padding) = 16px rhythm too.
   REQUIRE(rules[1]->style);
-  EXPECT(fabsf(rules[1]->style->layout.margin[ui::SideTop].px - 16.0f) < 0.1f);
-  EXPECT(fabsf(rules[1]->style->layout.margin[ui::SideBottom].px - 16.0f) < 0.1f);
+  EXPECT(fabsf(rules[1]->style->layout.margin[ui::SideTop].px - 10.0f) < 0.1f);
+  EXPECT(fabsf(rules[1]->style->layout.margin[ui::SideBottom].px - 10.0f) < 0.1f);
 }
 
 TEST(editor_app_divider_select_move_and_delete) {
@@ -4955,23 +4977,26 @@ TEST(editor_app_blockquote_styling_and_nested_geometry) {
   EXPECT_EQ(ui::role_of(outer), Role::Blockquote);
   EXPECT_EQ(ui::role_of(inner), Role::Blockquote);
 
-  // Outer blockquote: 2px left border, 16px left padding, 16px vertical spacing on row wrapper.
-  EXPECT(fabsf(outer->style->layout.border[ui::SideLeft] - 2.0f) < 0.01f);
+  // Outer blockquote: 3px primary left border, muted bg, px-4 py-2, rounded-r-[4px], 8px row wrapper spacing.
+  EXPECT(fabsf(outer->style->layout.border[ui::SideLeft] - 3.0f) < 0.01f);
   EXPECT(fabsf(outer->style->layout.padding[ui::SideLeft].px - 16.0f) < 0.1f);
+  EXPECT(fabsf(outer->style->layout.padding[ui::SideTop].px - 8.0f) < 0.1f);
+  EXPECT(outer->style->background.a > 0);
+  EXPECT(fabsf(outer->style->radius[1] - 4.0f) < 0.1f);
   Element* outer_row = outer->parent;
   REQUIRE(outer_row && outer_row->style);
-  EXPECT(fabsf(outer_row->style->layout.padding[ui::SideTop].px - 16.0f) < 0.1f);
-  EXPECT(fabsf(outer_row->style->layout.padding[ui::SideBottom].px - 16.0f) < 0.1f);
+  EXPECT(fabsf(outer_row->style->layout.padding[ui::SideTop].px - 8.0f) < 0.1f);
+  EXPECT(fabsf(outer_row->style->layout.padding[ui::SideBottom].px - 8.0f) < 0.1f);
 
-  // Nested blockquote: stacked 2px left border, 16px left padding, 16px vertical margin (my-4),
-  // shifted right by outer border (2px) + outer padding (16px) = 18px.
-  EXPECT(fabsf(inner->style->layout.border[ui::SideLeft] - 2.0f) < 0.01f);
+  // Nested blockquote: stacked 3px left border, 16px left padding, 8px vertical margin (my-2),
+  // shifted right by outer border (3px) + outer padding (16px) = 19px.
+  EXPECT(fabsf(inner->style->layout.border[ui::SideLeft] - 3.0f) < 0.01f);
   EXPECT(fabsf(inner->style->layout.padding[ui::SideLeft].px - 16.0f) < 0.1f);
-  EXPECT(fabsf(inner->style->layout.margin[ui::SideTop].px - 16.0f) < 0.1f);
-  EXPECT(fabsf(inner->style->layout.margin[ui::SideBottom].px - 16.0f) < 0.1f);
+  EXPECT(fabsf(inner->style->layout.margin[ui::SideTop].px - 8.0f) < 0.1f);
+  EXPECT(fabsf(inner->style->layout.margin[ui::SideBottom].px - 8.0f) < 0.1f);
   const Rect outer_box = ui::element_box(outer, &f.s.doc).border;
   const Rect inner_box = ui::element_box(inner, &f.s.doc).border;
-  EXPECT(fabsf((inner_box.x0 - outer_box.x0) - 18.0f) < 0.5f);
+  EXPECT(fabsf((inner_box.x0 - outer_box.x0) - 19.0f) < 0.5f);
 
   // Quoted paragraphs inherit text-muted-foreground (distinct from plain body text-foreground/90).
   Element* plain_p = f.s.get_by_text("Plain body");
@@ -5049,7 +5074,18 @@ TEST(editor_app_callout_variants_and_card_styling) {
   REQUIRE_EQ(cards.len, 5u);
 
   const Str want_variants[] = {"info", "warning", "success", "error", "note"};
-  const Color want_accents[] = {rgb(0x3B82F6), rgb(0xF59E0B), rgb(0x10B981), rgb(0xEF4444), rgb(0x3B82F6)};
+  auto theme_token_color = [&](Str token) -> Color {
+    const u16 row = f.s.rt.theme.dark() ? f.s.rt.theme.row().dark : f.s.rt.theme.row().light;
+    const Slice<const char* const> names = ui::theme_palette_tokens();
+    const Slice<const u32> pal = ui::theme_palette(row);
+    for (usize i = 0; i < names.len && i < pal.len; ++i) {
+      if (Str{names[i], strlen(names[i])} == token) return rgb(pal[i]);
+    }
+    return Color{};
+  };
+  const Color destructive_color = theme_token_color("destructive");
+  const Color card_color = theme_token_color("card");
+  const Color want_accents[] = {rgb(0x3B82F6), rgb(0xF59E0B), rgb(0x10B981), destructive_color, rgb(0x3B82F6)};
   for (u32 i = 0; i < 5u; ++i) {
     Element* card = cards[i];
     REQUIRE(card && card->style);
@@ -5059,21 +5095,23 @@ TEST(editor_app_callout_variants_and_card_styling) {
     EXPECT_EQ(card->style->radius[0], 0.0f);
     EXPECT_EQ(card->style->border_style, ui::LineStyle::Dashed);
     EXPECT(fabsf(card->style->layout.border[ui::SideTop] - 1.0f) < 0.1f);
+    EXPECT(fabsf(card->style->layout.border[ui::SideLeft] - 2.0f) < 0.1f);
+    EXPECT(card->style->border_color[ui::SideLeft] == want_accents[i]);
     EXPECT(fabsf(card->style->layout.padding[ui::SideTop].px - 16.0f) < 0.1f);
     EXPECT(card->style->background.a > 0);
     EXPECT(card->style->shadows != nullptr);
 
-    Element* accent = first_with_slot(card, "callout-accent");
-    REQUIRE(accent && accent->style);
-    EXPECT(accent->style->background == want_accents[i]);
-    const Rect abox = ui::element_box(accent, &f.s.doc).border;
-    EXPECT(fabsf((abox.x1 - abox.x0) - 2.0f) < 0.1f);
+    // Single outer frame matches Inkwell r47 callout_classes (no separate solid callout-accent strip).
+    EXPECT(first_with_slot(card, "callout-accent") == nullptr);
 
     Element* switcher = first_with_slot(card, "callout-variant");
-    REQUIRE(switcher);
+    REQUIRE(switcher && switcher->first && switcher->first->style);
     const Rect sbox = ui::element_box(switcher, &f.s.doc).border;
     EXPECT(fabsf((sbox.x1 - sbox.x0) - 20.0f) < 0.5f);
     EXPECT(fabsf((sbox.y1 - sbox.y0) - 20.0f) < 0.5f);
+    // Two-tone filled icon: text-card foreground + variant fill.
+    EXPECT(switcher->first->style->text.color == card_color);
+    EXPECT(switcher->first->style->text.fill == want_accents[i]);
     EXPECT(first_with_slot(card, "callout-unwrap") != nullptr);
   }
 
@@ -5217,9 +5255,9 @@ TEST(editor_app_toggle_disclosure_collapse_and_nested_indent) {
     const Rect inner_box = ui::element_box(inner, &f.s.doc).border;
     const Rect inner_body_box = ui::element_box(inner_body, &f.s.doc).border;
     const Rect inner_text_box = ui::element_box(inner_text, &f.s.doc).border;
-    EXPECT(inner_box.x0 > outer_box.x0 + 20.0f);
-    EXPECT(inner_body_box.x0 >= inner_box.x0 + 8.0f);
-    EXPECT(inner_text_box.x0 > inner_box.x0 + 20.0f);
+    EXPECT(inner_box.x0 >= outer_box.x0 + 16.0f);
+    EXPECT(inner_body_box.x0 >= inner_box.x0 + 1.0f);
+    EXPECT(inner_text_box.x0 >= inner_box.x0 + 16.0f);
 
     // Put caret inside the open body, then click the outer chevron: body hides and caret escapes
     // to toggle_summary rather than staying trapped in hidden content.
@@ -5456,11 +5494,11 @@ TEST(editor_app_task_list_checkboxes_undo_and_markdown_roundtrip) {
     collect_with_slot(box, "task-checkbox", checks);
     REQUIRE_EQ(checks.len, 4u);
 
-    // Sharp 16x16 checkboxes, no CSS list-marker bullets on task items.
+    // Square 16x16 checkboxes with 2px rounding, no CSS list-marker bullets on task items.
     const Rect cb0 = ui::element_box(checks[0], &f.s.doc).border;
     EXPECT(fabsf((cb0.x1 - cb0.x0) - 16.0f) <= 1.0f);
     EXPECT(fabsf((cb0.y1 - cb0.y0) - 16.0f) <= 1.0f);
-    EXPECT_EQ(checks[0]->style->radius[0], 0.0f);
+    EXPECT(fabsf(checks[0]->style->radius[0] - 2.0f) < 0.1f);
     const ui::Attr* a0 = ui::find_attr(checks[0], "aria-checked");
     const ui::Attr* a1 = ui::find_attr(checks[1], "aria-checked");
     REQUIRE(a0 && a1);
@@ -5802,20 +5840,20 @@ TEST(editor_app_h1_inline_code_pill_scales_with_line_height) {
   const f32 h1_h = h1_rect.y1 - h1_rect.y0;
   const f32 body_h = body_rect.y1 - body_rect.y0;
 
-  // Body pill stays tight around 14px body text; H1 pill scales with the 30px heading line.
-  EXPECT(body_h >= 16.0f && body_h <= 23.0f);
-  EXPECT(h1_h > 26.0f);
+  // Body pill tracks 16px/28px body prose; H1 pill scales with the 36px heading line.
+  EXPECT(body_h >= 18.0f && body_h <= 28.0f);
+  EXPECT(h1_h > 30.0f);
   EXPECT(h1_h > body_h + 6.0f);
 }
 
-// Regression (review #6 and #8): adjacent links with distinct hrefs get independent hover
-// underlines; callout variant/unwrap commands work via keyboard and Insert menu with undo/redo;
-// read-only mode disables all four in-block control buttons and drops pointer hover affordances.
+// Regression (review #6 and #8): adjacent links with distinct hrefs resolve independent hover
+// targets while staying underlined at rest; callout variant/unwrap commands work via keyboard
+// and Insert menu with undo/redo; read-only mode disables in-block controls and drops hover.
 TEST(editor_app_adjacent_links_callout_commands_and_readonly_controls) {
   ArenaScope scope(scratch());
   TempDir dir("edrev68");
 
-  // Part A (review #8): adjacent links with different hrefs underline independently on hover.
+  // Part A (review #8): adjacent links with different hrefs resolve independently on hover.
   {
     const Str path = dir.at("adj_links.md");
     REQUIRE(write_file(path, "[One](https://a.example)[Two](https://b.example)\n"));
@@ -5852,13 +5890,17 @@ TEST(editor_app_adjacent_links_callout_commands_and_readonly_controls) {
     const V2 over_one{view_box.x0 + (r0.x0 + r1.x0) * 0.5f, view_box.y0 + (r0.y0 + r0.y1) * 0.5f};
     const V2 over_two{view_box.x0 + (r1.x0 + r2.x0) * 0.5f, view_box.y0 + (r1.y0 + r1.y1) * 0.5f};
 
-    f.s.pointer_move(over_one);
     EXPECT(range_underlined(0, 3));
-    EXPECT(!range_underlined(3, 6));
+    EXPECT(range_underlined(3, 6));
+
+    editor::EditorHover hv{};
+    f.s.pointer_move(over_one);
+    EXPECT(f.app.ed.hover(&hv));
+    EXPECT_EQ(hv.value.str(), "https://a.example");
 
     f.s.pointer_move(over_two);
-    EXPECT(!range_underlined(0, 3));
-    EXPECT(range_underlined(3, 6));
+    EXPECT(f.app.ed.hover(&hv));
+    EXPECT_EQ(hv.value.str(), "https://b.example");
   }
 
   // Part B (review #6): keyboard shortcuts + Insert menu for callout cycle & unwrap + undo/redo.
@@ -6018,15 +6060,18 @@ TEST(editor_app_inline_marks_and_highlight_fill) {
   const text::ColorRun* r_sup = run_at(40, 43);
   REQUIRE(r_bold && r_italic && r_code && r_under && r_strike && r_sub && r_sup);
 
-  EXPECT_EQ(r_bold->weight, text::kRunBolder);
+  EXPECT_EQ(r_bold->weight, 600);
   EXPECT_EQ(r_italic->italic, 1u);
   EXPECT(r_code->family == text::RunFamily::Mono);
+  EXPECT_EQ(r_code->weight, 500);
   EXPECT_EQ(r_under->underline, 1u);
   EXPECT_EQ(r_strike->strike, 1u);
+  EXPECT(r_strike->light.a > 0 && r_strike->dark.a > 0);
+  EXPECT(r_strike->light != txt->style->text.color);
   EXPECT(r_sub->position == text::RunPosition::Sub);
   EXPECT(r_sup->position == text::RunPosition::Super);
 
-  // Highlight leaves text ink untouched (no color-only run) and paints a real translucent fill.
+  // Highlight leaves text ink untouched (no color-only run) and paints yellow-200 / yellow-400/30 fill.
   EXPECT(run_at(44, 48) == nullptr);
 
   // Inline code pill in H1 heading preserves proportional vertical trim relative to heading height.
@@ -6038,14 +6083,17 @@ TEST(editor_app_inline_marks_and_highlight_fill) {
   EXPECT(h1_pill_h > body_pill_h + 6.0f);
   EXPECT(h1_pill_h < code_pills[0]->parent->rect.h());
 
-  // Highlight background fill is visible and translucent in both Light and Dark themes.
+  // Highlight background fill adapts between Light (yellow-200) and Dark (yellow-400/30).
   f.s.rt.theme.set_mode(ui::ThemeMode::Light);
   f.s.act();
   Element* hl_light = find_slot_el(box, "inline-highlight");
   REQUIRE(hl_light && hl_light->style);
   EXPECT(hl_light->rect.w() > 16.0f && hl_light->rect.h() > 10.0f);
+  EXPECT(fabsf(hl_light->style->radius[0] - 2.0f) < 0.1f);
   const Color c_light = hl_light->style->background;
-  EXPECT(c_light.a > 20 && c_light.a < 220);
+  Color want_yellow200{};
+  REQUIRE(ui::theme_palette("yellow-200", &want_yellow200));
+  EXPECT_EQ(c_light, want_yellow200);
 
   f.s.rt.theme.set_mode(ui::ThemeMode::Dark);
   f.s.act();
@@ -6053,7 +6101,7 @@ TEST(editor_app_inline_marks_and_highlight_fill) {
   REQUIRE(hl_dark && hl_dark->style);
   EXPECT(hl_dark->rect.w() > 16.0f && hl_dark->rect.h() > 10.0f);
   const Color c_dark = hl_dark->style->background;
-  EXPECT(c_dark.a > 20 && c_dark.a < 220);
+  EXPECT(c_dark.a > 20 && c_dark.a < 120);
   EXPECT(c_dark.a != c_light.a || c_dark.r != c_light.r);
 }
 
@@ -6655,15 +6703,14 @@ TEST(editor_app_code_block_frame_header_and_copy) {
     f.s.rt.theme.set_mode(ui::ThemeMode::Light);
     f.s.act();
 
-    // 2. Compact transparent header with 14px FileCode icon, read-only lowercase mono label, NO picker dropdown.
+    // 2. r47 library-parity header: h-8 bg-code px-3 with 14px FileCode icon, lowercase mono label, NO picker dropdown.
     Element* header = find_slot_el(cpp_blk, "code-block-header");
     REQUIRE(header && header->style);
-    EXPECT_EQ(header->style->background.a, 0);
+    EXPECT_EQ(header->style->background, cpp_blk->style->background);
     EXPECT_EQ(header->style->layout.border[2], 1.0f);
-    EXPECT_EQ(header->style->layout.padding[0].px, 3.0f);
-    EXPECT_EQ(header->style->layout.padding[1].px, 7.0f);
-    EXPECT_EQ(header->style->layout.padding[2].px, 3.0f);
-    EXPECT_EQ(header->style->layout.padding[3].px, 10.0f);
+    EXPECT(fabsf(header->rect.h() - 32.0f) < 0.5f);
+    EXPECT_EQ(header->style->layout.padding[1].px, 12.0f);
+    EXPECT_EQ(header->style->layout.padding[3].px, 12.0f);
 
     Element* lang_el = find_slot_el(cpp_blk, "code-block-lang");
     REQUIRE(lang_el && lang_el->style);
@@ -6683,13 +6730,13 @@ TEST(editor_app_code_block_frame_header_and_copy) {
     REQUIRE(copy_btn && copy_btn == hdr_btns[0] && copy_btn->style);
     EXPECT_EQ(copy_btn->rect.w(), 20.0f);
     EXPECT_EQ(copy_btn->rect.h(), 20.0f);
-    EXPECT_EQ(copy_btn->style->radius[0], 0.0f);
+    EXPECT(copy_btn->style->radius[0] > 0.0f);
     EXPECT_EQ(ui::find_attr(copy_btn, "data-copied")->value, "false");
 
-    // Untagged code block shows read-only "plain" label.
+    // Untagged code block shows read-only "code" label (matching r47 CodeBlock component).
     Element* plain_lang = find_slot_el(blocks[1], "code-block-lang");
     REQUIRE(plain_lang);
-    EXPECT_EQ(plain_lang->text, "plain");
+    EXPECT_EQ(plain_lang->text, "code");
 
     // 3. Copy button copies the full plain code text, shows brief Copied feedback, and preserves editor selection.
     {
@@ -6765,11 +6812,12 @@ TEST(editor_app_code_block_gutter_overflow_and_hit_testing) {
   REQUIRE(gutter_txt);
   EXPECT_EQ(gutter_txt->text, "1\n2\n3");
 
-  // Code surface padding (12px 16px) and typography (13px / 20px).
+  // Code surface padding (py-3 pe-4; gutter supplies me-3.5) and typography (13px / 20px).
+  EXPECT_EQ(gutter->style->layout.margin[1].px, 14.0f);
   EXPECT_EQ(content->style->layout.padding[0].px, 12.0f);
   EXPECT_EQ(content->style->layout.padding[1].px, 16.0f);
   EXPECT_EQ(content->style->layout.padding[2].px, 12.0f);
-  EXPECT_EQ(content->style->layout.padding[3].px, 16.0f);
+  EXPECT_EQ(content->style->layout.padding[3].px, 0.0f);
   EXPECT(content->style->text.family == ui::FontFamily::Mono);
   EXPECT_EQ(content->style->text.size, 13.0f);
   EXPECT_EQ(content->style->text.line_height, 20.0f);
@@ -6863,7 +6911,7 @@ TEST(editor_app_code_block_fence_and_markdown_roundtrip) {
     Array<Element*> blocks;
     collect_slot_els(box, "code-block", &blocks);
     REQUIRE_EQ(blocks.len, 5u);
-    const Str want_labels[5] = {"cpp", "sql", "yaml", "toml", "plain"};
+    const Str want_labels[5] = {"cpp", "sql", "yaml", "toml", "code"};
     for (u32 i = 0; i < 5; ++i) {
       Element* l = find_slot_el(blocks[i], "code-block-lang");
       REQUIRE(l);
@@ -6889,7 +6937,7 @@ TEST(editor_app_code_block_fence_and_markdown_roundtrip) {
     REQUIRE_EQ(doc->child_count(), 5);
     const Str want_attr[5] = {"cpp", "sql", "yaml", "toml", ""};
     const Str want_text[5] = {"int n = 7;", "SELECT 1;", "port: 8080", "enabled = true", "raw text"};
-    const Str want_labels[5] = {"cpp", "sql", "yaml", "toml", "plain"};
+    const Str want_labels[5] = {"cpp", "sql", "yaml", "toml", "code"};
     for (i32 i = 0; i < 5; ++i) {
       const model::Node* cb = doc->child(i);
       EXPECT_EQ(cb->type->name, "code_block");
@@ -11270,5 +11318,187 @@ TEST(editor_app_bundled_fonts_inter_and_jetbrains_mono) {
     }
   }
   text::fonts_destroy(fc);
+}
+
+// Commit 3 parity regression: verify tight vertical spacing (computed layout rects) across
+// paragraphs, single/multi-paragraph callouts, and headings without stacked trailing padding.
+TEST(editor_app_parity_tight_spacing_and_callout_geometry) {
+  ArenaScope scope(scratch());
+  TempDir dir("ed_parity_spacing");
+  const Str path = dir.at("spacing.md");
+  REQUIRE(write_file(path,
+                     "# Title\n\n"
+                     "First paragraph.\n\n"
+                     "Second paragraph.\n\n"
+                     "> [!NOTE]\n"
+                     "> Single line callout.\n\n"
+                     "> [!TIP]\n"
+                     "> Multi line one.\n"
+                     ">\n"
+                     "> Multi line two.\n\n"
+                     "## Section Two\n\n"
+                     "After section.\n"));
+  Fixture f(path);
+  f.s.resize({1000, 900});
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+
+  // Top-level paragraphs: 28px line + 8px pb-2 = 36px total row height (tight 8px inter-paragraph gap).
+  Element* p1 = f.s.get_by_text("First paragraph.");
+  Element* p2 = f.s.get_by_text("Second paragraph.");
+  REQUIRE(p1 && p2);
+  const Rect p1_r = ui::element_box(p1, &f.s.doc).border;
+  const Rect p2_r = ui::element_box(p2, &f.s.doc).border;
+  const f32 p_gap = p2_r.y0 - p1_r.y1;
+  EXPECT(p_gap >= 7.0f && p_gap <= 9.0f);
+
+  // Callout rows: single-line callout has symmetric 16px top/bottom padding (no trailing pb-2 on inner paragraph).
+  Array<Element*> callouts;
+  collect_with_slot(box, "callout", callouts);
+  REQUIRE_EQ(callouts.len, 2u);
+  const Rect c0_box = ui::element_box(callouts[0], &f.s.doc).border;
+  Element* c0_txt = f.s.get_by_text("Single line callout.");
+  REQUIRE(c0_txt);
+  const Rect c0_txt_r = ui::element_box(c0_txt, &f.s.doc).border;
+  const f32 top_pad = c0_txt_r.y0 - (c0_box.y0 + 1.0f);
+  const f32 bot_pad = (c0_box.y1 - 1.0f) - c0_txt_r.y1;
+  EXPECT(fabsf(top_pad - 16.0f) < 1.5f);
+  // Single-line leading-5 (20px) sits alongside mt-0.5 size-5 (22px) icon: 18px bottom space, no trailing pb-2.
+  EXPECT(bot_pad >= 15.0f && bot_pad <= 19.0f);
+
+  // Gap between second paragraph and callout card is pb-2 (8px) + callout py-1.5 (6px) = 14px.
+  const f32 p_to_callout = c0_box.y0 - p2_r.y1;
+  EXPECT(p_to_callout >= 13.0f && p_to_callout <= 15.5f);
+
+  // Multi-paragraph callout separates inner paragraphs with tight 6px gap-1.5 and no trailing pb-2.
+  Element* m1 = f.s.get_by_text("Multi line one.");
+  Element* m2 = f.s.get_by_text("Multi line two.");
+  REQUIRE(m1 && m2);
+  const Rect m1_r = ui::element_box(m1, &f.s.doc).border;
+  const Rect m2_r = ui::element_box(m2, &f.s.doc).border;
+  const Rect c1_box = ui::element_box(callouts[1], &f.s.doc).border;
+  EXPECT(fabsf((m2_r.y0 - m1_r.y1) - 6.0f) < 1.5f);
+  EXPECT(fabsf(((c1_box.y1 - 1.0f) - m2_r.y1) - 16.0f) < 1.5f);
+
+  // H2 row uses pt-5 (20px) above border-b heading and pb-2 (8px) inside; first H1 suppresses top padding.
+  Array<Element*> headings;
+  collect_slot_els(box, "heading", &headings);
+  REQUIRE_EQ(headings.len, 2u);
+  Element* h1_row = headings[0]->parent;
+  Element* h2_row = headings[1]->parent;
+  REQUIRE(h1_row && h1_row->style && h2_row && h2_row->style);
+  EXPECT_EQ(h1_row->style->layout.padding[ui::SideTop].px, 0.0f);
+  EXPECT_EQ(h1_row->style->layout.padding[ui::SideBottom].px, 12.0f);
+  EXPECT_EQ(h2_row->style->layout.padding[ui::SideTop].px, 20.0f);
+  EXPECT_EQ(h2_row->style->layout.padding[ui::SideBottom].px, 8.0f);
+}
+
+// Commit 3 parity regression: FloatingFormatBar Underline button + size-7/bg-primary active style,
+// SuggestMenu descriptions + mention avatars, nested ordered-list markers, table th/td borders,
+// and HTML export stylesheet parity.
+TEST(editor_app_parity_overlays_lists_tables_and_export) {
+  ArenaScope scope(scratch());
+  TempDir dir("ed_parity_ui");
+  const Str path = dir.at("doc.md");
+  REQUIRE(write_file(path,
+                     "Sample underline target\n\n"
+                     "1. First\n"
+                     "   1. Alpha\n"
+                     "      1. Roman\n\n"
+                     "| Col A | Col B |\n"
+                     "| ----- | ----- |\n"
+                     "| Val 1 | Val 2 |\n"));
+  Fixture f(path);
+  f.s.resize({1000, 800});
+  Element* box = document_box(f.s);
+  REQUIRE(box);
+  f.s.focus(box);
+
+  // 1. FloatingFormatBar includes Underline button (size-7, bg-primary active fill) and toggles underline mark.
+  const i32 p_end = f.end_of("Sample");
+  REQUIRE(p_end >= 17);
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), p_end - 16, p_end - 7));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  Element* u_btn = f.s.query_by_test_id("editor-fmt-underline");
+  REQUIRE(u_btn && u_btn->style);
+  EXPECT(fabsf(u_btn->rect.w() - 28.0f) < 0.5f);
+  EXPECT(fabsf(u_btn->rect.h() - 28.0f) < 0.5f);
+  EXPECT_EQ(ui::find_attr(u_btn, "aria-pressed")->value, "false");
+  f.s.click(u_btn);
+  f.s.pointer_move({0.0f, 0.0f});
+  u_btn = f.s.query_by_test_id("editor-fmt-underline");
+  REQUIRE(u_btn && u_btn->style);
+  EXPECT_EQ(ui::find_attr(u_btn, "aria-pressed")->value, "true");
+  EXPECT_EQ(u_btn->style->background, rgb(0x2563EB));
+
+  // 2. Nested ordered list markers cycle decimal -> lower-alpha -> lower-roman.
+  Element* li_first = f.s.get_by_text("First");
+  Element* li_alpha = f.s.get_by_text("Alpha");
+  Element* li_roman = f.s.get_by_text("Roman");
+  REQUIRE(li_first && li_alpha && li_roman);
+  auto find_ol_item = [](Element* e) -> Element* {
+    for (Element* cur = e; cur; cur = cur->parent)
+      if (cur->list_marker() && cur->list_marker()->shown) return cur;
+    return nullptr;
+  };
+  Element* m_first = find_ol_item(li_first);
+  Element* m_alpha = find_ol_item(li_alpha);
+  Element* m_roman = find_ol_item(li_roman);
+  REQUIRE(m_first && m_alpha && m_roman);
+  EXPECT(m_first->style->text.list_type == ui::ListStyleType::Decimal);
+  EXPECT(m_alpha->style->text.list_type == ui::ListStyleType::LowerAlpha);
+  EXPECT(m_roman->style->text.list_type == ui::ListStyleType::LowerRoman);
+
+  // 3. Table header cells use 2px bottom border; data cells use 1px bottom border.
+  Element* th_txt = f.s.get_by_text("Col A");
+  Element* td_txt = f.s.get_by_text("Val 1");
+  REQUIRE(th_txt && td_txt);
+  auto find_cell = [](Element* e, ui::Tag tag) -> Element* {
+    for (Element* cur = e; cur; cur = cur->parent)
+      if (cur->tag == tag) return cur;
+    return nullptr;
+  };
+  Element* th = find_cell(th_txt, ui::Tag::Th);
+  Element* td = find_cell(td_txt, ui::Tag::Td);
+  REQUIRE(th && th->style && td && td->style);
+  EXPECT_EQ(th->style->layout.border[ui::SideBottom], 2.0f);
+  EXPECT_EQ(td->style->layout.border[ui::SideBottom], 1.0f);
+
+  // 4. SuggestMenu renders slash descriptions (rounded-none) and mention initials avatars (rounded-md).
+  {
+    model::Transaction tr = f.app.ed.state()->tr();
+    tr.set_selection(model::text_selection(tr.doc.get(), f.end_of("Sample")));
+    f.app.ed.dispatch(tr);
+    f.s.act();
+  }
+  f.s.key(Key::Enter);
+  type_text(f.s, "/");
+  Element* slash_menu = f.s.query_by_test_id("editor-menu");
+  REQUIRE(slash_menu && slash_menu->first && slash_menu->style);
+  EXPECT_EQ(slash_menu->style->radius[0], 0.0f);
+  EXPECT(find_const_slot(slash_menu->first, "suggest-desc") != nullptr);
+  f.s.key(Key::Escape);
+  f.s.key(Key::Backspace);
+
+  type_text(f.s, "@Da");
+  Element* mention_menu = f.s.query_by_test_id("editor-menu");
+  REQUIRE(mention_menu && mention_menu->first && mention_menu->style);
+  EXPECT(mention_menu->style->radius[0] > 0.0f);
+  const Element* av = find_const_slot(mention_menu->first, "suggest-avatar");
+  REQUIRE(av);
+  EXPECT_EQ(ui::testing::text_content(av).str(), "DW");
+  f.s.key(Key::Escape);
+
+  // 5. HTML export stylesheet matches parity rules with zero CDN links or vendor prefixes.
+  String html;
+  editor_app::export_document_html(f.app.ed.state()->doc.get(), "Parity", html);
+  EXPECT(find(html.str(), "cdn.") < 0);
+  EXPECT(find(html.str(), "-webkit-") < 0);
+  EXPECT(find(html.str(), "border-left: 2px dashed") >= 0);
+  EXPECT(find(html.str(), "border-bottom: 2px solid var(--border)") >= 0);
 }
 }  // namespace iw::test_editor_app

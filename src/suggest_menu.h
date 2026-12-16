@@ -38,34 +38,48 @@ inline const Person kPeople[] = {
 struct SlashEntry {
   Str label;
   Str aliases;  // more words the query can start: "/hr" finds Divider, "/h2" Heading 2
+  Str desc;
   ui::IconId icon = 0;
   Str command;           // the command a plugin registers under this name ("insertTable"), or
   model::Command run{};  // this one when the name is empty (the blocks plugin names none)
 };
 inline const SlashEntry kSlashEntries[] = {
-    {"Table", "grid", ui::icons::Table, "insertTable"},
-    {"Image", "img photo picture media", ui::icons::Image, "openImageInsert"},
-    {"Attachment", "file attach download", ui::icons::Paperclip, "openAttachmentInsert"},
-    {"Divider", "hr rule line", ui::icons::SeparatorHorizontal, "insertHorizontalRule"},
-    {"Toggle", "details collapse", ui::icons::ChevronRight, "insertToggle"},
-    {"Callout", "info", ui::icons::Info, "setCallout"},
-    {"Warning callout", "warning warn alert caution", ui::icons::TriangleAlert, "", model::set_callout("warning")},
-    {"Tip callout", "tip success hint", ui::icons::Lightbulb, "", model::set_callout("success")},
-    {"Danger callout", "danger error bug", ui::icons::CircleX, "", model::set_callout("error")},
-    {"Note callout", "note", ui::icons::Info, "", model::set_callout("note")},
-    {"Paragraph", "text plain", ui::icons::Pilcrow, "", model::set_paragraph()},
-    {"Heading 1", "h1 title", ui::icons::Heading1, "", model::set_heading(1)},
-    {"Heading 2", "h2", ui::icons::Heading2, "", model::set_heading(2)},
-    {"Heading 3", "h3", ui::icons::Heading3, "", model::set_heading(3)},
-    {"Heading 4", "h4", ui::icons::Heading4, "", model::set_heading(4)},
-    {"Heading 5", "h5", ui::icons::Hash, "", model::set_heading(5)},
-    {"Heading 6", "h6", ui::icons::Hash, "", model::set_heading(6)},
-    {"Bulleted list", "ul unordered", ui::icons::List, "toggleBulletList"},
-    {"Numbered list", "ol ordered", ui::icons::ListOrdered, "toggleOrderedList"},
-    {"Task list", "todo checkbox", ui::icons::ListTodo, "toggleTaskList"},
-    {"Quote", "blockquote", ui::icons::Quote, "toggleBlockquote"},
-    {"Code block", "pre", ui::icons::CodeXml, "setCodeBlock"},
+    {"Table", "grid", "Insert a table", ui::icons::Table, "insertTable"},
+    {"Image", "img photo picture media", "Embed an image", ui::icons::Image, "openImageInsert"},
+    {"Attachment", "file attach download", "Attach a file", ui::icons::Paperclip, "openAttachmentInsert"},
+    {"Divider", "hr rule line", "Horizontal rule", ui::icons::SeparatorHorizontal, "insertHorizontalRule"},
+    {"Toggle", "details collapse", "Collapsible section", ui::icons::ChevronRight, "insertToggle"},
+    {"Callout", "info", "Info callout box", ui::icons::Info, "setCallout"},
+    {"Warning callout", "warning warn alert caution", "Warning callout box", ui::icons::TriangleAlert, "",
+     model::set_callout("warning")},
+    {"Tip callout", "tip success hint", "Tip callout box", ui::icons::Lightbulb, "", model::set_callout("success")},
+    {"Danger callout", "danger error bug", "Danger callout box", ui::icons::CircleX, "", model::set_callout("error")},
+    {"Note callout", "note", "Note callout box", ui::icons::Info, "", model::set_callout("note")},
+    {"Paragraph", "text plain", "Plain body text", ui::icons::Pilcrow, "", model::set_paragraph()},
+    {"Heading 1", "h1 title", "Large section heading", ui::icons::Heading1, "", model::set_heading(1)},
+    {"Heading 2", "h2", "Medium section heading", ui::icons::Heading2, "", model::set_heading(2)},
+    {"Heading 3", "h3", "Small section heading", ui::icons::Heading3, "", model::set_heading(3)},
+    {"Heading 4", "h4", "Subsection heading", ui::icons::Heading4, "", model::set_heading(4)},
+    {"Heading 5", "h5", "Minor heading", ui::icons::Hash, "", model::set_heading(5)},
+    {"Heading 6", "h6", "Caption heading", ui::icons::Hash, "", model::set_heading(6)},
+    {"Bulleted list", "ul unordered", "Unordered bullet list", ui::icons::List, "toggleBulletList"},
+    {"Numbered list", "ol ordered", "Ordered numbered list", ui::icons::ListOrdered, "toggleOrderedList"},
+    {"Task list", "todo checkbox", "Checklist with tasks", ui::icons::ListTodo, "toggleTaskList"},
+    {"Quote", "blockquote", "Indented blockquote", ui::icons::Quote, "toggleBlockquote"},
+    {"Code block", "pre", "Syntax-highlighted code", ui::icons::CodeXml, "setCodeBlock"},
 };
+
+inline char ascii_upper(char c) { return c >= 'a' && c <= 'z' ? char(c - 'a' + 'A') : c; }
+
+// Up to 2 ASCII uppercase initials from a person's display name ("Dana Whitfield" -> "DW").
+inline usize person_initials(Str name, char out[2]) {
+  usize n = 0;
+  for (usize i = 0; i < name.len() && n < 2; ++i) {
+    if (name[i] == ' ' || name[i] == '-' || name[i] == '_') continue;
+    if (i == 0 || name[i - 1] == ' ' || name[i - 1] == '-' || name[i - 1] == '_') out[n++] = ascii_upper(name[i]);
+  }
+  return n;
+}
 
 // The entry's command in state, or null when no plugin there registers it (Table without the
 // tables plugin).
@@ -117,7 +131,8 @@ inline MenuMatch open_menu(const model::EditorState& state) {
 inline constexpr u32 kMenuMax = 50;
 
 struct MenuItem {
-  Str label;  // held by kPeople, kSlashEntries or the pages
+  Str label;   // held by kPeople, kSlashEntries or the pages
+  Str detail;  // @handle for People, description for Insert, empty for Pages
   ui::IconId icon = 0;
   u32 index = 0;  // into kPeople, the pages or kSlashEntries
 };
@@ -137,10 +152,11 @@ inline void menu_items(const model::EditorState& state, const MenuMatch& match, 
   out.clear();
   if (match.kind == MenuKind::People) {
     for (u32 i = 0; i < IW_COUNT(kPeople) && out.len < kMenuMax; i++)
-      if (menu_matches(kPeople[i].name, match.query)) out.push(MenuItem{kPeople[i].name, ui::icons::User, i});
+      if (menu_matches(kPeople[i].name, match.query))
+        out.push(MenuItem{kPeople[i].name, kPeople[i].id, ui::icons::User, i});
   } else if (match.kind == MenuKind::Pages) {
     for (u32 i = 0; i < pages.len && out.len < kMenuMax; i++)
-      if (menu_matches(pages[i].str(), match.query)) out.push(MenuItem{pages[i].str(), ui::icons::FileText, i});
+      if (menu_matches(pages[i].str(), match.query)) out.push(MenuItem{pages[i].str(), {}, ui::icons::FileText, i});
   } else if (match.kind == MenuKind::Insert) {
     model::Transaction tr = state.tr();
     const model::StateRef in_place = query_deleted(state, match.from, match.to, tr);
@@ -149,7 +165,7 @@ inline void menu_items(const model::EditorState& state, const MenuMatch& match, 
       const SlashEntry& e = kSlashEntries[i];
       if (!menu_matches(e.label, match.query) && !menu_matches(e.aliases, match.query)) continue;
       const model::Command* cmd = slash_command(*in_place, e);
-      if (cmd && model::run_command(*cmd, *in_place)) out.push(MenuItem{e.label, e.icon, i});
+      if (cmd && model::run_command(*cmd, *in_place)) out.push(MenuItem{e.label, e.desc, e.icon, i});
     }
   }
 }

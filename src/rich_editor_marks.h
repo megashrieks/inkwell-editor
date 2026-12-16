@@ -1478,32 +1478,32 @@ inline void editor_place_code_pills(EditorCore* c) {
           in_code = true;
           code_from = seg_byte;
         } else if (!code && in_code) {
-          flush_pill(next_code, kid, code_from, seg_byte, 2.0f, 2.0f, 0.08f);
+          flush_pill(next_code, kid, code_from, seg_byte, 4.0f, 2.0f, 0.08f);
           in_code = false;
         }
         if (hl && !in_hl) {
           in_hl = true;
           hl_from = seg_byte;
         } else if (!hl && in_hl) {
-          flush_pill(next_hl, kid, hl_from, seg_byte, 1.5f, 1.5f, 0.06f);
+          flush_pill(next_hl, kid, hl_from, seg_byte, 3.0f, 1.5f, 0.06f);
           in_hl = false;
         }
         seg_byte += len;
         return;
       }
       if (in_code) {
-        flush_pill(next_code, kid, code_from, seg_byte, 2.0f, 2.0f, 0.08f);
+        flush_pill(next_code, kid, code_from, seg_byte, 4.0f, 2.0f, 0.08f);
         in_code = false;
       }
       if (in_hl) {
-        flush_pill(next_hl, kid, hl_from, seg_byte, 1.5f, 1.5f, 0.06f);
+        flush_pill(next_hl, kid, hl_from, seg_byte, 3.0f, 1.5f, 0.06f);
         in_hl = false;
       }
       seg_byte = 0;
       kid = next_text();
     });
-    if (in_code) flush_pill(next_code, kid, code_from, seg_byte, 2.0f, 2.0f, 0.08f);
-    if (in_hl) flush_pill(next_hl, kid, hl_from, seg_byte, 1.5f, 1.5f, 0.06f);
+    if (in_code) flush_pill(next_code, kid, code_from, seg_byte, 4.0f, 2.0f, 0.08f);
+    if (in_hl) flush_pill(next_hl, kid, hl_from, seg_byte, 3.0f, 1.5f, 0.06f);
     if (!rects_same(next_code, b.code_rects) || !rects_same(next_hl, b.hl_rects)) {
       b.code_rects.clear();
       for (const Rect& r : next_code) b.code_rects.push(r);
