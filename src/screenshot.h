@@ -6,18 +6,19 @@
 //   editor --screenshot /mention mention.png --theme dark
 //
 // The routes, each at its default --size (--size overrides it):
-//   /          the sample document at 1366x768: headings, marks, lists, a table, a quote, code, a
-//              mention and a page link, with the outline ("On this page") beside the text
-//   /dirty     " Thanks" typed after "Send it to the team": the dot after the name
+//   /          the showcase document at 1366x768: headings, marks, callout, toggles, lists, a
+//              table, a quote, syntax-highlighted code, a mention and a page link, with the outline
+//              ("On this page") beside the text
+//   /dirty     " Thanks" typed after "Bullet list item two": the dot after the name
 //   /mention   " @Da" typed there: People lists Dana Whitfield and Dario Costa
-//   /slash     "/" in a new paragraph after "Before the review:": the blocks to insert
-//   /link      Ctrl+K on "summary" and "example.com" typed in the link field
-//   /find      Ctrl+F and "the": the first match selected, "1 of 28"
+//   /slash     "/" in a new paragraph after "Interactive Blocks": the blocks to insert
+//   /link      Ctrl+K on "formatting" and "example.com" typed in the link field
+//   /find      Ctrl+F and "the": the first match selected, "1 of 9"
 //   /close     the window's close with unsaved changes: Save, Don't Save, Cancel
 //   /changed   the file changed on disk while the document has unsaved changes: Reload, Keep mine
 //   /readonly  a file whose byte 12 is not UTF-8: the read-only banner
 //   /wrap      420x360: mentions and page links at the ends of the lines
-//   /outline   a click on "Dates" in the outline: the view scrolled to it, the entry marked
+//   /outline   a click on "Table" in the outline: the view scrolled to it, the entry marked
 //   /popover   800x600: the outline's button opened (below 900 px the outline is a popover)
 #include "editor_app.h"
 #include "editor_fonts.h"
@@ -35,66 +36,77 @@ inline constexpr Route kRoutes[] = {{""},        {"dirty"},          {"mention"}
                                     {"outline"}, {"popover", 800, 600}};
 
 inline constexpr Str kSample =
-    "# Release notes\n"
+    "# Inkwell Editor Review Showcase\n"
     "\n"
-    "The **spring update** ships on *Friday*. Run `tests --quick` before the [review](https://example.com \"Review\"), "
-    "and ask [@Dana Whitfield](mention:dana?kind=user) about the dates. The setup is in [[Quick start]].\n"
+    "The **release build** includes *rich inline formatting*, ~~strikethrough~~, `inline code`, clickable "
+    "[links](https://example.com \"Example\"), mentions like [@Dana Whitfield](mention:dana?kind=user), and page links "
+    "like [[Quick start]].\n"
     "\n"
-    "## Plans\n"
+    "> [!info]\n"
+    "> Click the variant icon on the left to cycle callout styles (`info`, `tip`, `warning`, `danger`, `note`), or "
+    "click the unwrap button to lift the content back into plain paragraphs.\n"
     "\n"
-    "- Draft the summary\n"
-    "- Send it to the team\n"
+    "## Interactive Blocks\n"
     "\n"
-    "Before the review:\n"
+    "<details open>\n"
+    "<summary>Toggle block (click chevron to collapse or expand)</summary>\n"
     "\n"
-    "- [ ] Book the room\n"
-    "- [x] Order the cards\n"
+    "Nested content inside a toggle stays editable, searchable with `Ctrl+F`, and round-trips cleanly to Markdown "
+    "`<details>`.\n"
     "\n"
-    "### Dates\n"
+    "</details>\n"
     "\n"
-    "1. Freeze the branch on May 2\n"
-    "2. Ship on May 9\n"
+    "<details>\n"
+    "<summary>Collapsed toggle (click to reveal)</summary>\n"
     "\n"
-    "| Task | Owner |\n"
-    "| --- | --- |\n"
-    "| Notes | Dana |\n"
-    "| Slides | Dario |\n"
+    "Hidden body revealed on expand or when `Ctrl+F` jumps to a match inside.\n"
+    "\n"
+    "</details>\n"
+    "\n"
+    "### Lists and Tasks\n"
+    "\n"
+    "- Bullet list item one\n"
+    "- Bullet list item two\n"
+    "  - Nested item\n"
+    "\n"
+    "1. First numbered step\n"
+    "2. Second numbered step\n"
+    "\n"
+    "- [x] Rich clipboard cut, copy, and paste (`Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+Shift+V`)\n"
+    "- [x] Caret-anchored `/` slash menu and `@` mention popover\n"
+    "- [x] Floating formatting toolbar (select any text to test) and right-click context menu\n"
+    "- [ ] Try typing `/` in the empty line at the bottom\n"
+    "\n"
+    "## Table\n"
+    "\n"
+    "| Feature | Status | Try It |\n"
+    "| --- | --- | --- |\n"
+    "| Column resize | Done | Drag a column border |\n"
+    "| Cell selection | Done | Drag across cells and copy |\n"
+    "| Context menu | Done | Right-click any cell |\n"
     "\n"
     "> Keep each change small enough to review in one sitting.\n"
     "\n"
-    "## Checks\n"
+    "## Code Block\n"
     "\n"
-    "```\n"
-    "total = 0\n"
-    "for n in items: total += n\n"
+    "```cpp\n"
+    "#include \"ui/ui.h\"\n"
+    "\n"
+    "int total_visible(const int* counts, int n) {\n"
+    "  int sum = 0;\n"
+    "  for (int i = 0; i < n; ++i) {\n"
+    "    if (counts[i] > 0) sum += counts[i];\n"
+    "  }\n"
+    "  return sum;\n"
+    "}\n"
     "```\n"
     "\n"
     "---\n"
     "\n"
-    "## Risks\n"
+    "## Try Wave 3C Here\n"
     "\n"
-    "The export can be slow on large files, so we measure it on the test set first.\n"
-    "\n"
-    "Ask before you change the file format: other teams read it.\n"
-    "\n"
-    "## Follow-up\n"
-    "\n"
-    "- Write down what went well\n"
-    "- Move the open tasks to the next update\n"
-    "- Thank the reviewers\n"
-    "\n"
-    "The next update starts on May 12:\n"
-    "\n"
-    "1. Collect the open tasks by May 10\n"
-    "2. Sort them by owner\n"
-    "3. Pick the three that matter most\n"
-    "4. Write a short plan for each\n"
-    "5. Share the plan with the team\n"
-    "6. Review it on May 12\n"
-    "\n"
-    "Dana keeps the list of open tasks, and Dario books the room for the review.\n"
-    "\n"
-    "Questions about the dates go to Dana; questions about the slides go to Dario.\n";
+    "Select words in this sentence to open the floating toolbar, right-click for the context menu, or press `Ctrl+F` "
+    "to open Find and Replace.\n";
 
 inline constexpr Str kWrap =
     "Ask [@Dana Whitfield](mention:dana?kind=user) about the plan, then read [[Quick start]] and send "
@@ -161,7 +173,7 @@ struct Fixture {
     s.mount(EditorApp, EditorAppProps{&app});
     s.act();
     if (route == "dirty" || route == "close" || route == "changed") {
-      if (!select(s, "Send it to the team", true)) return;
+      if (!select(s, "Bullet list item two", true)) return;
       type(s, " Thanks");
       if (route == "close") request_close(&app);
       if (route == "changed") {
@@ -169,14 +181,14 @@ struct Fixture {
         bump(&app);
       }
     } else if (route == "mention") {
-      if (!select(s, "Send it to the team", true)) return;
+      if (!select(s, "Bullet list item two", true)) return;
       type(s, " @Da");
     } else if (route == "slash") {
-      if (!select(s, "Before the review:", true)) return;
+      if (!select(s, "Interactive Blocks", true)) return;
       s.key(platform::Key::Enter);
       type(s, "/");
     } else if (route == "link") {
-      if (!select(s, "summary", false)) return;
+      if (!select(s, "formatting", false)) return;
       s.key(platform::Key::K, kMod);
       type(s, "example.com");
     } else if (route == "find") {
@@ -184,7 +196,7 @@ struct Fixture {
       type(s, "the");
     } else if (route == "outline") {
       Element* column = s.get_by_test_id("editor-outline");
-      if (Element* entry = column ? s.within(column).get_by_role(testing::Role::Button, "Dates") : nullptr) s.click(entry);
+      if (Element* entry = column ? s.within(column).get_by_role(testing::Role::Button, "Table") : nullptr) s.click(entry);
     } else if (route == "popover") {
       if (Element* button = s.get_by_test_id("editor-outline-button")) s.click(button);
     }

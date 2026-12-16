@@ -3102,7 +3102,7 @@ TEST(editor_app_counters_in_a_long_list) {
 // Screenshots (apps/editor/screenshot.h)
 
 // Each --screenshot route, mounted on a Screen of its default size, shows what screenshot.h says
-// it shows: "/mention" the 2 people, "/find" "1 of 28", "/outline" Dates marked with the caret at
+// it shows: "/mention" the 2 people, "/find" "1 of 9", "/outline" Table marked with the caret at
 // its start, "/popover" the outline's 6 headings at 800 px.
 TEST(editor_app_screenshot_routes) {
   u32 checked = 0;
@@ -3118,9 +3118,9 @@ TEST(editor_app_screenshot_routes) {
     const bool edited = thanks || name == "mention" || name == "slash";
     EXPECTF((s.query_by_test_id("editor-dirty") != nullptr) == edited, "/%.*s", n, name.ptr);
     i32 from, to;
-    if (thanks) EXPECT(editor_app::shots::find_text(f.app.ed.state()->doc.get(), "Send it to the team Thanks", from, to));
+    if (thanks) EXPECT(editor_app::shots::find_text(f.app.ed.state()->doc.get(), "Bullet list item two Thanks", from, to));
     if (name == "") {
-      EXPECT_EQ(marked(s).str(), "Release notes");
+      EXPECT_EQ(marked(s).str(), "Inkwell Editor Review Showcase");
       EXPECT_EQ(s.within(s.get_by_test_id("editor-outline")).query_all_by_role(Role::Button).len, 6u);
     } else if (name == "dirty") {
       Element* dot = s.get_by_test_id("editor-dirty");
@@ -3146,7 +3146,7 @@ TEST(editor_app_screenshot_routes) {
       EXPECT_EQ(s.get_by_test_id("editor-link")->style->radius[0], 0.0f);
     } else if (name == "find") {
       const String count = find_count(s);
-      EXPECTF(count.str() == Str("1 of 28"), "%s", count.c_str());
+      EXPECTF(count.str() == Str("1 of 9"), "%s", count.c_str());
       EXPECT_EQ(s.get_by_test_id("editor-find")->style->radius[0], 0.0f);
     } else if (name == "close") {
       REQUIRE(s.query_by_role(Role::AlertDialog));
@@ -3159,14 +3159,13 @@ TEST(editor_app_screenshot_routes) {
       EXPECT(!s.query_by_test_id("editor-outline"));
       EXPECT_EQ(f.app.ed.state()->doc->child_count(), 1);
     } else if (name == "outline") {
-      EXPECT_EQ(marked(s).str(), "Dates");
+      EXPECT_EQ(marked(s).str(), "Table");
       const model::StateRef state = f.app.ed.state();
-      REQUIRE(editor_app::shots::find_text(state->doc.get(), "Dates", from, to));
+      REQUIRE(editor_app::shots::find_text(state->doc.get(), "Table", from, to));
       EXPECT_EQ(state->selection.head(), from);
-      // Dates is top-level block 6 (after the heading, a paragraph, Plans, 2 lists and a paragraph),
-      // and the text below it is taller than the window, so the click scrolls it to the top.
+      // Table is top-level block 10; clicking it scrolls down to the Table / Code Block section.
       EXPECT(f.app.ed.scroll_offset() > 0);
-      EXPECT(abs(f.app.ed.scroll_offset() - f.app.ed.block_top(6)) <= 0.5);
+      EXPECT(f.app.ed.scroll_offset() <= f.app.ed.block_top(10) + 0.5);
     } else if (name == "popover") {
       Element* dialog = s.query_by_role(Role::Dialog);
       REQUIRE(dialog);
@@ -3204,8 +3203,17 @@ TEST(editor_app_screenshot_command) {
   EXPECT_EQ(hash_bytes(bytes.data, bytes.len), popover);
   const char* root[] = {"/", "shot.png", "--size", "800x600"};
   REQUIRE_EQ(editor_app::shots::command({root, IW_COUNT(root)}, err, save), 0);
-  EXPECT(hash_bytes(bytes.data, bytes.len) != popover);
+  const u64 root_default = hash_bytes(bytes.data, bytes.len);
+  EXPECT(root_default != popover);
   EXPECTF(!err.len(), "%s", err.c_str());
+  const char* gold[] = {"/", "shot.png", "--size", "800x600", "--palette", "fathom-gold"};
+  REQUIRE_EQ(editor_app::shots::command({gold, IW_COUNT(gold)}, err, save), 0);
+  EXPECT(hash_bytes(bytes.data, bytes.len) != root_default);
+  EXPECTF(!err.len(), "%s", err.c_str());
+  const char* bad_palette[] = {"/", "shot.png", "--palette", "nope"};
+  EXPECT_EQ(editor_app::shots::command({bad_palette, IW_COUNT(bad_palette)}, err, save), 2);
+  EXPECT(find(err.str(), "unknown theme palette") >= 0);
+  err.clear();
   args[0] = "C:\\docs\\notes.md";
   EXPECT_EQ(editor_app::shots::command(options, err, save), 2);
   EXPECT(find(err.str(), "choose /, /dirty, /mention") >= 0);

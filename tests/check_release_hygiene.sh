@@ -2,7 +2,7 @@
 # Verifies that the shipping Release binary (build/release/editor) is strictly lean:
 # - exists and is non-empty, with no test binary in build/release/
 # - raw binary bytes contain zero debug/dev/bench/capture/test strings
-# - rejects --screenshot, --bench, --plugins, --theme with exit code 2 and clean user diagnostics
+# - rejects --screenshot, --bench, --plugins, --theme, --palette with exit code 2 and clean user diagnostics
 # - accepts --version and --help with exit code 0 and clean user output
 set -eu
 
@@ -32,6 +32,7 @@ for needle in \
   '--blocks' \
   '--plugins' \
   '--theme' \
+  '--palette' \
   'IW_EDITOR_CAPTURE_ONLY_V1' \
   'capture-only' \
   'build\debug\' \
@@ -100,6 +101,18 @@ if ! grep -F -q -- 'unknown option: --theme' "$WORK/err.txt"; then
   exit 1
 fi
 
+RC=0
+"$EXE" --palette fathom-gold >"$WORK/out.txt" 2>"$WORK/err.txt" || RC=$?
+if [ "$RC" -ne 2 ]; then
+  echo "error: --palette fathom-gold exited $RC, expected 2" >&2
+  exit 1
+fi
+if ! grep -F -q -- 'unknown option: --palette' "$WORK/err.txt"; then
+  echo "error: --palette stderr missing clean unknown option message:" >&2
+  cat "$WORK/err.txt" >&2
+  exit 1
+fi
+
 # --version must exit 0 and print version
 RC=0
 "$EXE" --version >"$WORK/out.txt" 2>"$WORK/err.txt" || RC=$?
@@ -114,7 +127,7 @@ if ! grep -E -q 'inkwell-editor[[:space:]]+[^[:space:]]+' "$WORK/out.txt"; then
   exit 1
 fi
 
-# --help must exit 0 and never mention --screenshot, --bench, --plugins, or --theme
+# --help must exit 0 and never mention --screenshot, --bench, --plugins, --theme, or --palette
 RC=0
 "$EXE" --help >"$WORK/out.txt" 2>"$WORK/err.txt" || RC=$?
 if [ "$RC" -ne 0 ]; then
@@ -122,7 +135,7 @@ if [ "$RC" -ne 0 ]; then
   cat "$WORK/err.txt" >&2
   exit 1
 fi
-for bad in '--screenshot' '--bench' '--plugins' '--theme' 'capture-only'; do
+for bad in '--screenshot' '--bench' '--plugins' '--theme' '--palette' 'capture-only'; do
   if grep -F -q -- "$bad" "$WORK/out.txt"; then
     echo "error: --help output leaked forbidden flag $bad" >&2
     exit 1
