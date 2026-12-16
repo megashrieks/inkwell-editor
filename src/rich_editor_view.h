@@ -153,6 +153,7 @@
 #include "model/state.h"
 #include "text/color_run.h"
 #include "text/text_layout.h"
+#include "ui/components/callout.h"
 #include "ui/components/input.h"
 #include "ui/components/menu.h"
 #include "ui/icons.h"
@@ -905,7 +906,9 @@ inline void editor_sync(EditorCore* c, const model::Node* a, const model::Node* 
       } else if (r.index < d.at + d.removed) {
         r.index = kEditorNoRow;
       } else {
-        r.index = r.index + d.inserted - d.removed;
+        const u32 next = r.index + d.inserted - d.removed;
+        if ((r.index == 0) != (next == 0)) editor_tick(r.tick);
+        r.index = next;
       }
     }
     ++i;
@@ -2211,19 +2214,19 @@ struct EditorPalette {
   bool ready = false;
   u16 rows[2] = {0, 1};  // the light and dark rows the colors come from
   u32 uses = 0;          // editor_palette() calls: a block that made one follows the rows
-  Color light[4], dark[4];
+  Color light[5], dark[5];
 };
 inline EditorPalette g_editor_palette;
-// The palette's slots: a link's color, a highlight's, the preedit's, and inline code's. Other marks
-// draw in the text's color (editor_mark_style).
+// The palette's slots: link, highlight, preedit, inline code, and strike. Other marks draw in the
+// text's color (editor_mark_style).
 constexpr u32 kEditorInkLink = 0, kEditorInkHighlight = 1, kEditorInkPreedit = 2, kEditorInkCode = 3,
-              kEditorNoInk = 0xFFFFFFFF;
+              kEditorInkStrike = 4, kEditorNoInk = 0xFFFFFFFF;
 
 // Points the palette at the rows light and dark; the colors are looked up again only when they
-// change. A link takes primary-text, the primary hue that reaches 4.5:1 as text (ui/theme.h): Blue
-// dark's primary #2563EB is a fill, its primary-text #60A5FA. A highlight takes chart-5 and the
-// preedit ring. Inline code takes foreground so it stays crisp over its bg-muted pill. A row the
-// table lacks (ui::kNoPalette) gives Inkwell's colors.
+// change. Links and inline code take primary-text, the primary hue that reaches 4.5:1 as text
+// (ui/theme.h): Blue dark's primary #2563EB is a fill, its primary-text #60A5FA. Strike takes
+// muted-foreground, highlight takes chart-5, and the preedit takes ring. A row the table lacks
+// (ui::kNoPalette) gives Inkwell's colors.
 inline void editor_palette_rows(u16 light, u16 dark) {
   EditorPalette& p = g_editor_palette;
   if (p.ready && p.rows[0] == light && p.rows[1] == dark) return;
@@ -2235,7 +2238,8 @@ inline void editor_palette_rows(u16 light, u16 dark) {
       {"primary-text", 0x176557, 0x93D9BF},
       {"chart-5", 0x984E62, 0xF1A8B3},
       {"ring", 0x8E5315, 0xF0B879},
-      {"foreground", 0x09090B, 0xFAFAFA},
+      {"primary-text", 0x176557, 0x93D9BF},
+      {"muted-foreground", 0x71717A, 0xA1A1AA},
   };
   static_assert(IW_COUNT(kSlots) == IW_COUNT(p.light), "a token for each palette slot");
   const Slice<const char* const> columns = ui::theme_palette_tokens();
@@ -2282,23 +2286,29 @@ inline void editor_palette_watch(u32 uses) {
   (void)ui::use_context(g_editor_palette.uses != uses ? kEditorPaletteRows : kEditorNoPaletteRows);
 }
 
-// Sets a mark's fields in run: strong one weight step bolder, em in the true italic face (with
-// synthetic oblique fallback), code in the theme's mono face, sub and superscript off the baseline,
-// underline and strike as lines, a link in primary-text (underlined on hover), and highlight
-// recognized as view-styled (painted via translucent background fill rects behind the text).
+// Sets a mark's fields in run: strong SemiBold (600), em in the true italic face (with synthetic
+// oblique fallback), code in mono weight 500 primary-text, sub and superscript off the baseline,
+// underline as a line, strike in muted-foreground, link in primary-text weight 500 underlined at
+// rest, and highlight recognized as view-styled (painted via background fill rects behind text).
 inline bool editor_mark_style(const model::MarkType* type, text::ColorRun* run, u32* ink) {
   const Str name = type->name;
   if (type->code || name == "code") {
     run->family = text::RunFamily::Mono;
+    if (!run->weight) run->weight = 500;
     *ink = min(*ink, kEditorInkCode);
-  } else if (name == "strong") run->weight = text::kRunBolder;
+  } else if (name == "strong") run->weight = 600;
   else if (name == "em") run->italic = 1;
   else if (name == "underline") run->underline = 1;
-  else if (name == "strike") run->strike = 1;
-  else if (name == "subscript") run->position = text::RunPosition::Sub;
+  else if (name == "strike") {
+    run->strike = 1;
+    *ink = min(*ink, kEditorInkStrike);
+  } else if (name == "subscript") run->position = text::RunPosition::Sub;
   else if (name == "superscript") run->position = text::RunPosition::Super;
-  else if (name == "link") *ink = min(*ink, kEditorInkLink);
-  else if (name == "highlight") return true;
+  else if (name == "link") {
+    run->underline = 1;
+    if (!run->weight) run->weight = 500;
+    *ink = min(*ink, kEditorInkLink);
+  } else if (name == "highlight") return true;
   else return false;
   return true;
 }
@@ -2590,17 +2600,43 @@ inline ui::Node* editor_chip(EditorCore* c, const model::Node* node, bool framed
       "inline-block max-w-full rounded-none bg-(--iw-chip) px-1 text-accent-foreground whitespace-nowrap",
   };
   const bool nowrap = node->is_inline() && !node->type->wrappable;
+  const bool is_mention = node->type->name == "mention";
   const bool is_page_link = node->type->name == "page_link";
+  static const Str mention_classes[] = {
+      "inline-block rounded-full bg-primary/15 px-1.5 py-0.5 text-primary-text font-medium ring-1 ring-(--iw-chip-ring)",
+      "inline-block rounded-full bg-(--iw-sel) px-1.5 py-0.5 text-primary-text font-medium ring-1 ring-selection-foreground",
+      "inline-block rounded-full bg-primary/15 px-1.5 py-0.5 text-primary-text font-medium ring-2 ring-inset ring-ring",
+      "inline-block max-w-full rounded-full bg-primary/15 px-1.5 py-0.5 text-primary-text font-medium whitespace-nowrap "
+      "ring-1 ring-(--iw-chip-ring)",
+      "inline-block max-w-full rounded-full bg-(--iw-sel) px-1.5 py-0.5 text-primary-text font-medium whitespace-nowrap "
+      "ring-1 ring-selection-foreground",
+      "inline-block max-w-full rounded-full bg-primary/15 px-1.5 py-0.5 text-primary-text font-medium whitespace-nowrap "
+      "ring-2 ring-inset ring-ring",
+  };
+  static const Str page_link_classes[] = {
+      "inline-block cursor-pointer rounded-[4px] bg-primary/10 hover:bg-primary/20 px-1.5 py-0.5 text-primary-text "
+      "font-medium hover:underline ring-1 ring-(--iw-chip-ring)",
+      "inline-block cursor-pointer rounded-[4px] bg-(--iw-sel) px-1.5 py-0.5 text-primary-text font-medium "
+      "hover:underline ring-1 ring-selection-foreground",
+      "inline-block cursor-pointer rounded-[4px] bg-primary/10 hover:bg-primary/20 px-1.5 py-0.5 text-primary-text "
+      "font-medium hover:underline ring-2 ring-inset ring-ring",
+      "inline-block max-w-full cursor-pointer rounded-[4px] bg-primary/10 hover:bg-primary/20 px-1.5 py-0.5 "
+      "text-primary-text font-medium whitespace-nowrap hover:underline ring-1 ring-(--iw-chip-ring)",
+      "inline-block max-w-full cursor-pointer rounded-[4px] bg-(--iw-sel) px-1.5 py-0.5 text-primary-text font-medium "
+      "whitespace-nowrap hover:underline ring-1 ring-selection-foreground",
+      "inline-block max-w-full cursor-pointer rounded-[4px] bg-primary/10 hover:bg-primary/20 px-1.5 py-0.5 "
+      "text-primary-text font-medium whitespace-nowrap hover:underline ring-2 ring-inset ring-ring",
+  };
   ui::Node* text = ui::txt(nowrap ? Str("max-w-full text-ellipsis") : Str(), ui::str(label.str()));
-  Str chip = classes[(nowrap ? 3 : 0) + (framed ? 2 : covered ? 1 : 0)];
+  const u32 idx = (nowrap ? 3u : 0u) + (framed ? 2u : covered ? 1u : 0u);
+  Str chip = is_mention ? mention_classes[idx] : is_page_link ? page_link_classes[idx] : classes[idx];
   if (!look.empty() && (framed || covered)) {
     const Str base = bases[(nowrap ? 2 : 0) + (framed ? 1 : 0)];
     chip = ui::fmt("%.*s %.*s", (int)base.len(), base.ptr, (int)look.len(), look.ptr);
-  } else if (is_page_link) {
-    chip = ui::fmt("%.*s cursor-pointer text-primary-text hover:underline", (int)chip.len(), chip.ptr);
   }
   ui::Node* out = ui::el(ui::Tag::Span, chip, text);
-  if (is_page_link) out->data("slot", "page-link");
+  if (is_mention) out->data("slot", "mention");
+  else if (is_page_link) out->data("slot", "page-link");
   return out;
 }
 
@@ -2668,7 +2704,7 @@ inline void editor_code_lang_label(Str raw, String* out) {
   while (a < b && (raw[a] == ' ' || raw[a] == '\t' || raw[a] == '\r' || raw[a] == '\n')) ++a;
   while (b > a && (raw[b - 1] == ' ' || raw[b - 1] == '\t' || raw[b - 1] == '\r' || raw[b - 1] == '\n')) --b;
   if (a == b) {
-    out->append("plain");
+    out->append("code");
     return;
   }
   for (usize i = a; i < b; ++i) {
@@ -2709,11 +2745,10 @@ inline ui::Node* editor_code_copy_button(const EditorCodeCopyProps& p) {
   const ui::Ref<EditorCore> core = p.core;
   const u64 key = p.key;
   return ui::el(ui::Tag::Button,
-                "flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none bg-transparent "
-                "text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground "
-                "active:bg-accent/80 focus-visible:ring-1 focus-visible:ring-ring select-none",
-                ui::icon(copied ? Str("size-3 text-primary-text") : Str("size-3"),
-                         copied ? ui::icons::Check : ui::icons::Copy))
+                "flex size-5 shrink-0 cursor-pointer items-center justify-center rounded bg-transparent "
+                "text-muted-foreground transition-colors outline-none hover:text-foreground "
+                "focus-visible:ring-1 focus-visible:ring-ring select-none",
+                ui::icon("size-3", copied ? ui::icons::Check : ui::icons::Copy))
       ->tab_index(-1)
       ->attr("type", "button")
       ->attr("title", label)
@@ -2749,26 +2784,25 @@ inline ui::Node* editor_code_copy_button(const EditorCodeCopyProps& p) {
 
 // Top-level vertical spacing for VirtualList rows. VirtualList measures each row's border box
 // (excluding CSS margins), so spaced blocks wrap their owner element in a zero-margin padding div.
-// Plain paragraphs return empty to avoid extra elements on the hot typing path.
-inline Str editor_row_spacing(const model::Node* block) {
-  if (block->type->code) return "py-2";
-  if (block->type->name == "horizontal_rule") return "py-4";
-  if (block->type->name == "blockquote") return "py-4";
-  if (block->type->name == "callout") return "py-3";
-  if (block->type->name == "toggle") return "py-1.5";
-  if (block->type->name == "table") return "py-3";
-  if (block->type->name == "image") return "py-3";
-  if (block->type->name == "attachment") return "py-2";
+inline Str editor_row_spacing(const model::Node* block, bool is_first = false) {
+  if (block->type->code) return is_first ? Str("pb-1.5") : Str("py-1.5");
+  if (block->type->name == "horizontal_rule") return is_first ? Str("pb-2.5") : Str("py-2.5");
+  if (block->type->name == "blockquote") return is_first ? Str("pb-2") : Str("py-2");
+  if (block->type->name == "callout") return is_first ? Str("pb-1.5") : Str("py-1.5");
+  if (block->type->name == "toggle") return is_first ? Str("pb-1") : Str("py-1");
+  if (block->type->name == "table") return is_first ? Str("pb-2") : Str("py-2");
+  if (block->type->name == "image") return is_first ? Str("pb-2") : Str("py-2");
+  if (block->type->name == "attachment") return is_first ? Str("pb-1.5") : Str("py-1.5");
+  if (block->type->name == "bullet_list" || block->type->name == "ordered_list" || block->type->name == "task_list")
+    return is_first ? Str("pb-1.5") : Str("py-1.5");
   if (block->type->name == "heading") {
     const i32 level = block->attr("level").int_or(1);
-    if (level <= 1) return "pb-4";
-    if (level == 2) return "pt-10 pb-3";
-    if (level == 3) return "pt-8 pb-2";
-    if (level == 4) return "pt-6 pb-1.5";
-    if (level == 5) return "pt-5 pb-1";
-    return "pt-4 pb-1";
+    if (level <= 1) return "pb-3";
+    if (level == 2) return is_first ? Str("pb-2") : Str("pt-5 pb-2");
+    if (level == 3) return is_first ? Str("pb-1.5") : Str("pt-4 pb-1.5");
+    return is_first ? Str("pb-1") : Str("pt-3 pb-1");
   }
-  return Str();
+  return "pb-2";
 }
 
 constexpr u8 kChildInCallout = 1 << 0;
@@ -2777,76 +2811,82 @@ constexpr u8 kChildListFollow = 1 << 2;
 constexpr u8 kChildInTableHeader = 1 << 3;
 constexpr u8 kChildInTableCell = 1 << 4;
 constexpr u8 kChildTableFixed = 1 << 5;
+constexpr u8 kChildInToggle = 1 << 6;
+constexpr u8 kChildInBlockquote = 1 << 7;
 
 // marked: the block shows marks, absolutely positioned in its own stacking context.
 // nested: the block is inside a container (blockquote/callout/toggle/list) where normal margins apply.
 inline Str editor_textblock_classes(const model::Node* block, bool marked, bool nested, u8 child_flags = 0) {
   if (block->type->code)
-    return nested ? Str("relative isolate my-2 flex w-full min-w-0 flex-col overflow-hidden rounded-none border "
-                        "border-border bg-card")
+    return nested ? Str("relative isolate my-1.5 flex w-full min-w-0 flex-col overflow-hidden rounded-none border "
+                        "border-border bg-code text-foreground")
                   : Str("relative isolate flex w-full min-w-0 flex-col overflow-hidden rounded-none border "
-                        "border-border bg-card");
+                        "border-border bg-code text-foreground");
   if (block->type->name == "heading") {
     if (child_flags & kChildInCallout)
-      return marked ? Str("relative isolate mb-1 min-h-5 text-sm font-semibold leading-5 text-foreground")
-                    : Str("mb-1 min-h-5 text-sm font-semibold leading-5 text-foreground");
+      return marked ? Str("relative isolate mb-1 min-h-5 text-sm font-semibold leading-5 text-card-foreground")
+                    : Str("mb-1 min-h-5 text-sm font-semibold leading-5 text-card-foreground");
     const i32 level = block->attr("level").int_or(1);
     if (level <= 1) {
       if (nested)
-        return marked ? Str("relative isolate mb-4 min-h-6 text-3xl font-bold tracking-tight text-foreground")
-                      : Str("mb-4 min-h-6 text-3xl font-bold tracking-tight text-foreground");
-      return marked ? Str("relative isolate min-h-6 text-3xl font-bold tracking-tight text-foreground")
-                    : Str("min-h-6 text-3xl font-bold tracking-tight text-foreground");
+        return marked ? Str("relative isolate mb-3 min-h-6 text-4xl font-bold tracking-tight leading-[1.2] text-foreground")
+                      : Str("mb-3 min-h-6 text-4xl font-bold tracking-tight leading-[1.2] text-foreground");
+      return marked ? Str("relative isolate min-h-6 text-4xl font-bold tracking-tight leading-[1.2] text-foreground")
+                    : Str("min-h-6 text-4xl font-bold tracking-tight leading-[1.2] text-foreground");
     }
     if (level == 2) {
       if (nested)
-        return marked ? Str("relative isolate mt-10 mb-3 min-h-6 border-b border-border pb-2 text-2xl font-semibold "
-                            "tracking-tight text-foreground")
-                      : Str("mt-10 mb-3 min-h-6 border-b border-border pb-2 text-2xl font-semibold tracking-tight "
-                            "text-foreground");
-      return marked ? Str("relative isolate min-h-6 border-b border-border pb-2 text-2xl font-semibold tracking-tight "
-                          "text-foreground")
-                    : Str("min-h-6 border-b border-border pb-2 text-2xl font-semibold tracking-tight text-foreground");
+        return marked ? Str("relative isolate mt-5 mb-2 min-h-6 border-b border-border pb-2 text-2xl font-bold "
+                            "tracking-tight leading-[1.3] text-foreground")
+                      : Str("mt-5 mb-2 min-h-6 border-b border-border pb-2 text-2xl font-bold tracking-tight "
+                            "leading-[1.3] text-foreground");
+      return marked ? Str("relative isolate min-h-6 border-b border-border pb-2 text-2xl font-bold tracking-tight "
+                          "leading-[1.3] text-foreground")
+                    : Str("min-h-6 border-b border-border pb-2 text-2xl font-bold tracking-tight leading-[1.3] "
+                          "text-foreground");
     }
     if (level == 3) {
       if (nested)
-        return marked ? Str("relative isolate mt-8 mb-2 min-h-6 text-xl font-semibold tracking-tight text-foreground")
-                      : Str("mt-8 mb-2 min-h-6 text-xl font-semibold tracking-tight text-foreground");
-      return marked ? Str("relative isolate min-h-6 text-xl font-semibold tracking-tight text-foreground")
-                    : Str("min-h-6 text-xl font-semibold tracking-tight text-foreground");
+        return marked ? Str("relative isolate mt-4 mb-1.5 min-h-6 text-xl font-semibold tracking-tight leading-[1.35] "
+                            "text-foreground")
+                      : Str("mt-4 mb-1.5 min-h-6 text-xl font-semibold tracking-tight leading-[1.35] text-foreground");
+      return marked ? Str("relative isolate min-h-6 text-xl font-semibold tracking-tight leading-[1.35] text-foreground")
+                    : Str("min-h-6 text-xl font-semibold tracking-tight leading-[1.35] text-foreground");
     }
     if (level == 4) {
       if (nested)
-        return marked ? Str("relative isolate mt-6 mb-1.5 min-h-6 text-lg font-semibold text-foreground")
-                      : Str("mt-6 mb-1.5 min-h-6 text-lg font-semibold text-foreground");
-      return marked ? Str("relative isolate min-h-6 text-lg font-semibold text-foreground")
-                    : Str("min-h-6 text-lg font-semibold text-foreground");
+        return marked ? Str("relative isolate mt-3 mb-1 min-h-6 text-lg font-semibold leading-[1.4] text-foreground")
+                      : Str("mt-3 mb-1 min-h-6 text-lg font-semibold leading-[1.4] text-foreground");
+      return marked ? Str("relative isolate min-h-6 text-lg font-semibold leading-[1.4] text-foreground")
+                    : Str("min-h-6 text-lg font-semibold leading-[1.4] text-foreground");
     }
     if (level == 5) {
       if (nested)
-        return marked ? Str("relative isolate mt-5 mb-1 min-h-6 text-base font-medium text-foreground/90")
-                      : Str("mt-5 mb-1 min-h-6 text-base font-medium text-foreground/90");
-      return marked ? Str("relative isolate min-h-6 text-base font-medium text-foreground/90")
-                    : Str("min-h-6 text-base font-medium text-foreground/90");
+        return marked ? Str("relative isolate mt-3 mb-1 min-h-6 text-base font-semibold leading-[1.4] text-foreground")
+                      : Str("mt-3 mb-1 min-h-6 text-base font-semibold leading-[1.4] text-foreground");
+      return marked ? Str("relative isolate min-h-6 text-base font-semibold leading-[1.4] text-foreground")
+                    : Str("min-h-6 text-base font-semibold leading-[1.4] text-foreground");
     }
     if (nested)
-      return marked ? Str("relative isolate mt-4 mb-1 min-h-6 text-xs font-semibold uppercase tracking-wide "
-                          "text-muted-foreground")
-                    : Str("mt-4 mb-1 min-h-6 text-xs font-semibold uppercase tracking-wide text-muted-foreground");
-    return marked ? Str("relative isolate min-h-6 text-xs font-semibold uppercase tracking-wide text-muted-foreground")
-                  : Str("min-h-6 text-xs font-semibold uppercase tracking-wide text-muted-foreground");
+      return marked ? Str("relative isolate mt-3 mb-1 min-h-6 text-sm font-semibold leading-[1.4] text-muted-foreground")
+                    : Str("mt-3 mb-1 min-h-6 text-sm font-semibold leading-[1.4] text-muted-foreground");
+    return marked ? Str("relative isolate min-h-6 text-sm font-semibold leading-[1.4] text-muted-foreground")
+                  : Str("min-h-6 text-sm font-semibold leading-[1.4] text-muted-foreground");
   }
   if (block->type->name == "toggle_summary")
-    return marked ? Str("relative isolate min-h-6 text-sm font-medium leading-relaxed text-foreground")
-                  : Str("min-h-6 text-sm font-medium leading-relaxed text-foreground");
+    return marked ? Str("relative isolate min-h-5 text-sm font-semibold leading-5 text-foreground")
+                  : Str("min-h-5 text-sm font-semibold leading-5 text-foreground");
   if (nested) {
     const bool follow = (child_flags & kChildListFollow) != 0;
+    if (child_flags & kChildInCallout)
+      return marked ? Str("relative isolate min-h-5 text-sm leading-5")
+                    : Str("min-h-5 text-sm leading-5");
     if (child_flags & kChildInTableHeader) {
       if (follow)
-        return marked ? Str("relative isolate mt-1 min-h-5 text-xs font-semibold leading-5 text-muted-foreground")
-                      : Str("mt-1 min-h-5 text-xs font-semibold leading-5 text-muted-foreground");
-      return marked ? Str("relative isolate min-h-5 text-xs font-semibold leading-5 text-muted-foreground")
-                    : Str("min-h-5 text-xs font-semibold leading-5 text-muted-foreground");
+        return marked ? Str("relative isolate mt-1 min-h-5 text-sm font-semibold leading-5 text-foreground")
+                      : Str("mt-1 min-h-5 text-sm font-semibold leading-5 text-foreground");
+      return marked ? Str("relative isolate min-h-5 text-sm font-semibold leading-5 text-foreground")
+                    : Str("min-h-5 text-sm font-semibold leading-5 text-foreground");
     }
     if (child_flags & kChildInTableCell) {
       if (follow)
@@ -2855,21 +2895,27 @@ inline Str editor_textblock_classes(const model::Node* block, bool marked, bool 
       return marked ? Str("relative isolate min-h-5 text-sm leading-5 text-foreground")
                     : Str("min-h-5 text-sm leading-5 text-foreground");
     }
+    if (child_flags & kChildInToggle)
+      return marked ? Str("relative isolate min-h-5 text-sm leading-6")
+                    : Str("min-h-5 text-sm leading-6");
+    if (child_flags & kChildInBlockquote)
+      return marked ? Str("relative isolate min-h-6 text-base leading-7")
+                    : Str("min-h-6 text-base leading-7");
     if (child_flags & kChildTaskChecked) {
       if (follow)
-        return marked ? Str("relative isolate mt-1.5 min-h-6 text-sm leading-relaxed text-muted-foreground line-through")
-                      : Str("mt-1.5 min-h-6 text-sm leading-relaxed text-muted-foreground line-through");
-      return marked ? Str("relative isolate min-h-6 text-sm leading-relaxed text-muted-foreground line-through")
-                    : Str("min-h-6 text-sm leading-relaxed text-muted-foreground line-through");
+        return marked ? Str("relative isolate mt-1.5 min-h-6 text-base leading-7 text-muted-foreground line-through")
+                      : Str("mt-1.5 min-h-6 text-base leading-7 text-muted-foreground line-through");
+      return marked ? Str("relative isolate min-h-6 text-base leading-7 text-muted-foreground line-through")
+                    : Str("min-h-6 text-base leading-7 text-muted-foreground line-through");
     }
     if (follow)
-      return marked ? Str("relative isolate mt-1.5 min-h-6 text-sm leading-relaxed")
-                    : Str("mt-1.5 min-h-6 text-sm leading-relaxed");
-    return marked ? Str("relative isolate min-h-6 text-sm leading-relaxed")
-                  : Str("min-h-6 text-sm leading-relaxed");
+      return marked ? Str("relative isolate mt-1.5 min-h-6 text-base leading-7")
+                    : Str("mt-1.5 min-h-6 text-base leading-7");
+    return marked ? Str("relative isolate min-h-6 text-base leading-7")
+                  : Str("min-h-6 text-base leading-7");
   }
-  return marked ? Str("relative isolate min-h-6 text-sm leading-relaxed text-foreground/90")
-                : Str("min-h-6 text-sm leading-relaxed text-foreground/90");
+  return marked ? Str("relative isolate min-h-6 text-base leading-7 text-foreground")
+                : Str("min-h-6 text-base leading-7 text-foreground");
 }
 
 // A block that paints its own background, over the overlay that a range covering its container
@@ -2994,23 +3040,26 @@ inline ui::Node* editor_textblock(ui::Ref<EditorCore> core, EditorCore* c, u32 s
       kids[k++] = ui::txt(editor_hint_classes(block), ui::str(hint))->aria("hidden", "true");
     editor_mark_kids(core, c, slot, block, marks, kids, &k, 1);
     ui::Node* content =
-        ui::div("relative isolate flex min-w-full w-fit min-h-[44px] flex-col py-3 px-4 font-mono text-[13px] "
+        ui::div("relative isolate flex min-w-full w-fit min-h-[44px] flex-col py-3 pe-4 font-mono text-[13px] "
                 "leading-5 text-foreground whitespace-pre",
                 Slice<ui::Node*>(kids, k))
             ->data("slot", "code-block-content")
             ->ref(c->slots[slot].text_element);
-    ui::Node* scroller = ui::div("min-w-0 flex-1 overflow-x-auto scrollbar-thin", content)
-                             ->data("slot", "code-block-scroll")
-                             ->on(ui::EventType::Scroll, [core](ui::Event&) {
-                               if (EditorCore* ec = core.ptr(); ec && ec->on_scroll) {
-                                 Fn<void()> fn = ec->on_scroll;
-                                 fn();
-                               }
-                             });
+    ui::Node* scroller =
+        ui::div("min-w-0 flex-1 overflow-x-auto scrollbar-thin scrollbar-thumb-foreground/12 "
+                "scrollbar-hover:scrollbar-thumb-foreground/25",
+                content)
+            ->data("slot", "code-block-scroll")
+            ->on(ui::EventType::Scroll, [core](ui::Event&) {
+              if (EditorCore* ec = core.ptr(); ec && ec->on_scroll) {
+                Fn<void()> fn = ec->on_scroll;
+                fn();
+              }
+            });
     editor_code_gutter_text(code_lines, &c->code_gutter);
     ui::Node* gutter =
-        ui::div("shrink-0 select-none pointer-events-none border-r border-border py-3 px-2.5 min-w-9 text-right "
-                "font-mono text-[13px] leading-5 tabular-nums text-muted-foreground/70",
+        ui::div("shrink-0 select-none pointer-events-none border-e border-border py-3 ps-2.5 pe-2.5 me-3.5 min-w-9 "
+                "text-right font-mono text-[13px] leading-5 tabular-nums text-muted-foreground/70",
                 ui::txt("w-full whitespace-pre text-right", ui::str(c->code_gutter.str())))
             ->data("slot", "code-block-gutter")
             ->aria("hidden", "true");
@@ -3020,15 +3069,17 @@ inline ui::Node* editor_textblock(ui::Ref<EditorCore> core, EditorCore* c, u32 s
     const Str lang_str = ui::str(c->code_lang.str());
     ui::Node* header_left =
         ui::div("flex min-w-0 items-center gap-1.5",
-                ui::icon("size-3.5 shrink-0 text-muted-foreground/85", ui::icons::FileCode)->aria("hidden", "true"),
-                ui::txt("shrink-0 font-mono text-[11px] font-medium tracking-[0.02em] text-muted-foreground/85", lang_str)
+                ui::icon("size-3.5 shrink-0 text-muted-foreground", ui::icons::FileCode)->aria("hidden", "true"),
+                ui::txt("shrink-0 font-mono text-[11px] font-medium tracking-[0.02em] leading-none "
+                        "text-muted-foreground/85",
+                        lang_str)
                     ->data("slot", "code-block-lang"));
     ui::Node* copy_btn =
         ui::component(editor_code_copy_button, EditorCodeCopyProps{.core = core, .key = c->slots[slot].key})
             ->key(c->slots[slot].key);
     ui::Node* header =
-        ui::div("flex shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 bg-transparent "
-                "pl-2.5 pr-[7px] py-[3px]",
+        ui::div("flex h-8 shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 bg-code "
+                "px-3",
                 header_left, copy_btn)
             ->data("slot", "code-block-header")
             ->on(ui::EventType::PointerDown, [](ui::Event& e) {
@@ -3048,7 +3099,7 @@ inline ui::Node* editor_textblock(ui::Ref<EditorCore> core, EditorCore* c, u32 s
   for (u32 i = 0; i < hl_pills; ++i) {
     const Rect& r = c->slots[slot].hl_rects[i];
     kids[k++] = ui::div("pointer-events-none absolute left-[var(--hl-x)] top-[var(--hl-y)] w-[var(--hl-w)] "
-                        "h-[var(--hl-h)] -z-10 rounded-[2px] bg-amber-300/45 dark:bg-amber-400/25")
+                        "h-[var(--hl-h)] -z-10 rounded-[2px] bg-yellow-200 dark:bg-yellow-400/30")
                     ->var("--hl-x", ui::fmt("%.2fpx", r.x0))
                     ->var("--hl-y", ui::fmt("%.2fpx", r.y0))
                     ->var("--hl-w", ui::fmt("%.2fpx", r.x1 - r.x0))
@@ -3060,7 +3111,7 @@ inline ui::Node* editor_textblock(ui::Ref<EditorCore> core, EditorCore* c, u32 s
   for (u32 i = 0; i < pills; ++i) {
     const Rect& r = c->slots[slot].code_rects[i];
     kids[k++] = ui::div("pointer-events-none absolute left-[var(--cp-x)] top-[var(--cp-y)] w-[var(--cp-w)] "
-                        "h-[var(--cp-h)] -z-10 rounded bg-muted")
+                        "h-[var(--cp-h)] -z-10 rounded-[4px] bg-muted")
                     ->var("--cp-x", ui::fmt("%.2fpx", r.x0))
                     ->var("--cp-y", ui::fmt("%.2fpx", r.y0))
                     ->var("--cp-w", ui::fmt("%.2fpx", r.x1 - r.x0))
@@ -3096,50 +3147,24 @@ struct EditorChildProps {
   u32 parent = kEditorNoSlot;  // the registry slot of the owner showing the parent block
   u8 flags = 0;
   u8 list_depth = 0;
-  u8 pad_[2] = {};
+  u8 ordered_depth = 0;
+  u8 pad_ = 0;
 };
 
 inline ui::Node* editor_block_child(const EditorChildProps& p);
 
 struct EditorCalloutLook {
   Str variant;
-  Str accent_cls;
-  Str icon_cls;
-  Str icon_ro_cls;
-  ui::IconId icon;
+  ui::components::CalloutVariant lib_variant = ui::components::CalloutVariant::Info;
 };
 
 inline EditorCalloutLook editor_callout_look(const model::Node* block) {
   const Str raw = block->attr("variant").str();
-  if (raw == "warning")
-    return {"warning",
-            "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#F59E0B]",
-            "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#F59E0B] hover:bg-muted",
-            "mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none text-[#F59E0B]/70",
-            ui::icons::TriangleAlert};
-  if (raw == "success" || raw == "tip")
-    return {"success",
-            "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#10B981]",
-            "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#10B981] hover:bg-muted",
-            "mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none text-[#10B981]/70",
-            ui::icons::Lightbulb};
-  if (raw == "error" || raw == "danger")
-    return {"error",
-            "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#EF4444]",
-            "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#EF4444] hover:bg-muted",
-            "mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none text-[#EF4444]/70",
-            ui::icons::CircleX};
-  if (raw == "note")
-    return {"note",
-            "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#3B82F6]",
-            "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#3B82F6] hover:bg-muted",
-            "mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none text-[#3B82F6]/70",
-            ui::icons::Info};
-  return {"info",
-          "pointer-events-none absolute -top-px -bottom-px -left-px w-[2px] bg-[#3B82F6]",
-          "mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none text-[#3B82F6] hover:bg-muted",
-          "mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none text-[#3B82F6]/70",
-          ui::icons::Info};
+  if (raw == "warning") return {"warning", ui::components::CalloutVariant::Warning};
+  if (raw == "success" || raw == "tip") return {"success", ui::components::CalloutVariant::Tip};
+  if (raw == "error" || raw == "danger") return {"error", ui::components::CalloutVariant::Danger};
+  if (raw == "note") return {"note", ui::components::CalloutVariant::Info};
+  return {"info", ui::components::CalloutVariant::Info};
 }
 
 // Keys of a container's children follow them as row keys follow the top-level blocks.
@@ -3158,68 +3183,46 @@ inline void editor_child_keys(EditorCore* c, EditorShown* shown, const model::No
 
 inline Str editor_bullet_list_classes(u8 depth, bool nested, bool follow, bool marked) {
   static constexpr Str kTop[3][2] = {
-      {"py-2 pl-6 list-disc text-sm leading-relaxed text-foreground/90 marker:text-muted-foreground",
-       "relative isolate py-2 pl-6 list-disc text-sm leading-relaxed text-foreground/90 marker:text-muted-foreground"},
-      {"py-2 pl-6 list-[circle] text-sm leading-relaxed text-foreground/90 marker:text-muted-foreground",
-       "relative isolate py-2 pl-6 list-[circle] text-sm leading-relaxed text-foreground/90 marker:text-muted-foreground"},
-      {"py-2 pl-6 list-[square] text-sm leading-relaxed text-foreground/90 marker:text-muted-foreground",
-       "relative isolate py-2 pl-6 list-[square] text-sm leading-relaxed text-foreground/90 marker:text-muted-foreground"},
+      {"pl-6 list-disc text-base leading-7 text-foreground marker:text-muted-foreground",
+       "relative isolate pl-6 list-disc text-base leading-7 text-foreground marker:text-muted-foreground"},
+      {"pl-6 list-[circle] text-base leading-7 text-foreground marker:text-muted-foreground",
+       "relative isolate pl-6 list-[circle] text-base leading-7 text-foreground marker:text-muted-foreground"},
+      {"pl-6 list-[square] text-base leading-7 text-foreground marker:text-muted-foreground",
+       "relative isolate pl-6 list-[square] text-base leading-7 text-foreground marker:text-muted-foreground"},
   };
   static constexpr Str kFollow[3][2] = {
-      {"mt-1.5 pl-6 list-disc text-sm leading-relaxed marker:text-muted-foreground",
-       "relative isolate mt-1.5 pl-6 list-disc text-sm leading-relaxed marker:text-muted-foreground"},
-      {"mt-1.5 pl-6 list-[circle] text-sm leading-relaxed marker:text-muted-foreground",
-       "relative isolate mt-1.5 pl-6 list-[circle] text-sm leading-relaxed marker:text-muted-foreground"},
-      {"mt-1.5 pl-6 list-[square] text-sm leading-relaxed marker:text-muted-foreground",
-       "relative isolate mt-1.5 pl-6 list-[square] text-sm leading-relaxed marker:text-muted-foreground"},
+      {"mt-1.5 pl-6 list-disc text-base leading-7 marker:text-muted-foreground",
+       "relative isolate mt-1.5 pl-6 list-disc text-base leading-7 marker:text-muted-foreground"},
+      {"mt-1.5 pl-6 list-[circle] text-base leading-7 marker:text-muted-foreground",
+       "relative isolate mt-1.5 pl-6 list-[circle] text-base leading-7 marker:text-muted-foreground"},
+      {"mt-1.5 pl-6 list-[square] text-base leading-7 marker:text-muted-foreground",
+       "relative isolate mt-1.5 pl-6 list-[square] text-base leading-7 marker:text-muted-foreground"},
   };
   static constexpr Str kNested[3][2] = {
-      {"pl-6 list-disc text-sm leading-relaxed marker:text-muted-foreground",
-       "relative isolate pl-6 list-disc text-sm leading-relaxed marker:text-muted-foreground"},
-      {"pl-6 list-[circle] text-sm leading-relaxed marker:text-muted-foreground",
-       "relative isolate pl-6 list-[circle] text-sm leading-relaxed marker:text-muted-foreground"},
-      {"pl-6 list-[square] text-sm leading-relaxed marker:text-muted-foreground",
-       "relative isolate pl-6 list-[square] text-sm leading-relaxed marker:text-muted-foreground"},
+      {"pl-6 list-disc text-base leading-7 marker:text-muted-foreground",
+       "relative isolate pl-6 list-disc text-base leading-7 marker:text-muted-foreground"},
+      {"pl-6 list-[circle] text-base leading-7 marker:text-muted-foreground",
+       "relative isolate pl-6 list-[circle] text-base leading-7 marker:text-muted-foreground"},
+      {"pl-6 list-[square] text-base leading-7 marker:text-muted-foreground",
+       "relative isolate pl-6 list-[square] text-base leading-7 marker:text-muted-foreground"},
   };
   const u8 d = min<u8>(depth, 2);
   if (!nested) return kTop[d][marked ? 1 : 0];
   return follow ? kFollow[d][marked ? 1 : 0] : kNested[d][marked ? 1 : 0];
 }
 
-inline Str editor_ordered_list_classes(u8 tier, bool nested, bool follow, bool marked) {
-  static constexpr Str kTop[4][2] = {
-      {"py-2 pl-6 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground",
-       "relative isolate py-2 pl-6 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground"},
-      {"py-2 pl-8 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground",
-       "relative isolate py-2 pl-8 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground"},
-      {"py-2 pl-10 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground",
-       "relative isolate py-2 pl-10 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground"},
-      {"py-2 pl-12 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground",
-       "relative isolate py-2 pl-12 list-decimal text-sm leading-relaxed text-foreground/90 marker:tabular-nums marker:text-muted-foreground"},
-  };
-  static constexpr Str kFollow[4][2] = {
-      {"mt-1.5 pl-6 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
-       "relative isolate mt-1.5 pl-6 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
-      {"mt-1.5 pl-8 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
-       "relative isolate mt-1.5 pl-8 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
-      {"mt-1.5 pl-10 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
-       "relative isolate mt-1.5 pl-10 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
-      {"mt-1.5 pl-12 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
-       "relative isolate mt-1.5 pl-12 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
-  };
-  static constexpr Str kNested[4][2] = {
-      {"pl-6 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
-       "relative isolate pl-6 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
-      {"pl-8 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
-       "relative isolate pl-8 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
-      {"pl-10 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
-       "relative isolate pl-10 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
-      {"pl-12 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground",
-       "relative isolate pl-12 list-decimal text-sm leading-relaxed marker:tabular-nums marker:text-muted-foreground"},
-  };
-  const u8 t = min<u8>(tier, 3);
-  if (!nested) return kTop[t][marked ? 1 : 0];
-  return follow ? kFollow[t][marked ? 1 : 0] : kNested[t][marked ? 1 : 0];
+inline Str editor_ordered_list_classes(u8 tier, u8 depth, bool nested, bool follow, bool marked) {
+  static constexpr Str kStyle[3] = {"list-decimal", "list-[lower-alpha]", "list-[lower-roman]"};
+  static constexpr Str kPad[4] = {"pl-6", "pl-8", "pl-10", "pl-12"};
+  const Str ls = kStyle[min<u8>(depth, 2)];
+  const Str pl = kPad[min<u8>(tier, 3)];
+  if (!nested) {
+    return ui::fmt("%s%.*s %.*s text-base leading-7 text-foreground marker:tabular-nums marker:text-muted-foreground",
+                   marked ? "relative isolate " : "", (int)pl.len(), pl.ptr, (int)ls.len(), ls.ptr);
+  }
+  return ui::fmt("%s%s%.*s %.*s text-base leading-7 marker:tabular-nums marker:text-muted-foreground",
+                 marked ? "relative isolate " : "", follow ? "mt-1.5 " : "", (int)pl.len(), pl.ptr, (int)ls.len(),
+                 ls.ptr);
 }
 
 // Contextual actions dropdown menu for a table block (dedicated sub-component so DropdownMenu
@@ -3480,7 +3483,7 @@ inline ui::Node* editor_image_block(const EditorImageBlockProps& p) {
   if (can_decode && status == ui::ImageStatus::Loaded) {
     status_name = "loaded";
     const Str img_cls =
-        active_w > 0.0f ? Str("block w-full h-auto rounded-md") : Str("block max-w-full h-auto rounded-md");
+        active_w > 0.0f ? Str("block w-full h-auto rounded-[2px]") : Str("block max-w-full h-auto rounded-[2px]");
     visual = ui::img(img_cls, ui::str(resolved.str()), ui::str(alt))
                  ->data("slot", "image-img");
   } else if (can_decode && status == ui::ImageStatus::Loading) {
@@ -3490,7 +3493,7 @@ inline ui::Node* editor_image_block(const EditorImageBlockProps& p) {
     lk[0] = ui::icon("size-5 text-muted-foreground", ui::icons::Image)->aria("hidden", "true");
     lk[1] = ui::div("text-xs text-muted-foreground truncate max-w-full",
                     ui::fmt("Loading %.*s...", (int)base.len(), base.ptr));
-    visual = ui::div("rounded-md border border-border bg-muted/40 px-4 py-6 flex flex-col items-center justify-center "
+    visual = ui::div("rounded-[2px] border border-border bg-muted/40 px-4 py-6 flex flex-col items-center justify-center "
                      "gap-1.5 text-center select-none",
                      Slice<ui::Node*>(lk, 2))
                  ->data("slot", "image-loading");
@@ -3544,7 +3547,7 @@ inline ui::Node* editor_image_block(const EditorImageBlockProps& p) {
       fk[fn++] = ui::div("text-xs text-muted-foreground max-w-full truncate", detail)
                      ->data("slot", "image-fallback-detail");
     }
-    visual = ui::div("rounded-md border border-dashed border-border bg-muted/40 px-4 py-6 flex flex-col items-center "
+    visual = ui::div("rounded-[2px] border border-dashed border-border bg-muted/40 px-4 py-6 flex flex-col items-center "
                      "justify-center gap-1.5 text-center select-none",
                      Slice<ui::Node*>(fk, fn))
                  ->data("slot", "image-fallback");
@@ -3558,8 +3561,8 @@ inline ui::Node* editor_image_block(const EditorImageBlockProps& p) {
   if (can_edit) {
     auto make_align_btn = [&](Str target, ui::IconId ic, Str label) -> ui::Node* {
       const bool active = align == target;
-      const Str bcls = active ? Str("inline-flex size-6 items-center justify-center rounded bg-accent text-foreground")
-                              : Str("inline-flex size-6 items-center justify-center rounded text-muted-foreground "
+      const Str bcls = active ? Str("inline-flex size-6 items-center justify-center rounded-none bg-accent text-foreground")
+                              : Str("inline-flex size-6 items-center justify-center rounded-none text-muted-foreground "
                                     "hover:bg-accent hover:text-foreground");
       ui::Node* b = ui::el(ui::Tag::Button, bcls, ui::icon("size-3.5", ic))
                         ->aria("label", label)
@@ -3586,8 +3589,8 @@ inline ui::Node* editor_image_block(const EditorImageBlockProps& p) {
     };
 
     const Str edit_cls =
-        meta_open ? Str("inline-flex h-6 items-center gap-1 rounded bg-accent px-1.5 text-[11px] font-medium text-foreground")
-                  : Str("inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium "
+        meta_open ? Str("inline-flex h-6 items-center gap-1 rounded-none bg-accent px-1.5 text-[11px] font-medium text-foreground")
+                  : Str("inline-flex h-6 items-center gap-1 rounded-none px-1.5 text-[11px] font-medium "
                         "text-muted-foreground hover:bg-accent hover:text-foreground");
     ui::Node* edit_btn = ui::el(ui::Tag::Button, edit_cls, ui::icon("size-3", ui::icons::Pencil), ui::txt("", "Details"))
                              ->aria("label", "Edit alt text and caption")
@@ -3614,7 +3617,7 @@ inline ui::Node* editor_image_block(const EditorImageBlockProps& p) {
     tb_kids[4] = edit_btn;
     const Str tb_vis = (p.selected || meta_open) ? Str("opacity-100") : Str("opacity-0 group-hover:opacity-100");
     frame_kids[fkn++] =
-        ui::div(ui::fmt("absolute top-2 right-2 z-20 flex items-center gap-0.5 rounded-md border border-border "
+        ui::div(ui::fmt("absolute top-2 right-2 z-20 flex items-center gap-0.5 rounded-none border border-border "
                         "bg-popover/95 p-0.5 shadow-sm transition-opacity %.*s",
                         (int)tb_vis.len(), tb_vis.ptr),
                 Slice<ui::Node*>(tb_kids, 5))
@@ -3660,7 +3663,7 @@ inline ui::Node* editor_image_block(const EditorImageBlockProps& p) {
 
   if (resizing) {
     frame_kids[fkn++] =
-        ui::div("pointer-events-none absolute bottom-2 right-2 z-20 rounded bg-popover/95 px-1.5 py-0.5 text-[11px] "
+        ui::div("pointer-events-none absolute bottom-2 right-2 z-20 rounded-none bg-popover/95 px-1.5 py-0.5 text-[11px] "
                 "font-mono text-foreground border border-border shadow-xs",
                 ui::fmt("%dpx", (int)lroundf(active_w)))
             ->data("slot", "image-width-badge");
@@ -3901,7 +3904,7 @@ inline ui::Node* editor_attachment_block(const EditorAttachmentBlockProps& p) {
   const u32 slot = p.slot;
   const bool actions_disabled = p.controls_disabled != 0 || href.empty();
 
-  ui::Node* icon_box = ui::div("flex size-9 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground",
+  ui::Node* icon_box = ui::div("flex size-9 shrink-0 items-center justify-center rounded-none bg-muted text-muted-foreground",
                                ui::icon("size-4", ic))
                            ->aria("hidden", "true");
 
@@ -3919,7 +3922,7 @@ inline ui::Node* editor_attachment_block(const EditorAttachmentBlockProps& p) {
   u32 bk = 0;
   ui::Node* open_btn =
       ui::el(ui::Tag::Button,
-             "inline-flex h-7 items-center gap-1 rounded border border-border bg-background px-2 text-xs "
+             "inline-flex h-7 items-center gap-1 rounded-none border border-border bg-background px-2 text-xs "
              "font-medium text-foreground hover:bg-accent disabled:opacity-50",
              ui::icon("size-3.5", ui::icons::ExternalLink), ui::txt("", "Open"))
           ->data("slot", "attachment-open")
@@ -3942,7 +3945,7 @@ inline ui::Node* editor_attachment_block(const EditorAttachmentBlockProps& p) {
   if (!is_remote && !href.empty()) {
     ui::Node* reveal_btn =
         ui::el(ui::Tag::Button,
-               "inline-flex h-7 items-center gap-1 rounded border border-border bg-background px-2 text-xs "
+               "inline-flex h-7 items-center gap-1 rounded-none border border-border bg-background px-2 text-xs "
                "font-medium text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50",
                ui::icon("size-3.5", ui::icons::FolderOpen), ui::txt("", "Reveal"))
             ->data("slot", "attachment-reveal")
@@ -3971,10 +3974,10 @@ inline ui::Node* editor_attachment_block(const EditorAttachmentBlockProps& p) {
   card_kids[2] = actions;
   const Str card_cls =
       p.selected
-          ? Str("flex items-center gap-3 rounded-lg border border-primary bg-card px-3.5 py-2.5 text-card-foreground "
-                "ring-2 ring-primary/30 shadow-xs select-none")
-          : Str("flex items-center gap-3 rounded-lg border border-border bg-card px-3.5 py-2.5 text-card-foreground "
-                "shadow-xs hover:bg-accent/40 select-none");
+          ? Str("flex items-center gap-3 rounded-none border border-primary bg-card px-3.5 py-2.5 text-card-foreground "
+                "ring-2 ring-primary/30 select-none")
+          : Str("flex items-center gap-3 rounded-none border border-border bg-card px-3.5 py-2.5 text-card-foreground "
+                "hover:bg-accent/40 select-none");
   ui::Node* card = ui::div(card_cls, Slice<ui::Node*>(card_kids, 3))
                        ->data("slot", "attachment-card")
                        ->data("missing", missing_local ? Str("true") : Str("false"));
@@ -3986,13 +3989,14 @@ inline ui::Node* editor_attachment_block(const EditorAttachmentBlockProps& p) {
 // its drawn marks, shown after the children.
 inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
                                   const model::Node* block, i32 pos, u32 marks, bool nested, u8 parent_flags,
-                                  u8 list_depth) {
+                                  u8 list_depth, u8 ordered_depth) {
   EditorShown* shown = &c->slots[slot].shown;  // children render later: no slot is added meanwhile
   editor_child_keys(c, shown, block);
   const EditorPreedit& pe = c->preedit;
   const Str type_name = block->type->name;
   const bool is_callout = type_name == "callout";
   const bool is_toggle = type_name == "toggle";
+  const bool is_blockquote = type_name == "blockquote";
   const bool is_bullet = type_name == "bullet_list";
   const bool is_ordered = type_name == "ordered_list";
   const bool is_task_list = type_name == "task_list";
@@ -4005,6 +4009,7 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
   const bool toggle_open = !is_toggle || block->attr("open").truthy();
   const bool task_checked = is_task_item && block->attr("checked").truthy();
   const u8 next_depth = is_bullet ? (u8)min<u32>((u32)list_depth + 1u, 2u) : list_depth;
+  const u8 next_ol_depth = is_ordered ? (u8)min<u32>((u32)ordered_depth + 1u, 2u) : ordered_depth;
 
   Array<i32> table_widths;
   bool table_all_widths = false;
@@ -4026,6 +4031,8 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
     const bool shows = at >= 0 && pe.active && pe.from > at && pe.from < at + child->node_size();
     const u64 key = shown->keys[(u32)index];
     u8 cf = is_callout ? kChildInCallout : 0;
+    if (is_toggle && index > 0) cf |= kChildInToggle;
+    if (is_blockquote) cf |= kChildInBlockquote;
     if (task_checked && child->is_textblock()) cf |= kChildTaskChecked;
     if (index > 0 && (is_bullet || is_ordered || is_list_item || is_table_header || is_table_cell))
       cf |= kChildListFollow;
@@ -4040,7 +4047,8 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
                                  .key = key,
                                  .parent = slot,
                                  .flags = cf,
-                                 .list_depth = next_depth};
+                                 .list_depth = next_depth,
+                                 .ordered_depth = next_ol_depth};
     kids[k++] = ui::component(editor_block_child, props)->key(key);
   });
   const bool editable = c->view.editable;
@@ -4074,14 +4082,17 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
       table_el =
           ui::el(ui::Tag::Table, "w-full border-collapse text-sm", Slice<ui::Node*>(table_parts, tp))->data("slot", "table");
     }
-    ui::Node* scroll_el = ui::div("min-w-0 flex-1 overflow-x-auto scrollbar-thin", table_el)
-                              ->data("slot", "table-scroll")
-                              ->on(ui::EventType::Scroll, [core](ui::Event&) {
-                                if (EditorCore* ec = core.ptr(); ec && ec->on_scroll) {
-                                  Fn<void()> fn = ec->on_scroll;
-                                  fn();
-                                }
-                              });
+    ui::Node* scroll_el =
+        ui::div("min-w-0 flex-1 overflow-x-auto scrollbar-thin scrollbar-thumb-foreground/12 "
+                "scrollbar-hover:scrollbar-thumb-foreground/25",
+                table_el)
+            ->data("slot", "table-scroll")
+            ->on(ui::EventType::Scroll, [core](ui::Event&) {
+              if (EditorCore* ec = core.ptr(); ec && ec->on_scroll) {
+                Fn<void()> fn = ec->on_scroll;
+                fn();
+              }
+            });
     const bool controls_enabled = editable && !c->view.composing && !c->modal_open;
     ui::Node* main_row = nullptr;
     if (editable) {
@@ -4145,14 +4156,14 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
     }
     wrap_kids[wk++] = menu_node;
     (void)editor_mark_kids(core, c, slot, block, marks, wrap_kids, &wk);
-    const Str wrap_cls = nested ? Str("group/table relative isolate my-3 flex w-full flex-col")
+    const Str wrap_cls = nested ? Str("group/table relative isolate my-2 flex w-full flex-col")
                                 : Str("group/table relative isolate flex w-full flex-col");
     return ui::div(wrap_cls, Slice<ui::Node*>(wrap_kids, wk))->data("slot", "table-wrapper");
   }
   if (is_table_row) {
     const bool marked = editor_mark_kids(core, c, slot, block, marks, kids, &k);
-    const Str cls = marked ? Str("relative isolate border-b border-border transition-colors hover:bg-accent/50")
-                           : Str("border-b border-border transition-colors hover:bg-accent/50");
+    const Str cls = marked ? Str("relative isolate border-b border-border")
+                           : Str("border-b border-border");
     return ui::el(ui::Tag::Tr, cls, Slice<ui::Node*>(kids, k))->data("slot", "table-row");
   }
   if (is_table_header || is_table_cell) {
@@ -4204,28 +4215,30 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
     if (is_table_header) {
       if (cell_selected) {
         cls = fixed_widths
-                  ? Str("relative isolate h-9 min-w-[48px] px-3 py-2 text-left align-top text-xs font-semibold "
-                        "text-muted-foreground ring-1 ring-inset ring-ring/50")
-                  : Str("relative isolate h-9 min-w-[88px] px-3 py-2 text-left align-top text-xs font-semibold "
-                        "text-muted-foreground ring-1 ring-inset ring-ring/50");
+                  ? Str("relative isolate min-w-[48px] px-4 py-2.5 text-left align-top text-sm font-semibold "
+                        "text-foreground border-b-2 border-border ring-1 ring-inset ring-ring/50")
+                  : Str("relative isolate min-w-[88px] px-4 py-2.5 text-left align-top text-sm font-semibold "
+                        "text-foreground border-b-2 border-border ring-1 ring-inset ring-ring/50");
       } else {
         cls = fixed_widths
-                  ? Str("relative isolate h-9 min-w-[48px] px-3 py-2 text-left align-top text-xs font-semibold "
-                        "text-muted-foreground")
-                  : Str("relative isolate h-9 min-w-[88px] px-3 py-2 text-left align-top text-xs font-semibold "
-                        "text-muted-foreground");
+                  ? Str("relative isolate min-w-[48px] px-4 py-2.5 text-left align-top text-sm font-semibold "
+                        "text-foreground border-b-2 border-border")
+                  : Str("relative isolate min-w-[88px] px-4 py-2.5 text-left align-top text-sm font-semibold "
+                        "text-foreground border-b-2 border-border");
       }
     } else {
       if (cell_selected) {
         cls = fixed_widths
-                  ? Str("relative isolate min-w-[48px] px-3 py-2 text-left align-top text-sm text-foreground "
-                        "ring-1 ring-inset ring-ring/50")
-                  : Str("relative isolate min-w-[88px] px-3 py-2 text-left align-top text-sm text-foreground "
-                        "ring-1 ring-inset ring-ring/50");
+                  ? Str("relative isolate min-w-[48px] px-4 py-2.5 text-left align-top text-sm text-foreground "
+                        "border-b border-border ring-1 ring-inset ring-ring/50")
+                  : Str("relative isolate min-w-[88px] px-4 py-2.5 text-left align-top text-sm text-foreground "
+                        "border-b border-border ring-1 ring-inset ring-ring/50");
       } else {
         cls = fixed_widths
-                  ? Str("relative isolate min-w-[48px] px-3 py-2 text-left align-top text-sm text-foreground")
-                  : Str("relative isolate min-w-[88px] px-3 py-2 text-left align-top text-sm text-foreground");
+                  ? Str("relative isolate min-w-[48px] px-4 py-2.5 text-left align-top text-sm text-foreground "
+                        "border-b border-border")
+                  : Str("relative isolate min-w-[88px] px-4 py-2.5 text-left align-top text-sm text-foreground "
+                        "border-b border-border");
       }
     }
     ui::Node* cell_el = ui::el(is_table_header ? ui::Tag::Th : ui::Tag::Td, cls, Slice<ui::Node*>(kids, k))
@@ -4241,16 +4254,16 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
     Str cb_cls;
     if (editable) {
       cb_cls = task_checked
-                   ? Str("mt-[3px] flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-none "
+                   ? Str("mt-[6px] flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-[2px] "
                          "border border-primary bg-primary text-primary-foreground")
-                   : Str("mt-[3px] flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-none "
-                         "border border-input bg-background hover:border-primary/60");
+                   : Str("mt-[6px] flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-[2px] "
+                         "border border-muted-foreground bg-background hover:border-foreground");
     } else {
       cb_cls = task_checked
-                   ? Str("mt-[3px] flex size-4 shrink-0 cursor-default items-center justify-center rounded-none "
+                   ? Str("mt-[6px] flex size-4 shrink-0 cursor-default items-center justify-center rounded-[2px] "
                          "border border-primary/60 bg-primary/60 text-primary-foreground opacity-70")
-                   : Str("mt-[3px] flex size-4 shrink-0 cursor-default items-center justify-center rounded-none "
-                         "border border-input bg-muted/40 opacity-70");
+                   : Str("mt-[6px] flex size-4 shrink-0 cursor-default items-center justify-center rounded-[2px] "
+                         "border border-muted-foreground/60 bg-muted/40 opacity-70");
     }
     ui::Node* checkbox = ui::el(ui::Tag::Button, cb_cls,
                                 task_checked ? ui::icon("size-3", ui::icons::Check) : nullptr)
@@ -4287,9 +4300,9 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
   if (is_toggle) {
     ui::Node* chevron =
         ui::el(ui::Tag::Button,
-               editable ? Str("mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
-                              "text-muted-foreground hover:bg-muted hover:text-foreground")
-                        : Str("mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none "
+               editable ? Str("flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
+                              "text-muted-foreground hover:text-foreground")
+                        : Str("flex size-5 shrink-0 cursor-default items-center justify-center rounded-none "
                               "text-muted-foreground/50"),
                ui::icon("size-4", toggle_open ? ui::icons::ChevronDown : ui::icons::ChevronRight))
             ->tab_index(-1)
@@ -4308,21 +4321,27 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
               if (EditorCore* ec = core.ptr()) editor_toggle_open(ec, slot);
             });
     ui::Node* summary_wrap = ui::div("min-w-0 flex-1", k > 0 ? kids[0] : nullptr);
-    ui::Node* header = ui::div("flex items-start gap-1.5", chevron, summary_wrap)->data("slot", "toggle-header");
+    ui::Node* header =
+        ui::div("flex w-full items-center gap-2 bg-muted/40 hover:bg-muted/70 px-4 py-3 text-sm font-semibold "
+                "text-foreground transition-colors",
+                chevron, summary_wrap)
+            ->data("slot", "toggle-header");
     ui::Node** t_kids = ui::alloc<ui::Node*>(2 + marks);
     u32 tk = 0;
     t_kids[tk++] = header;
     if (toggle_open && k > 1) {
-      t_kids[tk++] = ui::div("mt-1 ml-2.5 flex flex-col gap-1 border-l border-border/60 pl-4 text-foreground/90",
+      t_kids[tk++] = ui::div("flex flex-col gap-1.5 px-4 pt-2 pb-4 text-sm text-foreground",
                              Slice<ui::Node*>(kids + 1, k - 1))
                          ->data("slot", "toggle-body");
     }
     const bool marked = editor_mark_kids(core, c, slot, block, marks, t_kids, &tk);
     Str cls;
     if (nested) {
-      cls = marked ? Str("relative isolate my-1.5 min-h-6") : Str("my-1.5 min-h-6");
+      cls = marked ? Str("relative isolate my-1.5 min-h-6 overflow-hidden rounded-none border border-border")
+                   : Str("my-1.5 min-h-6 overflow-hidden rounded-none border border-border");
     } else {
-      cls = marked ? Str("relative isolate min-h-6") : Str("min-h-6");
+      cls = marked ? Str("relative isolate min-h-6 overflow-hidden rounded-none border border-border")
+                   : Str("min-h-6 overflow-hidden rounded-none border border-border");
     }
     return ui::div(cls, Slice<ui::Node*>(t_kids, tk))
         ->data("slot", "toggle")
@@ -4330,30 +4349,41 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
   }
   if (is_callout) {
     const EditorCalloutLook look = editor_callout_look(block);
+    const Str base_cls = ui::components::callout_classes(look.lib_variant);
+    const Str icon_cls = ui::components::callout_icon_classes(look.lib_variant);
     const Str custom_icon = block->attr("icon").str();
-    ui::Node* glyph = custom_icon.len() ? ui::txt("text-sm leading-none", ui::str(custom_icon))
-                                        : ui::icon("size-5", look.icon);
-    ui::Node* switcher = ui::el(ui::Tag::Button, editable ? look.icon_cls : look.icon_ro_cls, glyph)
-                             ->tab_index(-1)
-                             ->disabled(!editable)
-                             ->data("slot", "callout-variant")
-                             ->aria("label", "Switch callout variant")
-                             ->aria("disabled", editable ? Str("false") : Str("true"))
-                             ->on(ui::EventType::PointerDown,
-                                  [](ui::Event& e) {
-                                    e.stop_propagation();
-                                    e.prevent_default();
-                                  })
-                             ->on_click([core, slot](ui::Event& e) {
-                               e.stop_propagation();
-                               if (EditorCore* ec = core.ptr()) editor_cycle_callout(ec, slot);
-                             });
+    ui::Node* glyph = custom_icon.len()
+                          ? ui::txt("text-sm leading-none", ui::str(custom_icon))
+                          : ui::icon(ui::fmt("%.*s mt-0", (int)icon_cls.len(), icon_cls.ptr),
+                                     ui::components::callout_default_icon(look.lib_variant));
+    ui::Node* switcher =
+        ui::el(ui::Tag::Button,
+               editable ? Str("mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
+                              "bg-transparent outline-none focus-visible:ring-1 focus-visible:ring-ring")
+                        : Str("mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none "
+                              "bg-transparent opacity-80"),
+               glyph)
+            ->tab_index(-1)
+            ->disabled(!editable)
+            ->data("slot", "callout-variant")
+            ->aria("label", "Switch callout variant")
+            ->aria("disabled", editable ? Str("false") : Str("true"))
+            ->on(ui::EventType::PointerDown,
+                 [](ui::Event& e) {
+                   e.stop_propagation();
+                   e.prevent_default();
+                 })
+            ->on_click([core, slot](ui::Event& e) {
+              e.stop_propagation();
+              if (EditorCore* ec = core.ptr()) editor_cycle_callout(ec, slot);
+            });
     ui::Node* unwrap =
         ui::el(ui::Tag::Button,
                editable ? Str("mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-none "
-                              "text-muted-foreground/60 hover:bg-muted hover:text-foreground")
+                              "text-muted-foreground/60 opacity-0 transition-opacity group-hover/callout:opacity-100 "
+                              "focus-visible:opacity-100 hover:bg-muted hover:text-foreground")
                         : Str("mt-0.5 flex size-5 shrink-0 cursor-default items-center justify-center rounded-none "
-                              "text-muted-foreground/30"),
+                              "text-muted-foreground/30 opacity-0"),
                ui::icon("size-3.5", ui::icons::X))
             ->tab_index(-1)
             ->disabled(!editable)
@@ -4369,20 +4399,16 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
               e.stop_propagation();
               if (EditorCore* ec = core.ptr()) editor_unwrap_callout(ec, slot);
             });
-    ui::Node* accent = ui::div(look.accent_cls)->data("slot", "callout-accent")->aria("hidden", "true");
-    ui::Node* body = ui::div("min-w-0 flex-1 flex flex-col gap-1", Slice<ui::Node*>(kids, k))->data("slot", "callout-body");
-    ui::Node** card_kids = ui::alloc<ui::Node*>(4 + marks);
+    ui::Node* body = ui::div("min-w-0 flex-1 flex flex-col gap-1.5 text-muted-foreground", Slice<ui::Node*>(kids, k))
+                         ->data("slot", "callout-body");
+    ui::Node** card_kids = ui::alloc<ui::Node*>(3 + marks);
     u32 ck = 0;
-    card_kids[ck++] = accent;
     card_kids[ck++] = switcher;
     card_kids[ck++] = body;
     card_kids[ck++] = unwrap;
     editor_mark_kids(core, c, slot, block, marks, card_kids, &ck);
-    const Str cls = nested
-                        ? Str("relative isolate my-3 flex w-full items-start gap-3 rounded-none border border-dashed "
-                              "border-border bg-card p-4 text-sm text-muted-foreground shadow-sm")
-                        : Str("relative isolate flex w-full items-start gap-3 rounded-none border border-dashed "
-                              "border-border bg-card p-4 text-sm text-muted-foreground shadow-sm");
+    const Str cls = nested ? ui::fmt("group/callout relative isolate my-1.5 %.*s", (int)base_cls.len(), base_cls.ptr)
+                           : ui::fmt("group/callout relative isolate %.*s", (int)base_cls.len(), base_cls.ptr);
     return ui::el(ui::Tag::Aside, cls, Slice<ui::Node*>(card_kids, ck))
         ->role("note")
         ->data("slot", "callout")
@@ -4398,6 +4424,8 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
         ->data("depth", kDepths[d]);
   }
   if (is_ordered) {
+    static constexpr Str kDepths[] = {"0", "1", "2"};
+    const u8 od = min<u8>(ordered_depth, 2);
     const i32 start = block->attr("start").int_or(1);
     const i64 max_num = max<i64>((i64)start + (i64)block->child_count() - 1, (i64)start);
     const u8 tier = (max_num >= 1000 || start <= -100) ? 3
@@ -4405,22 +4433,23 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
                     : (max_num >= 10 || start < 0)     ? 1
                                                        : 0;
     ui::Node* ol =
-        ui::el(ui::Tag::Ol, editor_ordered_list_classes(tier, nested, follow, marked), Slice<ui::Node*>(kids, k))
-            ->data("slot", "ordered-list");
+        ui::el(ui::Tag::Ol, editor_ordered_list_classes(tier, od, nested, follow, marked), Slice<ui::Node*>(kids, k))
+            ->data("slot", "ordered-list")
+            ->data("depth", kDepths[od]);
     if (start != 1) ol->attr("start", ui::fmt("%d", start));
     return ol;
   }
   if (is_task_list) {
     Str cls;
     if (!nested) {
-      cls = marked ? Str("relative isolate py-2 flex flex-col gap-1.5 list-none text-sm leading-relaxed text-foreground/90")
-                   : Str("py-2 flex flex-col gap-1.5 list-none text-sm leading-relaxed text-foreground/90");
+      cls = marked ? Str("relative isolate flex flex-col gap-1.5 list-none text-base leading-7 text-foreground")
+                   : Str("flex flex-col gap-1.5 list-none text-base leading-7 text-foreground");
     } else if (follow) {
-      cls = marked ? Str("relative isolate mt-1.5 flex flex-col gap-1.5 list-none text-sm leading-relaxed")
-                   : Str("mt-1.5 flex flex-col gap-1.5 list-none text-sm leading-relaxed");
+      cls = marked ? Str("relative isolate mt-1.5 flex flex-col gap-1.5 list-none text-base leading-7")
+                   : Str("mt-1.5 flex flex-col gap-1.5 list-none text-base leading-7");
     } else {
-      cls = marked ? Str("relative isolate flex flex-col gap-1.5 list-none text-sm leading-relaxed")
-                   : Str("flex flex-col gap-1.5 list-none text-sm leading-relaxed");
+      cls = marked ? Str("relative isolate flex flex-col gap-1.5 list-none text-base leading-7")
+                   : Str("flex flex-col gap-1.5 list-none text-base leading-7");
     }
     return ui::el(ui::Tag::Ul, cls, Slice<ui::Node*>(kids, k))->data("slot", "task-list");
   }
@@ -4433,26 +4462,30 @@ inline ui::Node* editor_container(ui::Ref<EditorCore> core, EditorCore* c, u32 s
     }
     return ui::el(ui::Tag::Li, cls, Slice<ui::Node*>(kids, k))->data("slot", "list-item");
   }
-  if (type_name == "blockquote") {
+  if (is_blockquote) {
     Str cls;
     if (nested) {
-      cls = marked ? Str("relative isolate my-4 min-h-6 border-l-2 border-border pl-4 text-muted-foreground")
-                   : Str("my-4 min-h-6 border-l-2 border-border pl-4 text-muted-foreground");
+      cls = marked ? Str("relative isolate my-2 flex min-h-6 flex-col gap-1.5 rounded-r-[4px] border-l-[3px] "
+                         "border-primary bg-muted py-2 px-4 text-muted-foreground")
+                   : Str("my-2 flex min-h-6 flex-col gap-1.5 rounded-r-[4px] border-l-[3px] border-primary bg-muted "
+                         "py-2 px-4 text-muted-foreground");
     } else {
-      cls = marked ? Str("relative isolate min-h-6 border-l-2 border-border pl-4 text-muted-foreground")
-                   : Str("min-h-6 border-l-2 border-border pl-4 text-muted-foreground");
+      cls = marked ? Str("relative isolate flex min-h-6 flex-col gap-1.5 rounded-r-[4px] border-l-[3px] "
+                         "border-primary bg-muted py-2 px-4 text-muted-foreground")
+                   : Str("flex min-h-6 flex-col gap-1.5 rounded-r-[4px] border-l-[3px] border-primary bg-muted "
+                         "py-2 px-4 text-muted-foreground");
     }
     return ui::el(ui::Tag::Blockquote, cls, Slice<ui::Node*>(kids, k))->data("slot", "blockquote");
   }
-  return ui::div(marked ? Str("relative isolate min-h-6 pl-4 text-foreground/90")
-                        : Str("min-h-6 pl-4 text-foreground/90"),
+  return ui::div(marked ? Str("relative isolate min-h-6 pl-4 text-foreground")
+                        : Str("min-h-6 pl-4 text-foreground"),
                  Slice<ui::Node*>(kids, k));
 }
 
 // Builds block (a top-level block or a nested one) and records it in its owner's slot.
 inline ui::Node* editor_block_body(ui::Ref<EditorCore> core, EditorCore* c, u32 slot,
                                    const model::Node* block, i32 pos, bool nested = false, u8 child_flags = 0,
-                                   u8 list_depth = 0) {
+                                   u8 list_depth = 0, u8 ordered_depth = 0) {
   ++c->stats.blocks_rendered;
   if (const ui::Document* d = ui::document()) c->slots[slot].rendered_frame = d->frame;
   c->slots[slot].rendered_change = c->changes;
@@ -4474,13 +4507,13 @@ inline ui::Node* editor_block_body(ui::Ref<EditorCore> core, EditorCore* c, u32 
       const bool marked = editor_mark_kids(core, c, slot, block, marks, kids, &k);
       Str cls;
       if (nested) {
-        cls = framed ? Str("relative isolate my-4 flex items-center bg-(--iw-sel) py-2")
-              : marked ? Str("relative isolate my-4 flex items-center py-2")
-                       : Str("my-4 flex items-center py-2");
+        cls = framed ? Str("relative isolate my-2.5 flex items-center bg-(--iw-sel) py-1.5")
+              : marked ? Str("relative isolate my-2.5 flex items-center py-1.5")
+                       : Str("my-2.5 flex items-center py-1.5");
       } else {
-        cls = framed ? Str("relative isolate flex items-center bg-(--iw-sel) py-2")
-              : marked ? Str("relative isolate flex items-center py-2")
-                       : Str("flex items-center py-2");
+        cls = framed ? Str("relative isolate flex items-center bg-(--iw-sel) py-1.5")
+              : marked ? Str("relative isolate flex items-center py-1.5")
+                       : Str("flex items-center py-1.5");
       }
       n = ui::div(cls, Slice<ui::Node*>(kids, k))->role("separator")->data("slot", "horizontal-rule");
       if (framed) n->data("selected", "true");
@@ -4499,7 +4532,7 @@ inline ui::Node* editor_block_body(ui::Ref<EditorCore> core, EditorCore* c, u32 
       };
       kids[k++] = ui::component(editor_image_block, ip);
       const bool marked = editor_mark_kids(core, c, slot, block, marks, kids, &k);
-      const Str cls = nested ? (marked ? Str("relative isolate my-3") : Str("my-3"))
+      const Str cls = nested ? (marked ? Str("relative isolate my-2") : Str("my-2"))
                              : (marked ? Str("relative isolate") : Str());
       n = ui::div(cls, Slice<ui::Node*>(kids, k));
     } else if (block->type->name == "attachment") {
@@ -4514,7 +4547,7 @@ inline ui::Node* editor_block_body(ui::Ref<EditorCore> core, EditorCore* c, u32 
       };
       kids[k++] = ui::component(editor_attachment_block, ap);
       const bool marked = editor_mark_kids(core, c, slot, block, marks, kids, &k);
-      const Str cls = nested ? (marked ? Str("relative isolate my-2") : Str("my-2"))
+      const Str cls = nested ? (marked ? Str("relative isolate my-1.5") : Str("my-1.5"))
                              : (marked ? Str("relative isolate") : Str());
       n = ui::div(cls, Slice<ui::Node*>(kids, k));
     } else {
@@ -4525,7 +4558,7 @@ inline ui::Node* editor_block_body(ui::Ref<EditorCore> core, EditorCore* c, u32 
     c->slots[slot].shown.keys.clear();
   } else {
     editor_set_has_code(c, slot, false);
-    n = editor_container(core, c, slot, block, pos, marks, nested, child_flags, list_depth);
+    n = editor_container(core, c, slot, block, pos, marks, nested, child_flags, list_depth, ordered_depth);
   }
   // A range covering the whole block draws its chips (its own, or its descendants') in the
   // selection's color, as covered chips (editor_chip). Under a plugin's color (editor_hooks.h) they
@@ -4562,7 +4595,7 @@ inline ui::Node* editor_block_child(const EditorChildProps& p) {
   if (!c || !p.node) return ui::div("min-h-6");
   EditorViewScope scope(c);
   const u32 slot = editor_register(c, key, p.parent, kEditorNoRow, tick, element, text_element);
-  return editor_block_body(core, c, slot, p.node, p.pos, true, p.flags, p.list_depth)->ref(element);
+  return editor_block_body(core, c, slot, p.node, p.pos, true, p.flags, p.list_depth, p.ordered_depth)->ref(element);
 }
 
 struct EditorRowProps {
@@ -4602,7 +4635,7 @@ inline ui::Node* editor_block_row(const EditorRowProps& p) {
   const model::Node* block = st->doc->child((i32)index);
   const i32 pos = c->preedit.active && c->preedit.key == key ? st->doc->content().offset_at((i32)index) : -1;
   ui::Node* body = editor_block_body(core, c, slot, block, pos, false)->ref(element);
-  const Str spacing = editor_row_spacing(block);
+  const Str spacing = editor_row_spacing(block, index == 0);
   return spacing.empty() ? body : ui::div(spacing, body);
 }
 
@@ -4838,7 +4871,8 @@ inline ui::Node* editor_view_component(const EditorViewComponentProps& p) {
         const u64 key = c && i < c->keys.len ? c->keys[i] : (1ull << 63) | i;
         return ui::component(editor_block_row, EditorRowProps{.core = core, .key = key, .index = i});
       },
-      0, "h-full", p.on_scroll);
+      0, "h-full scrollbar-thin scrollbar-thumb-foreground/12 scrollbar-hover:scrollbar-thumb-foreground/25",
+      p.on_scroll);
   const EditorPlacerProps placer{.core = core, .caret_width = p.caret_width, .reserved = 0};
   // The selection's color (--iw-sel) is the theme's while the view has the focus, muted otherwise:
   // a focus change restyles the selection and renders no block. Chips read --iw-chip and
