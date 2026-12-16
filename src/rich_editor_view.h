@@ -2286,18 +2286,22 @@ inline void editor_palette_watch(u32 uses) {
   (void)ui::use_context(g_editor_palette.uses != uses ? kEditorPaletteRows : kEditorNoPaletteRows);
 }
 
-// Sets a mark's fields in run: strong SemiBold (600), em in the true italic face (with synthetic
-// oblique fallback), code in mono weight 500 primary-text, sub and superscript off the baseline,
-// underline as a line, strike in muted-foreground, link in primary-text weight 500 underlined at
-// rest, and highlight recognized as view-styled (painted via background fill rects behind text).
-inline bool editor_mark_style(const model::MarkType* type, text::ColorRun* run, u32* ink) {
+// Sets a mark's fields in run: strong SemiBold (600) unless the textblock is already at least 600
+// (so H1/H2 stay 700 and H3-H6/th/toggle_summary stay 600), em in the true italic face (with
+// synthetic oblique fallback), code in mono primary-text (weight 500 in 400 body, inheriting
+// higher heading/header weights), sub and superscript off the baseline, underline as a line,
+// strike in muted-foreground, link in primary-text underlined at rest (weight 500 in 400 body,
+// inheriting higher heading/header weights), and highlight recognized as view-styled (painted via
+// background fill rects behind text).
+inline bool editor_mark_style(const model::MarkType* type, text::ColorRun* run, u32* ink, u16 base_weight = 400) {
   const Str name = type->name;
   if (type->code || name == "code") {
     run->family = text::RunFamily::Mono;
-    if (!run->weight) run->weight = 500;
+    if (!run->weight && base_weight < 500) run->weight = 500;
     *ink = min(*ink, kEditorInkCode);
-  } else if (name == "strong") run->weight = 600;
-  else if (name == "em") run->italic = 1;
+  } else if (name == "strong") {
+    if (base_weight < 600) run->weight = 600;
+  } else if (name == "em") run->italic = 1;
   else if (name == "underline") run->underline = 1;
   else if (name == "strike") {
     run->strike = 1;
@@ -2306,7 +2310,7 @@ inline bool editor_mark_style(const model::MarkType* type, text::ColorRun* run, 
   else if (name == "superscript") run->position = text::RunPosition::Super;
   else if (name == "link") {
     run->underline = 1;
-    if (!run->weight) run->weight = 500;
+    if (!run->weight && base_weight < 500) run->weight = 500;
     *ink = min(*ink, kEditorInkLink);
   } else if (name == "highlight") return true;
   else return false;
@@ -2352,14 +2356,16 @@ inline void editor_push_run(EditorCore* c, const text::ColorRun& run) {
 
 // One run for a text node, whatever its marks: a highlight's or a link's color joins the fields of
 // the other marks there, so the runs never overlap. Text without marks appends its bytes and no run.
-inline void editor_append(EditorCore* c, Str text, const model::MarkSet* marks, bool hover_link = false) {
+inline void editor_append(EditorCore* c, Str text, const model::MarkSet* marks, bool hover_link = false,
+                          u16 base_weight = 400) {
   const u32 from = (u32)c->seg_text.len();
   c->seg_text.append(text);
   if (!model::set_count(marks)) return;
   text::ColorRun run = {.from = from, .to = (u32)c->seg_text.len()};
   u32 ink = kEditorNoInk;
   bool styled = false;
-  for (u32 i = 0; i < model::set_count(marks); ++i) styled |= editor_mark_style((*marks)[i]->type, &run, &ink);
+  for (u32 i = 0; i < model::set_count(marks); ++i)
+    styled |= editor_mark_style((*marks)[i]->type, &run, &ink, base_weight);
   if (hover_link) {
     run.underline = 1;
     styled = true;
@@ -2389,12 +2395,12 @@ inline model::MarkSetRef editor_preedit_marks(const EditorCore* c) {
 
 // The preedit with the fields its marks set (editor_preedit_marks), in the preedit's color in place
 // of a link's or a highlight's: a composition inside a link reads "ink 2 underline".
-inline void editor_append_preedit(EditorCore* c, const model::MarkSet* marks) {
+inline void editor_append_preedit(EditorCore* c, const model::MarkSet* marks, u16 base_weight = 400) {
   const u32 from = (u32)c->seg_text.len();
   c->seg_text.append(c->preedit.text.str());
   text::ColorRun run = {.from = from, .to = (u32)c->seg_text.len()};
   u32 ink = kEditorNoInk;
-  for (u32 i = 0; i < model::set_count(marks); ++i) editor_mark_style((*marks)[i]->type, &run, &ink);
+  for (u32 i = 0; i < model::set_count(marks); ++i) editor_mark_style((*marks)[i]->type, &run, &ink, base_weight);
   const EditorPalette& pal = editor_palette();
   run.light = pal.light[kEditorInkPreedit];
   run.dark = pal.dark[kEditorInkPreedit];
@@ -2503,14 +2509,15 @@ inline void editor_decorate(EditorCore* c, u32 slot, const model::Node* block) {
 // the element's (text/color_run.h): em over plain text sets only oblique. Each hook's runs are read
 // from its next one on, as pieces come in order; runs out of order or empty are skipped and runs
 // past the piece cut to it, so nothing a hook gives reads outside the segment.
-inline void editor_append_decorated(EditorCore* c, Str text, const model::MarkSet* marks, u32 at, bool hover_link) {
+inline void editor_append_decorated(EditorCore* c, Str text, const model::MarkSet* marks, u32 at, bool hover_link,
+                                    u16 base_weight = 400) {
   const u32 seg = (u32)c->seg_text.len();
   c->seg_text.append(text);
   const u32 len = (u32)text.len();
   if (!len) return;
   text::ColorRun base = {};
   u32 ink = kEditorNoInk;
-  for (u32 i = 0; i < model::set_count(marks); ++i) editor_mark_style((*marks)[i]->type, &base, &ink);
+  for (u32 i = 0; i < model::set_count(marks); ++i) editor_mark_style((*marks)[i]->type, &base, &ink, base_weight);
   if (hover_link) base.underline = 1;
   if (ink != kEditorNoInk) {
     const EditorPalette& pal = editor_palette();
@@ -2552,10 +2559,10 @@ inline void editor_append_decorated(EditorCore* c, Str text, const model::MarkSe
 
 // A piece of a textblock's text at content offset at: through the hooks while they style the
 // textblock being rendered or marks.
-inline void editor_append_at(EditorCore* c, Str text, const model::MarkSet* marks, u32 at) {
+inline void editor_append_at(EditorCore* c, Str text, const model::MarkSet* marks, u32 at, u16 base_weight = 400) {
   const bool hover_link = editor_hover_link_hit(c, marks, at, (u32)text.len());
-  if (c->deco_runs || c->deco_styles) editor_append_decorated(c, text, marks, at, hover_link);
-  else editor_append(c, text, marks, hover_link);
+  if (c->deco_runs || c->deco_styles) editor_append_decorated(c, text, marks, at, hover_link, base_weight);
+  else editor_append(c, text, marks, hover_link, base_weight);
 }
 
 inline ui::Node* editor_flush(EditorCore* c, bool pre = false) {
@@ -2603,24 +2610,25 @@ inline ui::Node* editor_chip(EditorCore* c, const model::Node* node, bool framed
   const bool is_mention = node->type->name == "mention";
   const bool is_page_link = node->type->name == "page_link";
   static const Str mention_classes[] = {
-      "inline-block rounded-full bg-primary/15 px-1.5 py-0.5 text-primary-text font-medium ring-1 ring-(--iw-chip-ring)",
+      "inline-block rounded-full bg-(--iw-mention-bg) px-1.5 py-0.5 text-primary-text font-medium ring-1 "
+      "ring-(--iw-chip-ring)",
       "inline-block rounded-full bg-(--iw-sel) px-1.5 py-0.5 text-primary-text font-medium ring-1 ring-selection-foreground",
       "inline-block rounded-full bg-primary/15 px-1.5 py-0.5 text-primary-text font-medium ring-2 ring-inset ring-ring",
-      "inline-block max-w-full rounded-full bg-primary/15 px-1.5 py-0.5 text-primary-text font-medium whitespace-nowrap "
-      "ring-1 ring-(--iw-chip-ring)",
+      "inline-block max-w-full rounded-full bg-(--iw-mention-bg) px-1.5 py-0.5 text-primary-text font-medium "
+      "whitespace-nowrap ring-1 ring-(--iw-chip-ring)",
       "inline-block max-w-full rounded-full bg-(--iw-sel) px-1.5 py-0.5 text-primary-text font-medium whitespace-nowrap "
       "ring-1 ring-selection-foreground",
       "inline-block max-w-full rounded-full bg-primary/15 px-1.5 py-0.5 text-primary-text font-medium whitespace-nowrap "
       "ring-2 ring-inset ring-ring",
   };
   static const Str page_link_classes[] = {
-      "inline-block cursor-pointer rounded-[4px] bg-primary/10 hover:bg-primary/20 px-1.5 py-0.5 text-primary-text "
-      "font-medium hover:underline ring-1 ring-(--iw-chip-ring)",
+      "inline-block cursor-pointer rounded-[4px] bg-(--iw-page-link-bg) hover:bg-primary/20 px-1.5 py-0.5 "
+      "text-primary-text font-medium hover:underline ring-1 ring-(--iw-chip-ring)",
       "inline-block cursor-pointer rounded-[4px] bg-(--iw-sel) px-1.5 py-0.5 text-primary-text font-medium "
       "hover:underline ring-1 ring-selection-foreground",
       "inline-block cursor-pointer rounded-[4px] bg-primary/10 hover:bg-primary/20 px-1.5 py-0.5 text-primary-text "
       "font-medium hover:underline ring-2 ring-inset ring-ring",
-      "inline-block max-w-full cursor-pointer rounded-[4px] bg-primary/10 hover:bg-primary/20 px-1.5 py-0.5 "
+      "inline-block max-w-full cursor-pointer rounded-[4px] bg-(--iw-page-link-bg) hover:bg-primary/20 px-1.5 py-0.5 "
       "text-primary-text font-medium whitespace-nowrap hover:underline ring-1 ring-(--iw-chip-ring)",
       "inline-block max-w-full cursor-pointer rounded-[4px] bg-(--iw-sel) px-1.5 py-0.5 text-primary-text font-medium "
       "whitespace-nowrap hover:underline ring-1 ring-selection-foreground",
@@ -2918,11 +2926,24 @@ inline Str editor_textblock_classes(const model::Node* block, bool marked, bool 
                 : Str("min-h-6 text-base leading-7 text-foreground");
 }
 
+// Base font weight matching editor_textblock_classes: 700 for H1/H2, 600 for callout heading,
+// H3-H6, toggle_summary, and nested table header cells, and 400 otherwise.
+inline u16 editor_textblock_weight(const model::Node* block, bool nested, u8 child_flags = 0) {
+  if (block->type->code) return 400;
+  if (block->type->name == "heading") {
+    if (child_flags & kChildInCallout) return 600;
+    return block->attr("level").int_or(1) <= 2 ? 700 : 600;
+  }
+  if (block->type->name == "toggle_summary") return 600;
+  if (nested && (child_flags & kChildInTableHeader)) return 600;
+  return 400;
+}
+
 // A block that paints its own background, over the overlay that a range covering its container
 // whole paints under the container's content, so it gets a full mark of its own
 // (editor_place_opaque).
 inline bool editor_opaque(const model::Node* block) {
-  return block->type->code || block->type->name == "callout";
+  return block->type->code || block->type->name == "callout" || block->type->name == "blockquote";
 }
 
 // The placeholder textblock `block` shows (EditorPlaceholder), or none: only while it is empty
@@ -2945,7 +2966,7 @@ inline Str editor_placeholder_of(const EditorCore* c, const model::Node* block, 
 // The placeholder's classes: over the block's first line, where its text starts (inside a code
 // block's padding).
 inline Str editor_hint_classes(const model::Node* block) {
-  return block->type->code ? Str("pointer-events-none absolute top-3 right-4 left-4 truncate text-muted-foreground")
+  return block->type->code ? Str("pointer-events-none absolute top-3 start-0 end-4 truncate text-muted-foreground")
                            : Str("pointer-events-none absolute inset-x-0 top-0 truncate text-muted-foreground");
 }
 
@@ -2963,6 +2984,7 @@ inline ui::Node* editor_textblock(ui::Ref<EditorCore> core, EditorCore* c, u32 s
   const EditorMark* drawn = c->slots[slot].drawn.data;
   const Str hint = start < 0 ? editor_placeholder_of(c, block, drawn, marks) : Str();
   const bool is_code_block = block->type->code;
+  const u16 base_weight = editor_textblock_weight(block, nested, child_flags);
   bool has_code = false;
   bool has_hl = false;
   if (!is_code_block) {
@@ -3003,20 +3025,21 @@ inline ui::Node* editor_textblock(ui::Ref<EditorCore> core, EditorCore* c, u32 s
       const Str text = child->is_text() ? child->text() : Str("\n");
       if (!done && pe.from < end) {
         const i32 cut = pe.from - at;
-        editor_append_at(c, sub(text, 0, (usize)cut), child->marks, (u32)offset);
-        editor_append_preedit(c, pe.marks.get());
+        editor_append_at(c, sub(text, 0, (usize)cut), child->marks, (u32)offset, base_weight);
+        editor_append_preedit(c, pe.marks.get(), base_weight);
         done = true;
         const i32 rest = max(pe.to - at, cut);
-        if (pe.to < end) editor_append_at(c, sub(text, (usize)rest), child->marks, (u32)(offset + rest));
+        if (pe.to < end) editor_append_at(c, sub(text, (usize)rest), child->marks, (u32)(offset + rest), base_weight);
       } else if (done && start >= 0 && at < pe.to) {
-        if (pe.to < end) editor_append_at(c, sub(text, (usize)(pe.to - at)), child->marks, (u32)(offset + pe.to - at));
+        if (pe.to < end)
+          editor_append_at(c, sub(text, (usize)(pe.to - at)), child->marks, (u32)(offset + pe.to - at), base_weight);
       } else {
-        editor_append_at(c, text, child->marks, (u32)offset);
+        editor_append_at(c, text, child->marks, (u32)offset, base_weight);
       }
       return;
     }
     if (!done && pe.from <= at) {
-      editor_append_preedit(c, pe.marks.get());
+      editor_append_preedit(c, pe.marks.get(), base_weight);
       done = true;
     }
     if (is_code_block) code_lines += count_newlines(c->seg_text.str());
@@ -3030,7 +3053,7 @@ inline ui::Node* editor_textblock(ui::Ref<EditorCore> core, EditorCore* c, u32 s
       kids[k++] = editor_chip(c, child, frame != nullptr, cover != nullptr, look);
     }
   });
-  if (!done) editor_append_preedit(c, pe.marks.get());
+  if (!done) editor_append_preedit(c, pe.marks.get(), base_weight);
   if (is_code_block) code_lines += count_newlines(c->seg_text.str());
   kids[k++] = editor_flush(c, is_code_block);
   c->render_hover_from = -1;
@@ -3677,7 +3700,7 @@ inline ui::Node* editor_image_block(const EditorImageBlockProps& p) {
   } else {
     width_cls = "w-full max-w-[480px]";
   }
-  const Str ring_cls = p.selected ? Str("ring-2 ring-primary ring-offset-2 ring-offset-background rounded-md") : Str();
+  const Str ring_cls = p.selected ? Str("ring-2 ring-primary ring-offset-2 ring-offset-background rounded-none") : Str();
   ui::Node* frame = ui::div(ui::fmt("relative %.*s %.*s", (int)width_cls.len(), width_cls.ptr,
                                     (int)ring_cls.len(), ring_cls.ptr),
                             Slice<ui::Node*>(frame_kids, fkn))
@@ -3779,7 +3802,7 @@ inline ui::Node* editor_image_block(const EditorImageBlockProps& p) {
                       ui::div("text-[11px] font-medium text-muted-foreground", "Caption"), cap_in);
     rows[2] = ui::div("flex items-center justify-end gap-1.5 pt-0.5", cancel_btn, save_btn);
     col_kids[ckn++] =
-        ui::div("mt-2 w-full max-w-[420px] rounded-md border border-border bg-popover p-2.5 shadow-sm flex flex-col gap-2",
+        ui::div("mt-2 w-full max-w-[420px] rounded-none border border-border bg-popover p-2.5 shadow-sm flex flex-col gap-2",
                 Slice<ui::Node*>(rows, 3))
             ->data("slot", "image-meta-editor")
             ->on(ui::EventType::PointerDown, [](ui::Event& e) { e.stop_propagation(); });
@@ -4566,7 +4589,10 @@ inline ui::Node* editor_block_body(ui::Ref<EditorCore> core, EditorCore* c, u32 
   const EditorMark* drawn = c->slots[slot].drawn.data;
   for (u32 i = 0; i < marks; ++i) {
     if (drawn[i].kind != EditorMarkKind::full) continue;
-    n->var("--iw-chip", drawn[i].look ? Str("transparent") : Str("var(--iw-sel)"))
+    const Str fill = drawn[i].look ? Str("transparent") : Str("var(--iw-sel)");
+    n->var("--iw-chip", fill)
+        ->var("--iw-mention-bg", fill)
+        ->var("--iw-page-link-bg", fill)
         ->var("--iw-chip-ring", "var(--selection-foreground)");
     break;
   }
@@ -4882,6 +4908,8 @@ inline ui::Node* editor_view_component(const EditorViewComponentProps& p) {
                               "[--iw-chip:var(--accent)] [--iw-chip-ring:transparent]",
                               (int)p.classes.len(), p.classes.ptr);
   return ui::div(classes, ui::provide(kEditorPaletteRows, rows, list), ui::component(editor_placer, placer))
+      ->var("--iw-mention-bg", "color-mix(in srgb, var(--primary) 15%, transparent)")
+      ->var("--iw-page-link-bg", "color-mix(in srgb, var(--primary) 10%, transparent)")
       ->ref(root)
       ->tab_index(0)
       ->role("textbox")

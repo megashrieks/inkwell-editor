@@ -765,7 +765,7 @@ inline Node* SuggestMenu(const SuggestMenuProps& p) {
                                    ui::fmt("@%.*s", (int)item.detail.len(), item.detail.ptr))
                                ->attr("data-slot", "suggest-desc")
                          : nullptr;
-      row = ui::div("flex shrink-0 cursor-default items-center gap-2.5 rounded-sm px-3 py-2 text-sm select-none "
+      row = ui::div("flex shrink-0 cursor-default items-center gap-2.5 rounded-none px-3 py-2 text-sm select-none "
                     "hover:bg-primary/10 hover:text-primary-text "
                     "aria-selected:bg-primary/10 aria-selected:text-primary-text",
                     avatar,
@@ -804,7 +804,7 @@ inline Node* SuggestMenu(const SuggestMenuProps& p) {
   }
   const Str box_cls =
       kind == MenuKind::People
-          ? Str("absolute top-0 left-0 z-10 flex max-h-60 min-w-60 w-64 flex-col overflow-y-auto rounded-md border "
+          ? Str("absolute top-0 left-0 z-10 flex max-h-60 min-w-60 w-64 flex-col overflow-y-auto rounded-none border "
                 "border-border bg-popover p-1 text-popover-foreground shadow-lg scrollbar-thin "
                 "scrollbar-thumb-foreground/12 scrollbar-hover:scrollbar-thumb-foreground/25 "
                 "scrollbar-thumb-rounded-full")
@@ -1498,7 +1498,7 @@ inline Node* LinkPopover(const LinkPopoverProps& p) {
                                status_note)
                            ->test_id("editor-page-link-status")
                      : nullptr;
-    return ui::div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-md border border-border bg-popover px-1.5 "
+    return ui::div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-none border border-border bg-popover px-1.5 "
                    "py-1 text-popover-foreground shadow-lg",
                    ui::icon("size-3.5 shrink-0 text-muted-foreground",
                             st == PageLinkStatus::Missing ? icons::FilePlus : icons::FileText),
@@ -1572,7 +1572,7 @@ inline Node* LinkPopover(const LinkPopoverProps& p) {
                          ->aria("label", "Unlink")
                          ->test_id("editor-link-preview-unlink")
                          ->on_pointer_down([](Event& e) { e.prevent_default(); });
-  return ui::div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-md border border-border bg-popover px-1.5 "
+  return ui::div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-none border border-border bg-popover px-1.5 "
                  "py-1 text-popover-foreground shadow-lg",
                  ui::icon("size-3.5 shrink-0 text-muted-foreground", icons::Link),
                  ui::txt(url_ok ? Str("max-w-[260px] truncate text-xs text-foreground")
@@ -1676,6 +1676,17 @@ struct FloatingFormatBarProps {
   bool operator==(const FloatingFormatBarProps&) const = default;
 };
 
+inline f32 fmt_bar_place_y(Rect sel_r, f32 col_h, f32 bar_h) {
+  constexpr f32 kPad = 8.0f;
+  constexpr f32 kGap = 6.0f;
+  f32 y = sel_r.y0 - bar_h - kGap;
+  if (y < kPad) {
+    const f32 below = sel_r.y1 + kGap;
+    y = (col_h > 0.0f && below + bar_h > col_h - kPad) ? max(kPad, col_h - bar_h - kPad) : below;
+  }
+  return max(kPad, y);
+}
+
 inline bool place_fmt_bar(App* app) {
   Element* el = app->fmt_bar_el.get();
   if (!el || !fmt_bar_should_show(app)) return false;
@@ -1685,17 +1696,11 @@ inline bool place_fmt_bar(App* app) {
   const Rect r = app->ed.selection_bounds();
   if (!link_popover_rect_visible(r, col_h)) return false;
   const f32 bar_w = el->rect.w() > 0.0f ? el->rect.w() : 280.0f;
-  const f32 bar_h = el->rect.h() > 0.0f ? el->rect.h() : 34.0f;
+  const f32 bar_h = el->rect.h() > 0.0f ? el->rect.h() : 38.0f;
   constexpr f32 kPad = 8.0f;
-  constexpr f32 kGap = 6.0f;
   const f32 max_x = col_w > 0.0f ? max(kPad, col_w - bar_w - kPad) : r.x0;
   const f32 x = clamp(r.x0, kPad, max_x);
-  f32 y = r.y0 - bar_h - kGap;
-  if (y < kPad) {
-    const f32 below = r.y1 + kGap;
-    y = (col_h > 0.0f && below + bar_h > col_h - kPad) ? max(kPad, col_h - bar_h - kPad) : below;
-  }
-  y = max(kPad, y);
+  const f32 y = fmt_bar_place_y(r, col_h, bar_h);
   el->set_offset({x, y});
   return true;
 }
@@ -1792,10 +1797,12 @@ inline Node* FloatingFormatBar(const FloatingFormatBarProps& p) {
               ->key((u32)i);
     }
     if (n_items) {
-      const f32 bar_est_y = max(8.0f, sel_r.y0 - 44.0f);
+      const Element* bar_el = app->fmt_bar_el.get();
+      const f32 bar_h = bar_el && bar_el->rect.h() > 0.0f ? bar_el->rect.h() : 38.0f;
+      const f32 bar_y = fmt_bar_place_y(sel_r, col_h, bar_h);
       const f32 est_menu_h = (f32)n_items * 32.0f + 10.0f;
-      const f32 avail_below = col_h > 0.0f ? col_h - (bar_est_y + 38.0f) - 8.0f : est_menu_h;
-      const f32 avail_above = bar_est_y - 8.0f;
+      const f32 avail_below = col_h > 0.0f ? col_h - (bar_y + bar_h) - 8.0f : est_menu_h;
+      const f32 avail_above = bar_y - 8.0f;
       const bool flip_up = col_h > 0.0f && avail_below < est_menu_h && avail_above > avail_below;
       turn_menu = ui::div(flip_up
                               ? Str("absolute bottom-full left-0 z-30 mb-1 flex max-h-[70vh] w-48 flex-col overflow-y-auto "

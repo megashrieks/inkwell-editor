@@ -67,6 +67,7 @@ inline constexpr Str kExportHtmlStyle = R"CSS(:root {
   --mark-bg: #fef08a;
   --mark-fg: #18181b;
   --callout-border: #3b82f6;
+  --callout-danger: #ef4444;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -81,6 +82,7 @@ inline constexpr Str kExportHtmlStyle = R"CSS(:root {
     --mark-bg: rgba(250, 204, 21, 0.3);
     --mark-fg: #f4f4f5;
     --callout-border: #3b82f6;
+    --callout-danger: #f87171;
   }
 }
 *, *::before, *::after { box-sizing: border-box; }
@@ -112,6 +114,7 @@ h5 { margin: 0.75rem 0 0.25rem; font-size: 1rem; font-weight: 600; line-height: 
 h6 { margin: 0.75rem 0 0.25rem; font-size: 0.875rem; font-weight: 600; line-height: 1.4; letter-spacing: 0; color: var(--muted); }
 p { margin: 0 0 0.5rem; }
 strong, b { font-weight: 600; }
+h1 strong, h2 strong, h1 b, h2 b { font-weight: 700; }
 s, del { color: var(--muted); }
 a.ink-link {
   color: var(--accent);
@@ -127,6 +130,12 @@ code.ink-code, :not(pre) > code {
   color: var(--accent);
   font-size: 0.875em;
   font-weight: 500;
+}
+h1 a.ink-link, h2 a.ink-link, h3 a.ink-link, h4 a.ink-link, h5 a.ink-link, h6 a.ink-link,
+th a.ink-link, summary a.ink-link,
+h1 code.ink-code, h2 code.ink-code, h3 code.ink-code, h4 code.ink-code, h5 code.ink-code, h6 code.ink-code,
+th code.ink-code, summary code.ink-code {
+  font-weight: inherit;
 }
 pre {
   margin: 0.375rem 0;
@@ -204,7 +213,7 @@ aside.ink-callout {
   margin: 0.375rem 0;
   padding: 1rem;
   border-radius: 0;
-  border: 1px solid var(--border);
+  border: 1px dashed var(--border);
   border-left: 2px dashed var(--callout-border);
   background: var(--card);
   color: var(--muted);
@@ -216,8 +225,8 @@ aside.ink-callout > :last-child { margin-bottom: 0; }
 aside.ink-callout > p + p { margin-top: 0.375rem; }
 aside.ink-callout[data-callout="info"], aside.ink-callout[data-callout="note"] { --callout-border: #3b82f6; }
 aside.ink-callout[data-callout="tip"], aside.ink-callout[data-callout="success"] { --callout-border: #10b981; }
-aside.ink-callout[data-callout="warning"], aside.ink-callout[data-callout="caution"] { --callout-border: #f59e0b; }
-aside.ink-callout[data-callout="danger"], aside.ink-callout[data-callout="error"] { --callout-border: #dc2626; }
+aside.ink-callout[data-callout="warning"] { --callout-border: #f59e0b; }
+aside.ink-callout[data-callout="danger"], aside.ink-callout[data-callout="error"], aside.ink-callout[data-callout="caution"] { --callout-border: var(--callout-danger); }
 details.ink-toggle {
   margin: 0.25rem 0;
   padding: 0;
