@@ -11252,4 +11252,23 @@ TEST(editor_app_modals_ask_and_drop_open_dismiss_fmt_bar_and_context_menu) {
     EXPECT(f.s.query_by_test_id("editor-context-menu") == nullptr);
   }
 }
+
+TEST(editor_app_bundled_fonts_inter_and_jetbrains_mono) {
+  text::FontCollection* fc = editor_app::create_editor_fonts();
+  REQUIRE(fc != nullptr);
+  EXPECT_EQ(text::fonts_family_name(fc, text::Generic::Sans), "Inter");
+  EXPECT_EQ(text::fonts_family_name(fc, text::Generic::Mono), "JetBrains Mono");
+  const text::Generic families[] = {text::Generic::Sans, text::Generic::Mono};
+  const u16 weights[] = {400, 500, 600, 700};
+  for (text::Generic fam : families) {
+    for (u16 w : weights) {
+      const text::FaceRef ref = text::fonts_match(fc, {fam, w, false});
+      REQUIRE(ref.font != nullptr);
+      EXPECT_EQ(ref.font->weight, w);
+      EXPECT((ref.synth & text::SynthBold) == 0);
+      EXPECT_EQ(ref.synth, text::SynthNone);
+    }
+  }
+  text::fonts_destroy(fc);
+}
 }  // namespace iw::test_editor_app

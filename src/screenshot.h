@@ -20,6 +20,7 @@
 //   /outline   a click on "Dates" in the outline: the view scrolled to it, the entry marked
 //   /popover   800x600: the outline's button opened (below 900 px the outline is a popover)
 #include "editor_app.h"
+#include "editor_fonts.h"
 #include "capture_common.h"
 
 namespace editor_app::shots {
@@ -219,18 +220,15 @@ inline int command(Slice<const char* const> args, String& err, capture::Output s
     err.append("/popover needs a --size below 900 px wide; from 900 px the outline is a column (/outline)");
     return 2;
   }
-#if IW_OS_LINUX
-  // Linux system discovery also scans per-user font directories. Use only a system face.
   struct Fonts {
-    text::FontCollection* collection = text::fonts_create();
+    text::FontCollection* collection = create_editor_fonts();
     ~Fonts() { text::fonts_destroy(collection); }
   } fonts;
-  if (!text::fonts_add(fonts.collection, text::Generic::Sans, false, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")) {
-    err.append("Editor capture requires system DejaVu Sans at /usr/share/fonts/truetype/dejavu");
+  if (!fonts.collection) {
+    err.append("cannot initialize bundled editor fonts");
     return 1;
   }
   o.fonts = fonts.collection;
-#endif
 
   Fixture f(route->name);
   String path("/");
