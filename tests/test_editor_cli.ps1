@@ -91,7 +91,20 @@ try {
         throw 'Editor routes rendered identical images'
     }
 
+    # Debug --palette flag overrides the theme palette for captures and rejects unknown slugs.
+    $goldPng = Join-Path $case 'sample-fathom-gold.png'
+    $null = Invoke-Editor "--screenshot / `"$goldPng`" --size 900x600 --scale 1.25 --palette fathom-gold" 0
+    $goldHash = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($goldPng)))
+    if ($goldHash -eq $hashes[0]) {
+        throw '--palette fathom-gold rendered identically to the default palette'
+    }
+
     $bad = Join-Path $case 'invalid.png'
+    $errorText = Invoke-Editor "--screenshot / `"$bad`" --palette nope" 2
+    if ($errorText -notmatch 'unknown theme palette' -or (Test-Path -LiteralPath $bad)) {
+        throw "Invalid palette check failed: $errorText"
+    }
+
     $errorText = Invoke-Editor "--screenshot `"$case`" `"$bad`"" 2
     if ($errorText -notmatch 'choose /, /dirty, /mention' -or (Test-Path -LiteralPath $bad)) {
         throw "Invalid route check failed: $errorText"
@@ -118,7 +131,7 @@ try {
     }
     [IO.File]::Delete('\\?\' + $long)
 
-    Write-Output 'Debug CLI checks passed: capture guard exits 3; 4 scaled routes repeat deterministically and differ; invalid route, misplaced flag, unwritable target, and > MAX_PATH work.'
+    Write-Output 'Debug CLI checks passed: capture guard exits 3; 4 scaled routes repeat deterministically and differ; --palette fathom-gold differs and invalid palette exits 2; invalid route, misplaced flag, unwritable target, and > MAX_PATH work.'
 } finally {
     $lock.Dispose()
     $sha.Dispose()

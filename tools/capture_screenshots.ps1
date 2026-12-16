@@ -49,7 +49,7 @@ function Format-WinArg([string]$Arg) {
 foreach ($shot in $shots) {
     $outPath = Join-Path $OutDir $shot.File
     $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
-    $argList = @('--screenshot', $shot.Route, $outPath, '--size', '1366x768', '--theme', $shot.Theme)
+    $argList = @('--screenshot', $shot.Route, $outPath, '--size', '1366x768', '--theme', $shot.Theme, '--palette', 'fathom-gold')
     $psi.Arguments = ($argList | ForEach-Object { Format-WinArg $_ }) -join ' '
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true

@@ -1,7 +1,7 @@
 # Verifies that the shipping Release binary (build\release\editor.exe) is strictly lean:
 # - exists, non-empty, no .pdb and no test executable in build\release\
 # - raw binary bytes contain zero debug/dev/bench/capture/test strings
-# - rejects --screenshot, --bench, --plugins, --theme with exit code 2 and clean user diagnostics
+# - rejects --screenshot, --bench, --plugins, --theme, --palette with exit code 2 and clean user diagnostics
 # - accepts --version and --help with exit code 0 and clean user output
 param(
     [string]$Exe = ''
@@ -39,6 +39,7 @@ $forbidden = @(
     '--blocks',
     '--plugins',
     '--theme',
+    '--palette',
     'IW_EDITOR_CAPTURE_ONLY_V1',
     'capture-only',
     'build\debug\',
@@ -132,6 +133,12 @@ try {
         throw "--theme stderr missing clean unknown option message: $($r.Stderr)"
     }
 
+    $r = Invoke-Release @('--palette', 'fathom-gold')
+    if ($r.ExitCode -ne 2) { throw "--palette returned $($r.ExitCode), expected 2" }
+    if ($r.Stderr -notmatch 'unknown option: --palette') {
+        throw "--palette stderr missing clean unknown option message: $($r.Stderr)"
+    }
+
     # --version must exit 0 and print version
     $r = Invoke-Release @('--version')
     if ($r.ExitCode -ne 0) { throw "--version returned $($r.ExitCode), expected 0 (stderr: $($r.Stderr))" }
@@ -139,10 +146,10 @@ try {
         throw "--version output did not contain version: $($r.Stdout)"
     }
 
-    # --help must exit 0 and never mention --screenshot, --bench, --plugins, or --theme
+    # --help must exit 0 and never mention --screenshot, --bench, --plugins, --theme, or --palette
     $r = Invoke-Release @('--help')
     if ($r.ExitCode -ne 0) { throw "--help returned $($r.ExitCode), expected 0 (stderr: $($r.Stderr))" }
-    foreach ($bad in '--screenshot', '--bench', '--plugins', '--theme', 'capture-only') {
+    foreach ($bad in '--screenshot', '--bench', '--plugins', '--theme', '--palette', 'capture-only') {
         if ($r.Stdout -like "*$bad*") {
             throw "--help output leaked forbidden flag $bad"
         }

@@ -18,6 +18,7 @@ struct Options {
   u32 width = 1280, height = 820;
   f32 scale = 1;
   ThemeMode theme = ThemeMode::Light;
+  Str palette;
   Str state, element;
   Array<u32> times;  // empty: settle
   bool fail_on_unknown_classes = true;  // off for captures of classes typed on purpose (the playground's class editor)
@@ -59,6 +60,12 @@ inline bool parse(Options& o, Slice<const char* const> args, String& err) {
       }
     } else if (key == "--theme" && (v == "light" || v == "dark")) {
       o.theme = v == "light" ? ThemeMode::Light : ThemeMode::Dark;
+    } else if (key == "--palette") {
+      if (!theme_find(v)) {
+        err.appendf("--palette '%s': unknown theme palette slug (for example fathom-gold or blue)", v.ptr);
+        return false;
+      }
+      o.palette = v;
     } else if (key == "--element") {
       o.element = v;
     } else if (key == "--state" && (starts_with(v, "hover=") || starts_with(v, "focus=") || starts_with(v, "open=") ||
@@ -85,7 +92,7 @@ inline bool parse(Options& o, Slice<const char* const> args, String& err) {
       }
     } else {
       err.appendf(
-          "invalid %.*s '%s'; options: --size WxH, --scale N, --theme light|dark, "
+          "invalid %.*s '%s'; options: --size WxH, --scale N, --theme light|dark, --palette SLUG, "
           "--state hover=SELECTOR|focus=SELECTOR|open=SELECTOR|right-click=SELECTOR|select=[FROM-TO:]SELECTOR|drag=SELECTOR, "
           "--element SELECTOR, --at MS or --frames MS,MS",
           (int)key.len(), key.ptr, args[i]);
@@ -283,6 +290,7 @@ inline bool render_png(const Options& o, Arena& arena, Slice<const u8>& png, Str
       {.viewport = {(f32)o.width, (f32)o.height}, .scale = o.scale, .pixels = true, .animate = !o.times.empty(),
        .fail_on_unknown_classes = o.fail_on_unknown_classes, .fonts = o.fonts});
   s.on_error = [&err](const char* msg) { err.append(cstr(msg)); };
+  if (const ThemeRow* row = !o.palette.empty() ? theme_find(o.palette) : nullptr) s.rt.theme.set_row(*row);
   s.rt.theme.set_mode(o.theme);
   s.window_frame({.title_bar = platform::TitleBar::Custom, .active = true});
   mount(s);
