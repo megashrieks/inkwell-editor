@@ -266,14 +266,14 @@ inline void recent_menu_label(const Array<String>& recent, usize index, String& 
 
 // A menu's entries. Rendered while the menu is open only, so each opening checks the commands
 // against the state of that moment.
-inline Node* MenuList(Ui& ui, const MenuListProps& p) {
+inline Node* MenuList(const MenuListProps& p) {
   App* app = p.app;
   const model::StateRef state = app->ed.state();
   const Slice<const MenuEntry> entries = menu_entries(p.menu);
   if (!state || !entries.len) return nullptr;
   // A read-only document (or one being read) runs the file commands and Select all only.
   const bool edits = editable(app);
-  Node** kids = ui.alloc<Node*>(entries.len * 2 + 4);
+  Node** kids = ui::alloc<Node*>(entries.len * 2 + 4);
   usize count = 0;
   u8 group = entries[0].group;
   for (const MenuEntry& e : entries) {
@@ -283,33 +283,30 @@ inline Node* MenuList(Ui& ui, const MenuListProps& p) {
       if (p.menu == kFileMenuIndex && group == 0 && app->settings.recent.len) {
         const bool busy = file_busy(app);
         const usize rcount = app->settings.recent.len;
-        Node** rkids = ui.alloc<Node*>(rcount + 2);
+        Node** rkids = ui::alloc<Node*>(rcount + 2);
         usize rk = 0;
         String label;
         for (usize i = 0; i < rcount; ++i) {
           recent_menu_label(app->settings.recent, i, label);
-          rkids[rk++] = MenubarItem(ui,
-                                    MenuItemProps{.disabled = busy,
+          rkids[rk++] = MenubarItem(MenuItemProps{.disabled = busy,
                                                   .on_select =
                                                       [app, i](Event&) {
                                                         app->picked = true;
                                                         open_recent(app, i);
                                                       }},
-                                    ui.str(label.str()));
+                                    ui::str(label.str()));
         }
-        rkids[rk++] = MenubarSeparator(ui, {});
-        rkids[rk++] = MenubarItem(ui,
-                                  MenuItemProps{.on_select =
+        rkids[rk++] = MenubarSeparator({});
+        rkids[rk++] = MenubarItem(MenuItemProps{.on_select =
                                                     [app](Event&) {
                                                       app->picked = true;
                                                       clear_recent_files(app);
                                                     }},
                                   "Clear Recent");
-        kids[count++] = MenubarSub(ui, MenuSubProps{},
-                                   MenubarSubTrigger(ui, MenuSubTriggerProps{.disabled = busy}, "Open Recent"),
-                                   MenubarSubContent(ui, MenuSubContentProps{}, Slice<Node*>{rkids, rk}));
+        kids[count++] = MenubarSub(MenuSubProps{}, MenubarSubTrigger(MenuSubTriggerProps{.disabled = busy}, "Open Recent"),
+                                   MenubarSubContent(MenuSubContentProps{}, Slice<Node*>{rkids, rk}));
       }
-      kids[count++] = MenubarSeparator(ui, {});
+      kids[count++] = MenubarSeparator({});
     }
     group = e.group;
     const bool read_only_ok = p.menu == kFileMenuIndex || e.act == Act::SelectAll ||
@@ -319,11 +316,10 @@ inline Node* MenuList(Ui& ui, const MenuListProps& p) {
     if (e.keys) {
       String text;
       shortcut_text(cstr(e.keys), text);
-      keys = MenubarShortcut(ui, {}, ui.str(text.str()));
+      keys = MenubarShortcut({}, ui::str(text.str()));
     }
     const MenuEntry* entry = &e;
-    kids[count++] = MenubarItem(ui,
-                                MenuItemProps{.disabled = !can,
+    kids[count++] = MenubarItem(MenuItemProps{.disabled = !can,
                                               .on_select =
                                                   [app, entry](Event&) {
                                                     const u32 before_find = app->find_focus;
@@ -337,12 +333,10 @@ inline Node* MenuList(Ui& ui, const MenuListProps& p) {
   }
   if (p.menu == kFileMenuIndex) {
     const bool export_disabled = file_busy(app) || app->exporting > 0;
-    kids[count++] = MenubarSeparator(ui, {});
-    kids[count++] = MenubarSub(ui, MenuSubProps{},
-                               MenubarSubTrigger(ui, MenuSubTriggerProps{.disabled = export_disabled}, "Export"),
-                               MenubarSubContent(ui, MenuSubContentProps{},
-                                                 MenubarItem(ui,
-                                                             MenuItemProps{.disabled = export_disabled,
+    kids[count++] = MenubarSeparator({});
+    kids[count++] = MenubarSub(MenuSubProps{}, MenubarSubTrigger(MenuSubTriggerProps{.disabled = export_disabled}, "Export"),
+                               MenubarSubContent(MenuSubContentProps{},
+                                                 MenubarItem(MenuItemProps{.disabled = export_disabled,
                                                                            .on_select =
                                                                                [app](Event&) {
                                                                                  app->picked = true;
@@ -350,7 +344,7 @@ inline Node* MenuList(Ui& ui, const MenuListProps& p) {
                                                                                }},
                                                              "HTML...")));
   }
-  return ui.fragment(Slice<Node*>{kids, count});
+  return ui::fragment(Slice<Node*>{kids, count});
 }
 
 struct EditorAppProps {
@@ -359,32 +353,32 @@ struct EditorAppProps {
 };
 
 // The banner over the document: the file changed or was deleted on disk, or why it is read-only.
-inline Node* file_banner(Ui& ui, App* app) {
+inline Node* file_banner(App* app) {
   const Str name = name_of(app);
   Node* alert = nullptr;
   if (app->banner == Banner::Changed) {
-    alert = Alert(ui, {}, AlertTitle(ui, {}, ui.fmt("%.*s changed on disk", (int)name.len(), name.ptr)),
-                  AlertDescription(ui, {}, ui.div("flex gap-2",
-                                                  Button(ui, {.variant = ButtonVariant::Outline, .size = ButtonSize::Xs,
-                                                              .on_click = [app] { reload_file(app); }},
-                                                         "Reload")
-                                                      ->test_id("editor-reload"),
-                                                  Button(ui, {.variant = ButtonVariant::Outline, .size = ButtonSize::Xs,
-                                                              .on_click = [app] { keep_mine(app); }},
-                                                         "Keep mine")
-                                                      ->test_id("editor-keep-mine"))));
+    alert = Alert({}, AlertTitle({}, ui::fmt("%.*s changed on disk", (int)name.len(), name.ptr)),
+                  AlertDescription({}, ui::div("flex gap-2",
+                                               Button({.variant = ButtonVariant::Outline, .size = ButtonSize::Xs,
+                                                       .on_click = [app] { reload_file(app); }},
+                                                      "Reload")
+                                                   ->test_id("editor-reload"),
+                                               Button({.variant = ButtonVariant::Outline, .size = ButtonSize::Xs,
+                                                       .on_click = [app] { keep_mine(app); }},
+                                                      "Keep mine")
+                                                   ->test_id("editor-keep-mine"))));
   } else if (app->banner == Banner::Deleted) {
-    alert = Alert(ui, {}, AlertTitle(ui, {}, ui.fmt("%.*s was deleted", (int)name.len(), name.ptr)),
-                  AlertDescription(ui, {}, Button(ui, {.variant = ButtonVariant::Outline, .size = ButtonSize::Xs,
-                                                       .on_click = [app] { save(app); }},
-                                                  "Save")
-                                               ->test_id("editor-save-again")));
+    alert = Alert({}, AlertTitle({}, ui::fmt("%.*s was deleted", (int)name.len(), name.ptr)),
+                  AlertDescription({}, Button({.variant = ButtonVariant::Outline, .size = ButtonSize::Xs,
+                                               .on_click = [app] { save(app); }},
+                                              "Save")
+                                           ->test_id("editor-save-again")));
   } else if (app->read_only.len()) {
-    alert = Alert(ui, {.variant = AlertVariant::Destructive}, AlertTitle(ui, {}, "Read only"),
-                  AlertDescription(ui, {}, ui.str(app->read_only.str())))
+    alert = Alert({.variant = AlertVariant::Destructive}, AlertTitle({}, "Read only"),
+                  AlertDescription({}, ui::str(app->read_only.str())))
                 ->test_id("editor-readonly");
   }
-  return alert ? ui.div("shrink-0 px-4 pt-2", alert)->test_id("editor-banner") : nullptr;
+  return alert ? ui::div("shrink-0 px-4 pt-2", alert)->test_id("editor-banner") : nullptr;
 }
 
 struct WordCountProps {
@@ -394,86 +388,81 @@ struct WordCountProps {
 
 // The document's word count ("1,204 words"), which renders when the count changes (count_bump),
 // not with the window: a key inside a word renders nothing.
-inline Node* WordCount(Ui& ui, const WordCountProps& p) {
+inline Node* WordCount(const WordCountProps& p) {
   App* app = p.app;
-  app->count_tick = ui.use_state<u32>(0);
+  app->count_tick = ui::use_state<u32>(0);
   const model::StateRef state = app->ed.state();
   const Counts* counts = state ? counts_in(*state) : nullptr;
   if (!counts) return nullptr;
   app->count_label.clear();
   append_words(app->count_label, counts->words);
-  return ui.text("shrink-0 tabular-nums", ui.str(app->count_label.str()))->test_id("editor-words");
+  return ui::txt("shrink-0 tabular-nums", ui::str(app->count_label.str()))->test_id("editor-words");
 }
 
 // The status line: the save ("Saving", "Saved", a failure), the word count, then the file's front
 // matter (kept as read, not shown in the document), line ends and byte order mark.
-inline Node* status_line(Ui& ui, App* app, bool dirty) {
+inline Node* status_line(App* app, bool dirty) {
   Str text;
   if (app->loading) text = "Opening";
   else if (app->saving) text = "Saving";
   else if (app->exporting) text = "Exporting";
-  else if (app->status.len()) text = ui.str(app->status.str());
+  else if (app->status.len()) text = ui::str(app->status.str());
   else if (dirty) text = "Unsaved";
   else if (app->on_disk) text = "Saved";
-  return ui
-      .div("flex h-6 shrink-0 items-center gap-3 border-t border-border bg-background px-3 text-xs text-muted-foreground",
-           ui.text("min-w-0 flex-1 truncate", text)->role("status")->test_id("editor-status"),
-           ui.c(WordCount, WordCountProps{.app = app}), app->front.len() ? ui.text("shrink-0", "Front matter") : nullptr,
-           app->crlf ? ui.text("shrink-0", "CRLF") : nullptr, app->bom ? ui.text("shrink-0", "UTF-8 BOM") : nullptr)
+  return ui::div("flex h-6 shrink-0 items-center gap-3 border-t border-border bg-background px-3 text-xs text-muted-foreground",
+                 ui::txt("min-w-0 flex-1 truncate", text)->role("status")->test_id("editor-status"),
+                 ui::component(WordCount, WordCountProps{.app = app}),
+                 app->front.len() ? ui::txt("shrink-0", "Front matter") : nullptr,
+                 app->crlf ? ui::txt("shrink-0", "CRLF") : nullptr, app->bom ? ui::txt("shrink-0", "UTF-8 BOM") : nullptr)
       ->test_id("editor-status-line");
 }
 
 // Unsaved changes: Save, Don't Save or Cancel, before the window closes, a new document or another file.
-inline Node* ask_dialog(Ui& ui, App* app, Document* doc) {
+inline Node* ask_dialog(App* app, Document* doc) {
   const Str name = name_of(app);
-  return AlertDialog(ui,
-                     AlertDialogProps{.open = app->ask != Then::None,
+  return AlertDialog(AlertDialogProps{.open = app->ask != Then::None,
                                       .on_open_change =
                                           [app](bool open) {
                                             if (!open) ask_cancel(app);
                                           }},
                      AlertDialogContent(
-                         ui,
                          AlertDialogContentProps{.on_close_auto_focus =
                                                      [app, doc](Event& e) {
                                                        e.prevent_default();
                                                        // Save may have opened the drop prompt, which has it.
                                                        if (!app->drop_open) focus_document(app, doc, last_input_keyboard(doc));
                                                      }},
-                         AlertDialogHeader(ui, {},
-                                           AlertDialogTitle(ui, DialogTextProps{},
-                                                            ui.fmt("Save changes to %.*s?", (int)name.len(), name.ptr)),
-                                           AlertDialogDescription(ui, DialogTextProps{},
+                         AlertDialogHeader({},
+                                           AlertDialogTitle(DialogTextProps{},
+                                                            ui::fmt("Save changes to %.*s?", (int)name.len(), name.ptr)),
+                                           AlertDialogDescription(DialogTextProps{},
                                                                   "Your changes are lost if you don't save them.")),
                          AlertDialogFooter(
-                             ui, {}, AlertDialogCancel(ui, AlertDialogCancelProps{}, "Cancel"),
-                             AlertDialogAction(ui,
-                                               AlertDialogActionProps{.variant = ButtonVariant::Outline,
+                             {}, AlertDialogCancel(AlertDialogCancelProps{}, "Cancel"),
+                             AlertDialogAction(AlertDialogActionProps{.variant = ButtonVariant::Outline,
                                                                       .on_click = [app](Event&) { ask_discard(app); }},
                                                "Don't Save"),
-                             AlertDialogAction(ui, AlertDialogActionProps{.on_click = [app](Event&) { ask_save(app); }},
+                             AlertDialogAction(AlertDialogActionProps{.on_click = [app](Event&) { ask_save(app); }},
                                                "Save"))));
 }
 
 // A save that drops HTML comments or tags from the file, or writes all of it again: Save or Cancel.
-inline Node* drop_dialog(Ui& ui, App* app, Document* doc) {
+inline Node* drop_dialog(App* app, Document* doc) {
   return AlertDialog(
-      ui,
       AlertDialogProps{.open = app->drop_open,
                        .on_open_change =
                            [app](bool open) {
                              if (!open) drop_cancel(app);
                            }},
-      AlertDialogContent(ui,
-                         AlertDialogContentProps{.on_close_auto_focus =
+      AlertDialogContent(AlertDialogContentProps{.on_close_auto_focus =
                                                      [app, doc](Event& e) {
                                                        e.prevent_default();
                                                        focus_document(app, doc, last_input_keyboard(doc));
                                                      }},
-                         AlertDialogHeader(ui, {}, AlertDialogTitle(ui, DialogTextProps{}, ui.str(app->drop_title.str())),
-                                           AlertDialogDescription(ui, DialogTextProps{}, ui.str(app->drop_text.str()))),
-                         AlertDialogFooter(ui, {}, AlertDialogCancel(ui, AlertDialogCancelProps{}, "Cancel"),
-                                           AlertDialogAction(ui, AlertDialogActionProps{.on_click = [app](Event&) { drop_save(app); }},
+                         AlertDialogHeader({}, AlertDialogTitle(DialogTextProps{}, ui::str(app->drop_title.str())),
+                                           AlertDialogDescription(DialogTextProps{}, ui::str(app->drop_text.str()))),
+                         AlertDialogFooter({}, AlertDialogCancel(AlertDialogCancelProps{}, "Cancel"),
+                                           AlertDialogAction(AlertDialogActionProps{.on_click = [app](Event&) { drop_save(app); }},
                                                              "Save"))));
 }
 
@@ -550,49 +539,49 @@ struct OutlineItemProps {
 // 12 px a level, past the 2 px bar and 8 px of space.
 inline constexpr Str kOutlineIndent[] = {"pl-[10px]", "pl-[22px]", "pl-[34px]", "pl-[46px]", "pl-[58px]", "pl-[70px]"};
 
-inline Node* OutlineItem(Ui& ui, const OutlineItemProps& p) {
+inline Node* OutlineItem(const OutlineItemProps& p) {
   App* app = p.app;
-  Document* doc = ui.document();
+  Document* doc = ui::document();
   const Str state = p.active ? Str("border-primary-text font-medium text-primary-text")
                              : Str("border-border text-muted-foreground hover:bg-primary-text/10 hover:text-primary-text");
   const Str indent = kOutlineIndent[min(p.depth, (u32)IW_COUNT(kOutlineIndent) - 1)];
-  Node* entry = ui.el(Tag::Button,
-                      ui.fmt("flex w-full shrink-0 cursor-pointer rounded-none border-l-2 py-1 pr-2 text-xs leading-5 "
-                             "transition-colors outline-none focus-visible:bg-primary-text/10 "
-                             "focus-visible:text-primary-text %.*s %.*s",
-                             (int)state.len(), state.ptr, (int)indent.len(), indent.ptr),
-                      ui.text("min-w-0 truncate", p.text))
+  Node* entry = ui::el(Tag::Button,
+                       ui::fmt("flex w-full shrink-0 cursor-pointer rounded-none border-l-2 py-1 pr-2 text-xs leading-5 "
+                               "transition-colors outline-none focus-visible:bg-primary-text/10 "
+                               "focus-visible:text-primary-text %.*s %.*s",
+                               (int)state.len(), state.ptr, (int)indent.len(), indent.ptr),
+                       ui::txt("min-w-0 truncate", p.text))
                     ->on_click([app, doc, index = p.index, popover = (u32)p.popover] {
                       if (popover) app->outline_picked = true;
                       outline_go(app, doc, index);
                     });
   if (p.active) entry->aria("current", "location");
-  return p.popover ? PopoverClose(ui, PopoverPartProps{}, entry) : entry;
+  return p.popover ? PopoverClose(PopoverPartProps{}, entry) : entry;
 }
 
 // The entries, in the column or in the popover.
-inline Node* outline_entries(Ui& ui, App* app, const Outline* o, u32 active, bool popover) {
-  Node** kids = ui.alloc<Node*>(o->headings.len);
+inline Node* outline_entries(App* app, const Outline* o, u32 active, bool popover) {
+  Node** kids = ui::alloc<Node*>(o->headings.len);
   HeadingNest nest;
   String& text = app->outline_label;
   for (u32 i = 0; i < o->headings.len; ++i) {
     const model::Node* n = o->headings[i].node.get();
     text.clear();
     n->append_text_content(text);
-    kids[i] = ui.c(OutlineItem, OutlineItemProps{.app = app,
-                                                 .text = text.len() ? ui.str(text.str()) : Str("Untitled"),
-                                                 .index = i,
-                                                 .depth = nest.next(heading_level(n)),
-                                                 .active = (u8)(i == active),
-                                                 .popover = (u8)popover})
+    kids[i] = ui::component(OutlineItem, OutlineItemProps{.app = app,
+                                                          .text = text.len() ? ui::str(text.str()) : Str("Untitled"),
+                                                          .index = i,
+                                                          .depth = nest.next(heading_level(n)),
+                                                          .active = (u8)(i == active),
+                                                          .popover = (u8)popover})
                   ->key(i);
   }
-  return ui.div("pointer-events-auto flex min-h-0 flex-col overflow-y-auto", Slice<Node*>(kids, o->headings.len));
+  return ui::div("pointer-events-auto flex min-h-0 flex-col overflow-y-auto", Slice<Node*>(kids, o->headings.len));
 }
 
-inline Node* outline_title(Ui& ui) {
-  return ui.div("flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-wider text-muted-foreground uppercase",
-                ui.icon("size-3.5", icons::List), "On this page");
+inline Node* outline_title() {
+  return ui::div("flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-wider text-muted-foreground uppercase",
+                 ui::icon("size-3.5", icons::List), "On this page");
 }
 
 // The marked entry of a list stays in view: with 50 headings in a 400 px column, marking Part 40
@@ -619,34 +608,33 @@ struct OutlineAreaProps {
 // The outline over the textbox's right padding (the column is 200 px, 40 px in from the window's
 // right edge), or below 900 px its button there. Nothing without a heading. Its empty space lets
 // presses through to the document.
-inline Node* OutlineArea(Ui& ui, const OutlineAreaProps& p) {
+inline Node* OutlineArea(const OutlineAreaProps& p) {
   App* app = p.app;
-  app->outline_tick = ui.use_state<u32>(0);
-  ui.use_layout_effect([app] { outline_spy(app); }, app->outline_tick.get());
-  const Ref<Element*> list = ui.use_ref<Element*>(nullptr);
+  app->outline_tick = ui::use_state<u32>(0);
+  ui::use_layout_effect([app] { outline_spy(app); }, app->outline_tick.get());
+  const Ref<Element*> list = ui::use_ref<Element*>(nullptr);
   const model::StateRef state = app->ed.state();
   const Outline* o = state ? outline_in(*state) : nullptr;
   const u32 active = o && app->outline_active < o->headings.len ? app->outline_active : kNoHeading;
-  ui.use_layout_effect(
+  ui::use_layout_effect(
       [list, active] {
         Element* const* l = list.ptr();
         reveal_entry(l ? *l : nullptr, active);
       },
       active);
   if (!o || !o->headings.len) return nullptr;
-  Document* doc = ui.document();
+  Document* doc = ui::document();
   Node* column =
-      ui.el(Tag::Nav, "pointer-events-none absolute top-6 right-10 bottom-6 hidden w-[200px] flex-col gap-2 min-[900px]:flex",
-            outline_title(ui), outline_entries(ui, app, o, active, false)->ref(list))
+      ui::el(Tag::Nav, "pointer-events-none absolute top-6 right-10 bottom-6 hidden w-[200px] flex-col gap-2 min-[900px]:flex",
+             outline_title(), outline_entries(app, o, active, false)->ref(list))
           ->aria("label", "On this page")
           ->test_id("editor-outline");
   const ButtonProps open{
       .variant = ButtonVariant::Ghost, .size = ButtonSize::IconXs, .classes = "absolute top-6 right-2 min-[900px]:hidden"};
-  Node* button = Button(ui, open, ui.icon("", icons::List))->aria("label", "On this page")->test_id("editor-outline-button");
+  Node* button = Button(open, ui::icon("", icons::List))->aria("label", "On this page")->test_id("editor-outline-button");
   Node* popover =
-      Popover(ui, PopoverProps{}, PopoverTrigger(ui, PopoverPartProps{}, button),
-              PopoverContent(ui,
-                             PopoverContentProps{.classes = "flex max-h-(--ui-popover-content-available-height) w-60 flex-col p-3",
+      Popover(PopoverProps{}, PopoverTrigger(PopoverPartProps{}, button),
+              PopoverContent(PopoverContentProps{.classes = "flex max-h-(--ui-popover-content-available-height) w-60 flex-col p-3",
                                                  .align = overlay::AnchoredAlign::End,
                                                  .on_close_auto_focus =
                                                      [app, doc](Event& e) {
@@ -655,9 +643,9 @@ inline Node* OutlineArea(Ui& ui, const OutlineAreaProps& p) {
                                                        e.prevent_default();
                                                        focus_document(app, doc, last_input_keyboard(doc));
                                                      }},
-                             ui.el(Tag::Nav, "flex min-h-0 flex-col gap-2", outline_title(ui), outline_entries(ui, app, o, active, true))
+                             ui::el(Tag::Nav, "flex min-h-0 flex-col gap-2", outline_title(), outline_entries(app, o, active, true))
                                  ->aria("label", "On this page")));
-  return ui.fragment(column, popover);
+  return ui::fragment(column, popover);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -723,26 +711,26 @@ inline bool place_suggest_menu(App* app) {
   return anchored;
 }
 
-inline Node* SuggestMenu(Ui& ui, const SuggestMenuProps& p) {
+inline Node* SuggestMenu(const SuggestMenuProps& p) {
   App* app = p.app;
-  app->menu_tick = ui.use_state<u32>(0);
+  app->menu_tick = ui::use_state<u32>(0);
   ++app->menu_work.renders;
   const model::StateRef state = app->ed.state();
   const MenuMatch match = state ? menu_list(app, *state) : MenuMatch();
   menu_show(app, match);
   const MenuKind kind = match.kind;
   // The Pages menu lists the folder as it opens ("[["), not again for its query.
-  ui.use_effect(
+  ui::use_effect(
       [app, pages = (usize)(kind == MenuKind::Pages)] {
         if (pages) pages_start(app);
       },
       (u32)kind);
   const u32 n = (u32)app->menu_list.len;
   const u32 marked = n ? min(app->menu_index, n - 1) : 0;
-  app->menu_el = ui.use_ref<Element*>(nullptr);
-  const Ref<i32> retried_from = ui.use_ref<i32>(-1);
+  app->menu_el = ui::use_ref<Element*>(nullptr);
+  const Ref<i32> retried_from = ui::use_ref<i32>(-1);
   if (kind == MenuKind::None) retried_from.set(-1);
-  ui.use_layout_effect(
+  ui::use_layout_effect(
       [app, retried_from, at = (usize)marked, from = match.from] {
         Element* el = app->menu_el.get();
         reveal_entry(el, (u32)at);
@@ -757,16 +745,16 @@ inline Node* SuggestMenu(Ui& ui, const SuggestMenuProps& p) {
       },
       (u32)kind, match.from, match.to, n, marked, app->menu_tick.get());
   if (kind == MenuKind::None || !n) return nullptr;
-  Node** rows = ui.alloc<Node*>(n);
+  Node** rows = ui::alloc<Node*>(n);
   for (u32 i = 0; i < n; ++i) {
     const MenuItem& item = app->menu_list[i];
     const bool selected = i == marked;
-    rows[i] = ui.div("flex shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1.5 text-sm select-none "
-                     "hover:bg-primary-text/10 hover:text-primary-text "
-                     "aria-selected:bg-primary-text/10 aria-selected:text-primary-text",
-                     ui.icon(selected ? Str("size-4 shrink-0 text-primary-text") : Str("size-4 shrink-0 text-muted-foreground"),
-                             item.icon),
-                     ui.text("min-w-0 truncate", ui.str(item.label)))
+    rows[i] = ui::div("flex shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1.5 text-sm select-none "
+                      "hover:bg-primary-text/10 hover:text-primary-text "
+                      "aria-selected:bg-primary-text/10 aria-selected:text-primary-text",
+                      ui::icon(selected ? Str("size-4 shrink-0 text-primary-text") : Str("size-4 shrink-0 text-muted-foreground"),
+                               item.icon),
+                      ui::txt("min-w-0 truncate", ui::str(item.label)))
                   ->role("option")
                   ->attr("aria-selected", selected ? Str("true") : Str("false"))
                   // The focus stays in the document.
@@ -774,9 +762,9 @@ inline Node* SuggestMenu(Ui& ui, const SuggestMenuProps& p) {
                   ->on_click([app, index = (usize)i] { menu_click(app, (u32)index); })
                   ->key(i);
   }
-  return ui.div("absolute top-0 left-0 z-10 flex max-h-72 w-72 flex-col overflow-y-auto rounded-none border "
-                "border-border bg-popover p-1 text-popover-foreground shadow-lg",
-                Slice<Node*>(rows, n))
+  return ui::div("absolute top-0 left-0 z-10 flex max-h-72 w-72 flex-col overflow-y-auto rounded-none border "
+                 "border-border bg-popover p-1 text-popover-foreground shadow-lg",
+                 Slice<Node*>(rows, n))
       ->role("listbox")
       ->aria("label", kMenuLabels[(u32)kind])
       ->ref(app->menu_el)
@@ -881,13 +869,13 @@ struct FindHighlightsProps {
   bool operator==(const FindHighlightsProps&) const = default;
 };
 
-inline Node* FindHighlights(Ui& ui, const FindHighlightsProps& p) {
+inline Node* FindHighlights(const FindHighlightsProps& p) {
   App* app = p.app;
-  app->find_hl_tick = ui.use_state<u32>(0);
-  const StateHandle<u32> drawn_rev = ui.use_state<u32>(0);
-  const Ref<u32> retried_tick = ui.use_ref<u32>(0);
+  app->find_hl_tick = ui::use_state<u32>(0);
+  const StateHandle<u32> drawn_rev = ui::use_state<u32>(0);
+  const Ref<u32> retried_tick = ui::use_ref<u32>(0);
   const u32 tick = app->find_hl_tick.get();
-  ui.use_layout_effect(
+  ui::use_layout_effect(
       [app, drawn_rev, retried_tick, tick] {
         Array<App::FindHighlightRect> next;
         bool active_missing = false;
@@ -913,7 +901,7 @@ inline Node* FindHighlights(Ui& ui, const FindHighlightsProps& p) {
       tick, p.outline);
   if (!app->find_open || !app->find_hl_rects.len) return nullptr;
   const usize n = app->find_hl_rects.len;
-  Node** rects = ui.alloc<Node*>(n);
+  Node** rects = ui::alloc<Node*>(n);
   for (usize i = 0; i < n; ++i) {
     const App::FindHighlightRect& r = app->find_hl_rects[i];
     const Str cls =
@@ -921,16 +909,16 @@ inline Node* FindHighlights(Ui& ui, const FindHighlightsProps& p) {
                        "bg-amber-500/40 ring-1 ring-amber-600/80 dark:bg-amber-400/35 dark:ring-amber-300/90")
                  : Str("absolute left-[var(--hl-x)] top-[var(--hl-y)] w-[var(--hl-w)] h-[var(--hl-h)] rounded-none "
                        "bg-amber-400/25 dark:bg-amber-300/20");
-    rects[i] = ui.div(cls)
-                   ->var("--hl-x", ui.fmt("%.1fpx", (f64)r.x))
-                   ->var("--hl-y", ui.fmt("%.1fpx", (f64)r.y))
-                   ->var("--hl-w", ui.fmt("%.1fpx", (f64)r.w))
-                   ->var("--hl-h", ui.fmt("%.1fpx", (f64)r.h))
+    rects[i] = ui::div(cls)
+                   ->var("--hl-x", ui::fmt("%.1fpx", (f64)r.x))
+                   ->var("--hl-y", ui::fmt("%.1fpx", (f64)r.y))
+                   ->var("--hl-w", ui::fmt("%.1fpx", (f64)r.w))
+                   ->var("--hl-h", ui::fmt("%.1fpx", (f64)r.h))
                    ->attr("data-active", r.active ? Str("true") : Str("false"))
                    ->test_id(r.active ? Str("editor-find-match-active") : Str("editor-find-match"))
                    ->key(i);
   }
-  return ui.div("pointer-events-none absolute inset-0 z-[5] overflow-hidden", Slice<Node*>(rects, n))
+  return ui::div("pointer-events-none absolute inset-0 z-[5] overflow-hidden", Slice<Node*>(rects, n))
       ->aria("hidden", "true")
       ->test_id("editor-find-highlights");
 }
@@ -950,14 +938,14 @@ struct FindBarProps {
   bool operator==(const FindBarProps&) const = default;
 };
 
-inline Node* FindBar(Ui& ui, const FindBarProps& p) {
+inline Node* FindBar(const FindBarProps& p) {
   App* app = p.app;
-  app->find_tick = ui.use_state<u32>(0);
-  const Ref<Element*> input = ui.use_ref<Element*>(nullptr);
-  const Ref<Element*> replace_input = ui.use_ref<Element*>(nullptr);
-  Document* doc = ui.document();
+  app->find_tick = ui::use_state<u32>(0);
+  const Ref<Element*> input = ui::use_ref<Element*>(nullptr);
+  const Ref<Element*> replace_input = ui::use_ref<Element*>(nullptr);
+  Document* doc = ui::document();
   // Each Mod-f focuses the Find field; Mod-h focuses the Replace field when a query is set.
-  ui.use_layout_effect(
+  ui::use_layout_effect(
       [app, input, replace_input, doc] {
         Element* el = (app->find_focus_replace && app->find_replace_open && replace_input.get()) ? replace_input.get()
                                                                                                  : input.get();
@@ -976,23 +964,21 @@ inline Node* FindBar(Ui& ui, const FindBarProps& p) {
   app->find_shown_on = on;
   app->find_label.clear();
   if (f && f->query.len()) append_find_label(app->find_label, on ? app->find_hit.number : 0, f->matches);
-  const auto button = [&ui](Str label, Str id, IconId icon, Fn<void()> run, bool disabled = false) {
-    return Button(ui,
-                  ButtonProps{.variant = ButtonVariant::Ghost,
+  const auto button = [](Str label, Str id, IconId icon, Fn<void()> run, bool disabled = false) {
+    return Button(ButtonProps{.variant = ButtonVariant::Ghost,
                               .size = ButtonSize::IconXs,
                               .disabled = disabled,
                               .on_click = move(run)},
-                  ui.icon("", icon))
+                  ui::icon("", icon))
         ->aria("label", label)
         ->test_id(id)
         // The focus stays in the field.
         ->on_pointer_down([](Event& e) { e.prevent_default(); });
   };
-  const auto toggle_btn = [&ui](Str label, Str id, bool active, Node* content, Fn<void()> run) {
+  const auto toggle_btn = [](Str label, Str id, bool active, Node* content, Fn<void()> run) {
     const Str cls = active ? Str("bg-primary-text/15 text-primary-text hover:bg-primary-text/20 hover:text-primary-text")
                            : Str("text-muted-foreground");
-    return Button(ui,
-                  ButtonProps{.variant = ButtonVariant::Ghost,
+    return Button(ButtonProps{.variant = ButtonVariant::Ghost,
                               .size = ButtonSize::IconXs,
                               .classes = cls,
                               .on_click = move(run)},
@@ -1006,10 +992,10 @@ inline Node* FindBar(Ui& ui, const FindBarProps& p) {
                             show_replace ? icons::ChevronDown : icons::ChevronRight,
                             [app] { find_toggle_replace(app); }, !can_replace)
                          ->attr("aria-expanded", show_replace ? Str("true") : Str("false"));
-  Node* field = Input(ui, InputProps{.classes = "h-7 w-48 border-border",
-                                     .placeholder = "Find",
-                                     .default_value = ui.str(app->find_query.str()),
-                                     .on_input = [app](Event& e) { find_set_query(app, e.text); }})
+  Node* field = Input(InputProps{.classes = "h-7 w-48 border-border",
+                                 .placeholder = "Find",
+                                 .default_value = ui::str(app->find_query.str()),
+                                 .on_input = [app](Event& e) { find_set_query(app, e.text); }})
                     ->ref(input)
                     ->aria("label", "Find")
                     ->test_id("editor-find-input")
@@ -1025,21 +1011,21 @@ inline Node* FindBar(Ui& ui, const FindBarProps& p) {
                       }
                     });
   Node* case_btn = toggle_btn("Match case", "editor-find-case", app->find_opts.match_case,
-                              ui.icon("", icons::CaseSensitive), [app] {
+                              ui::icon("", icons::CaseSensitive), [app] {
                                 FindOptions o = app->find_opts;
                                 o.match_case = !o.match_case;
                                 find_set_options(app, o);
                               });
   Node* word_btn = toggle_btn("Whole word", "editor-find-word", app->find_opts.whole_word,
-                              ui.text("text-[11px] font-medium leading-none underline underline-offset-2", "ab"),
+                              ui::txt("text-[11px] font-medium leading-none underline underline-offset-2", "ab"),
                               [app] {
                                 FindOptions o = app->find_opts;
                                 o.whole_word = !o.whole_word;
                                 find_set_options(app, o);
                               });
-  Node* find_row = ui.div(
+  Node* find_row = ui::div(
       "flex items-center gap-1", expand_btn, field, case_btn, word_btn,
-      ui.text("min-w-20 px-1 text-xs text-muted-foreground tabular-nums", ui.str(app->find_label.str()))
+      ui::txt("min-w-20 px-1 text-xs text-muted-foreground tabular-nums", ui::str(app->find_label.str()))
           ->role("status")
           ->test_id("editor-find-count"),
       button("Previous match", "editor-find-previous", icons::ChevronUp, [app] { find_go(app, FindStep::Previous); }),
@@ -1050,10 +1036,10 @@ inline Node* FindBar(Ui& ui, const FindBarProps& p) {
       }));
   Node* replace_row = nullptr;
   if (show_replace) {
-    Node* rfield = Input(ui, InputProps{.classes = "h-7 w-48 border-border",
-                                        .placeholder = "Replace",
-                                        .default_value = ui.str(app->find_replace.str()),
-                                        .on_input = [app](Event& e) { find_set_replace(app, e.text); }})
+    Node* rfield = Input(InputProps{.classes = "h-7 w-48 border-border",
+                                    .placeholder = "Replace",
+                                    .default_value = ui::str(app->find_replace.str()),
+                                    .on_input = [app](Event& e) { find_set_replace(app, e.text); }})
                        ->ref(replace_input)
                        ->aria("label", "Replace")
                        ->test_id("editor-replace-input")
@@ -1068,8 +1054,7 @@ inline Node* FindBar(Ui& ui, const FindBarProps& p) {
                            focus_document(app, doc, true);
                          }
                        });
-    Node* replace_one = Button(ui,
-                               ButtonProps{.variant = ButtonVariant::Outline,
+    Node* replace_one = Button(ButtonProps{.variant = ButtonVariant::Outline,
                                            .size = ButtonSize::Xs,
                                            .classes = "h-7 px-2 text-xs",
                                            .disabled = !has_matches,
@@ -1077,8 +1062,7 @@ inline Node* FindBar(Ui& ui, const FindBarProps& p) {
                                "Replace")
                             ->test_id("editor-replace-one")
                             ->on_pointer_down([](Event& e) { e.prevent_default(); });
-    Node* replace_all = Button(ui,
-                               ButtonProps{.variant = ButtonVariant::Outline,
+    Node* replace_all = Button(ButtonProps{.variant = ButtonVariant::Outline,
                                            .size = ButtonSize::Xs,
                                            .classes = "h-7 px-2 text-xs",
                                            .disabled = !has_matches,
@@ -1086,15 +1070,14 @@ inline Node* FindBar(Ui& ui, const FindBarProps& p) {
                                "Replace all")
                             ->test_id("editor-replace-all")
                             ->on_pointer_down([](Event& e) { e.prevent_default(); });
-    replace_row = ui.div("flex items-center gap-1", ui.div("size-6 shrink-0"), rfield, replace_one, replace_all)
+    replace_row = ui::div("flex items-center gap-1", ui::div("size-6 shrink-0"), rfield, replace_one, replace_all)
                       ->test_id("editor-replace-row");
   }
-  return ui
-      .div(p.outline ? Str("absolute top-2 right-10 z-20 flex flex-col gap-1 rounded-none border border-border "
-                           "bg-popover p-1 text-popover-foreground shadow-lg min-[900px]:right-[264px]")
-                     : Str("absolute top-2 right-10 z-20 flex flex-col gap-1 rounded-none border border-border "
-                           "bg-popover p-1 text-popover-foreground shadow-lg"),
-           find_row, replace_row)
+  return ui::div(p.outline ? Str("absolute top-2 right-10 z-20 flex flex-col gap-1 rounded-none border border-border "
+                                 "bg-popover p-1 text-popover-foreground shadow-lg min-[900px]:right-[264px]")
+                           : Str("absolute top-2 right-10 z-20 flex flex-col gap-1 rounded-none border border-border "
+                                 "bg-popover p-1 text-popover-foreground shadow-lg"),
+                 find_row, replace_row)
       ->role("search")
       ->test_id("editor-find")
       ->on(EventType::KeyDown, [app, doc](Event& e) {
@@ -1179,16 +1162,16 @@ inline bool place_link_bar(App* app) {
   return anchored;
 }
 
-inline Node* LinkBar(Ui& ui, const LinkBarProps& p) {
+inline Node* LinkBar(const LinkBarProps& p) {
   App* app = p.app;
-  app->link_tick = ui.use_state<u32>(0);
-  app->link_el = ui.use_ref<Element*>(nullptr);
-  const Ref<Element*> input = ui.use_ref<Element*>(nullptr);
-  const Ref<u32> retried_open = ui.use_ref<u32>(0);
-  Document* doc = ui.document();
+  app->link_tick = ui::use_state<u32>(0);
+  app->link_el = ui::use_ref<Element*>(nullptr);
+  const Ref<Element*> input = ui::use_ref<Element*>(nullptr);
+  const Ref<u32> retried_open = ui::use_ref<u32>(0);
+  Document* doc = ui::document();
   const bool editing = link_editing(app);
   if (!editing) retried_open.set(0);
-  ui.use_layout_effect(
+  ui::use_layout_effect(
       [input, doc] {
         Element* el = input.get();
         if (!el) return;
@@ -1196,7 +1179,7 @@ inline Node* LinkBar(Ui& ui, const LinkBarProps& p) {
         if (doc->text_input) text_field_select(doc->text_input, el, 0, (u32)el->text.len());
       },
       app->link_opens);
-  ui.use_layout_effect(
+  ui::use_layout_effect(
       [app, retried_open, editing, opens = app->link_opens] {
         if (!editing) return;
         Element* el = app->link_el.get();
@@ -1214,18 +1197,18 @@ inline Node* LinkBar(Ui& ui, const LinkBarProps& p) {
   const model::LinkState* ls = model::link_state(*state);
   const model::MarkType* type = state->schema()->mark_type("link");
   const bool linked = type && ls->from < ls->to && state->doc->range_has_mark(ls->from, ls->to, type);
-  Node* field = Input(ui, InputProps{.classes = "h-7 w-72 border-border",
-                                     .placeholder = "Paste or type a link",
-                                     .default_value = ui.str(app->link_text.str()),
-                                     .invalid = app->link_refused,
-                                     .on_input =
-                                         [app](Event& e) {
-                                           app->link_text.clear();
-                                           app->link_text.append(e.text);
-                                           if (!app->link_refused) return;
-                                           app->link_refused = false;
-                                           link_bump(app);
-                                         }})
+  Node* field = Input(InputProps{.classes = "h-7 w-72 border-border",
+                                 .placeholder = "Paste or type a link",
+                                 .default_value = ui::str(app->link_text.str()),
+                                 .invalid = app->link_refused,
+                                 .on_input =
+                                     [app](Event& e) {
+                                       app->link_text.clear();
+                                       app->link_text.append(e.text);
+                                       if (!app->link_refused) return;
+                                       app->link_refused = false;
+                                       link_bump(app);
+                                     }})
                     // A new field for each opening, which starts from the link's href.
                     ->key(app->link_opens)
                     ->ref(input)
@@ -1243,18 +1226,16 @@ inline Node* LinkBar(Ui& ui, const LinkBarProps& p) {
                         focus_document(app, doc, true);
                       }
                     });
-  Node* remove = linked ? Button(ui,
-                                 ButtonProps{.variant = ButtonVariant::Ghost,
+  Node* remove = linked ? Button(ButtonProps{.variant = ButtonVariant::Ghost,
                                              .size = ButtonSize::IconXs,
                                              .on_click = [app, doc] { link_enter(app, doc, Str(), last_input_keyboard(doc)); }},
-                                 ui.icon("", icons::Unlink))
+                                 ui::icon("", icons::Unlink))
                               ->aria("label", "Remove link")
                               ->test_id("editor-link-remove")
                         : nullptr;
-  return ui
-      .div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-none border border-border bg-popover p-1 "
-           "text-popover-foreground shadow-lg",
-           ui.icon("mx-1 size-4 shrink-0 text-muted-foreground", icons::Link), field, remove)
+  return ui::div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-none border border-border bg-popover p-1 "
+                 "text-popover-foreground shadow-lg",
+                 ui::icon("mx-1 size-4 shrink-0 text-muted-foreground", icons::Link), field, remove)
       ->ref(app->link_el)
       ->role("group")
       ->aria("label", "Edit link")
@@ -1357,13 +1338,13 @@ inline void link_popover_copy(App* app, Document* doc) {
   link_pop_bump(app);
 }
 
-inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
+inline Node* LinkPopover(const LinkPopoverProps& p) {
   App* app = p.app;
-  app->link_pop_tick = ui.use_state<u32>(0);
-  app->link_pop_el = ui.use_ref<Element*>(nullptr);
-  app->link_pop_ui = &ui;
-  Document* doc = ui.document();
-  ui.use_effect([app] {
+  app->link_pop_tick = ui::use_state<u32>(0);
+  app->link_pop_el = ui::use_ref<Element*>(nullptr);
+  app->link_pop_ui = &ui::current_ui();
+  Document* doc = ui::document();
+  ui::use_effect([app] {
     return [app] {
       link_pop_clear_timers(app);
       app->link_pop_ui = nullptr;
@@ -1384,9 +1365,9 @@ inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
     app->link_pop_shown = {};
     app->link_pop_inside = false;
   }
-  const Ref<i32> retried_from = ui.use_ref<i32>(-1);
+  const Ref<i32> retried_from = ui::use_ref<i32>(-1);
   if (!active) retried_from.set(-1);
-  ui.use_layout_effect(
+  ui::use_layout_effect(
       [app, retried_from, active, visible, from = pv.from] {
         if (!active) return;
         if (!visible) {
@@ -1423,8 +1404,7 @@ inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
 
     Node* primary_btn = nullptr;
     if (st == PageLinkStatus::Exists) {
-      primary_btn = Button(ui,
-                           ButtonProps{.variant = ButtonVariant::Ghost,
+      primary_btn = Button(ButtonProps{.variant = ButtonVariant::Ghost,
                                        .size = ButtonSize::IconXs,
                                        .classes = "rounded-none",
                                        .on_click =
@@ -1436,13 +1416,12 @@ inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
                                                request_open_path(app, path.str());
                                              }
                                            }},
-                           ui.icon("", icons::ExternalLink))
+                           ui::icon("", icons::ExternalLink))
                         ->aria("label", "Open page")
                         ->test_id("editor-page-link-open")
                         ->on_pointer_down([](Event& e) { e.prevent_default(); });
     } else if (st == PageLinkStatus::Missing) {
-      primary_btn = Button(ui,
-                           ButtonProps{.variant = ButtonVariant::Ghost,
+      primary_btn = Button(ButtonProps{.variant = ButtonVariant::Ghost,
                                        .size = ButtonSize::Xs,
                                        .classes = "h-6 rounded-none px-1.5 text-xs",
                                        .disabled = !can_edit,
@@ -1451,34 +1430,33 @@ inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
                                              link_preview_create_page(app, app->link_pop_shown.from,
                                                                       app->link_pop_shown.href.str());
                                            }},
-                           ui.icon("size-3.5", icons::FilePlus), "Create")
+                           ui::icon("size-3.5", icons::FilePlus), "Create")
                         ->aria("label", "Create page")
                         ->test_id("editor-page-link-create")
                         ->on_pointer_down([](Event& e) { e.prevent_default(); });
     }
-    Node* copy_btn = Button(ui,
-                            ButtonProps{.variant = ButtonVariant::Ghost,
+    Node* copy_btn = Button(ButtonProps{.variant = ButtonVariant::Ghost,
                                         .size = ButtonSize::IconXs,
                                         .classes = "rounded-none",
                                         .on_click = [app, doc] { link_popover_copy(app, doc); }},
-                            ui.icon("", copy_icon))
+                            ui::icon("", copy_icon))
                          ->aria("label", "Copy page link")
                          ->test_id("editor-link-preview-copy")
                          ->on_pointer_down([](Event& e) { e.prevent_default(); });
     Node* note = status_note.len()
-                     ? ui.text(st == PageLinkStatus::InvalidTitle
+                     ? ui::txt(st == PageLinkStatus::InvalidTitle
                                    ? Str("shrink-0 text-[11px] text-destructive")
                                    : Str("shrink-0 text-[11px] text-muted-foreground"),
                                status_note)
                            ->test_id("editor-page-link-status")
                      : nullptr;
-    return ui
-        .div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-none border border-border bg-popover px-1.5 "
-             "py-1 text-popover-foreground shadow-lg",
-             ui.icon("size-3.5 shrink-0 text-muted-foreground",
-                     st == PageLinkStatus::Missing ? icons::FilePlus : icons::FileText),
-             ui.text("max-w-[220px] truncate text-xs text-foreground", ui.str(label))->test_id("editor-link-preview-url"),
-             note, ui.div("mx-0.5 h-4 w-px shrink-0 bg-border"), primary_btn, copy_btn)
+    return ui::div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-none border border-border bg-popover px-1.5 "
+                   "py-1 text-popover-foreground shadow-lg",
+                   ui::icon("size-3.5 shrink-0 text-muted-foreground",
+                            st == PageLinkStatus::Missing ? icons::FilePlus : icons::FileText),
+                   ui::txt("max-w-[220px] truncate text-xs text-foreground", ui::str(label))
+                       ->test_id("editor-link-preview-url"),
+                   note, ui::div("mx-0.5 h-4 w-px shrink-0 bg-border"), primary_btn, copy_btn)
         ->ref(app->link_pop_el)
         ->role("group")
         ->aria("label", "Page link preview")
@@ -1502,27 +1480,24 @@ inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
   }
 
   const bool url_ok = validate_external_url(pv.href.str());
-  Node* open_btn = Button(ui,
-                          ButtonProps{.variant = ButtonVariant::Ghost,
+  Node* open_btn = Button(ButtonProps{.variant = ButtonVariant::Ghost,
                                       .size = ButtonSize::IconXs,
                                       .classes = "rounded-none",
                                       .disabled = !url_ok,
                                       .on_click = [app] { open_external_url(app, app->link_pop_shown.href.str()); }},
-                          ui.icon("", icons::ExternalLink))
+                          ui::icon("", icons::ExternalLink))
                        ->aria("label", "Open link")
                        ->test_id("editor-link-preview-open")
                        ->on_pointer_down([](Event& e) { e.prevent_default(); });
-  Node* copy_btn = Button(ui,
-                          ButtonProps{.variant = ButtonVariant::Ghost,
+  Node* copy_btn = Button(ButtonProps{.variant = ButtonVariant::Ghost,
                                       .size = ButtonSize::IconXs,
                                       .classes = "rounded-none",
                                       .on_click = [app, doc] { link_popover_copy(app, doc); }},
-                          ui.icon("", copy_icon))
+                          ui::icon("", copy_icon))
                        ->aria("label", "Copy link")
                        ->test_id("editor-link-preview-copy")
                        ->on_pointer_down([](Event& e) { e.prevent_default(); });
-  Node* edit_btn = Button(ui,
-                          ButtonProps{.variant = ButtonVariant::Ghost,
+  Node* edit_btn = Button(ButtonProps{.variant = ButtonVariant::Ghost,
                                       .size = ButtonSize::IconXs,
                                       .classes = "rounded-none",
                                       .disabled = !can_edit,
@@ -1531,12 +1506,11 @@ inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
                                             link_preview_edit(app, app->link_pop_shown.from,
                                                               app->link_pop_shown.href.str());
                                           }},
-                          ui.icon("", icons::Pencil))
+                          ui::icon("", icons::Pencil))
                        ->aria("label", "Edit link")
                        ->test_id("editor-link-preview-edit")
                        ->on_pointer_down([](Event& e) { e.prevent_default(); });
-  Node* unlink_btn = Button(ui,
-                            ButtonProps{.variant = ButtonVariant::Ghost,
+  Node* unlink_btn = Button(ButtonProps{.variant = ButtonVariant::Ghost,
                                         .size = ButtonSize::IconXs,
                                         .classes = "rounded-none",
                                         .disabled = !can_edit,
@@ -1546,19 +1520,18 @@ inline Node* LinkPopover(Ui& ui, const LinkPopoverProps& p) {
                                                                       app->link_pop_shown.href.str()))
                                                 focus_document(app, doc, last_input_keyboard(doc));
                                             }},
-                            ui.icon("", icons::Unlink))
+                            ui::icon("", icons::Unlink))
                          ->aria("label", "Unlink")
                          ->test_id("editor-link-preview-unlink")
                          ->on_pointer_down([](Event& e) { e.prevent_default(); });
-  return ui
-      .div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-none border border-border bg-popover px-1.5 "
-           "py-1 text-popover-foreground shadow-lg",
-           ui.icon("size-3.5 shrink-0 text-muted-foreground", icons::Link),
-           ui.text(url_ok ? Str("max-w-[260px] truncate text-xs text-foreground")
-                          : Str("max-w-[260px] truncate text-xs text-destructive"),
-                   ui.str(pv.href.str()))
-               ->test_id("editor-link-preview-url"),
-           ui.div("mx-0.5 h-4 w-px shrink-0 bg-border"), open_btn, copy_btn, edit_btn, unlink_btn)
+  return ui::div("absolute top-0 left-0 z-20 flex items-center gap-1 rounded-none border border-border bg-popover px-1.5 "
+                 "py-1 text-popover-foreground shadow-lg",
+                 ui::icon("size-3.5 shrink-0 text-muted-foreground", icons::Link),
+                 ui::txt(url_ok ? Str("max-w-[260px] truncate text-xs text-foreground")
+                                : Str("max-w-[260px] truncate text-xs text-destructive"),
+                         ui::str(pv.href.str()))
+                     ->test_id("editor-link-preview-url"),
+                 ui::div("mx-0.5 h-4 w-px shrink-0 bg-border"), open_btn, copy_btn, edit_btn, unlink_btn)
       ->ref(app->link_pop_el)
       ->role("group")
       ->aria("label", "Link preview")
@@ -1679,11 +1652,11 @@ inline bool place_fmt_bar(App* app) {
   return true;
 }
 
-inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
+inline Node* FloatingFormatBar(const FloatingFormatBarProps& p) {
   App* app = p.app;
-  app->fmt_bar_tick = ui.use_state<u32>(0);
-  app->fmt_bar_el = ui.use_ref<Element*>(nullptr);
-  Document* doc = ui.document();
+  app->fmt_bar_tick = ui::use_state<u32>(0);
+  app->fmt_bar_el = ui::use_ref<Element*>(nullptr);
+  Document* doc = ui::document();
   const bool want = !p.suppressed && fmt_bar_should_show(app);
   Element* col = app->column.get();
   const f32 col_h = col ? col->rect.h() : 0.0f;
@@ -1692,9 +1665,9 @@ inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
   const model::StateRef state = visible ? app->ed.state() : model::StateRef{};
   const i32 sel_from = state ? state->selection.from() : -1;
   const i32 sel_to = state ? state->selection.to() : -1;
-  const Ref<i32> retried_from = ui.use_ref<i32>(-1);
+  const Ref<i32> retried_from = ui::use_ref<i32>(-1);
   if (!want) retried_from.set(-1);
-  ui.use_layout_effect(
+  ui::use_layout_effect(
       [app, retried_from, want, visible, sel_from] {
         if (!want) return;
         if (!visible) {
@@ -1720,8 +1693,7 @@ inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
     const Str cls = active ? Str("rounded-none bg-primary-text/15 text-primary-text hover:bg-primary-text/20 "
                                  "hover:text-primary-text")
                            : Str("rounded-none text-foreground hover:bg-primary-text/10 hover:text-primary-text");
-    return Button(ui,
-                  ButtonProps{.variant = ButtonVariant::Ghost,
+    return Button(ButtonProps{.variant = ButtonVariant::Ghost,
                               .size = ButtonSize::IconXs,
                               .classes = cls,
                               .on_click =
@@ -1732,7 +1704,7 @@ inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
                                       focus_document(app, doc, false);
                                     }
                                   }},
-                  ui.icon("", icon))
+                  ui::icon("", icon))
         ->aria("label", cstr(label))
         ->attr("aria-pressed", active ? Str("true") : Str("false"))
         ->test_id(cstr(tid))
@@ -1742,7 +1714,7 @@ inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
   Node* turn_menu = nullptr;
   if (app->fmt_turn_open) {
     const Str cur_kind = active_block_kind(*state);
-    Node** items = ui.alloc<Node*>(IW_COUNT(kTurnIntoItems));
+    Node** items = ui::alloc<Node*>(IW_COUNT(kTurnIntoItems));
     usize n_items = 0;
     for (usize i = 0; i < IW_COUNT(kTurnIntoItems); ++i) {
       const TurnIntoItem& it = kTurnIntoItems[i];
@@ -1757,12 +1729,12 @@ inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
       tid.append("editor-fmt-turn-");
       tid.append(cstr(it.kind));
       items[n_items++] =
-          ui.el(Tag::Button, row_cls,
-                ui.icon(active ? Str("size-3.5 shrink-0 text-primary-text") : Str("size-3.5 shrink-0 text-muted-foreground"),
-                        it.icon),
-                ui.text("min-w-0 truncate", cstr(it.label)))
+          ui::el(Tag::Button, row_cls,
+                 ui::icon(active ? Str("size-3.5 shrink-0 text-primary-text") : Str("size-3.5 shrink-0 text-muted-foreground"),
+                          it.icon),
+                 ui::txt("min-w-0 truncate", cstr(it.label)))
               ->role("menuitem")
-              ->test_id(ui.str(tid.str()))
+              ->test_id(ui::str(tid.str()))
               ->on_pointer_down([](Event& e) { e.prevent_default(); })
               ->on_click([app, doc, kind = it.kind] {
                 app->fmt_turn_open = false;
@@ -1773,9 +1745,9 @@ inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
               ->key((u32)i);
     }
     if (n_items) {
-      turn_menu = ui.div("absolute top-full left-0 z-30 mt-1 flex w-44 flex-col rounded-none border border-border "
-                         "bg-popover p-1 text-popover-foreground shadow-lg",
-                         Slice<Node*>(items, n_items))
+      turn_menu = ui::div("absolute top-full left-0 z-30 mt-1 flex w-44 flex-col rounded-none border border-border "
+                          "bg-popover p-1 text-popover-foreground shadow-lg",
+                          Slice<Node*>(items, n_items))
                       ->role("menu")
                       ->aria("label", "Turn into")
                       ->test_id("editor-fmt-turn-menu");
@@ -1783,27 +1755,26 @@ inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
   }
 
   Node* turn_trigger =
-      ui.div("relative flex shrink-0 items-center",
-             Button(ui,
-                    ButtonProps{.variant = ButtonVariant::Ghost,
-                                .size = ButtonSize::Xs,
-                                .classes = app->fmt_turn_open
-                                               ? Str("h-6 gap-1 rounded-none bg-primary-text/15 px-1.5 text-xs "
-                                                     "text-primary-text hover:bg-primary-text/20")
-                                               : Str("h-6 gap-1 rounded-none px-1.5 text-xs text-foreground "
-                                                     "hover:bg-primary-text/10 hover:text-primary-text"),
-                                .on_click =
-                                    [app] {
-                                      app->fmt_turn_open = !app->fmt_turn_open;
-                                      fmt_bar_bump(app);
-                                    }},
-                    ui.text("whitespace-nowrap", ui.str(active_block_label(*state))),
-                    ui.icon("size-3 text-muted-foreground", icons::ChevronDown))
-                 ->aria("label", "Turn into")
-                 ->attr("aria-expanded", app->fmt_turn_open ? Str("true") : Str("false"))
-                 ->test_id("editor-fmt-turn-into")
-                 ->on_pointer_down([](Event& e) { e.prevent_default(); }),
-             turn_menu);
+      ui::div("relative flex shrink-0 items-center",
+              Button(ButtonProps{.variant = ButtonVariant::Ghost,
+                                 .size = ButtonSize::Xs,
+                                 .classes = app->fmt_turn_open
+                                                ? Str("h-6 gap-1 rounded-none bg-primary-text/15 px-1.5 text-xs "
+                                                      "text-primary-text hover:bg-primary-text/20")
+                                                : Str("h-6 gap-1 rounded-none px-1.5 text-xs text-foreground "
+                                                      "hover:bg-primary-text/10 hover:text-primary-text"),
+                                 .on_click =
+                                     [app] {
+                                       app->fmt_turn_open = !app->fmt_turn_open;
+                                       fmt_bar_bump(app);
+                                     }},
+                     ui::txt("whitespace-nowrap", ui::str(active_block_label(*state))),
+                     ui::icon("size-3 text-muted-foreground", icons::ChevronDown))
+                  ->aria("label", "Turn into")
+                  ->attr("aria-expanded", app->fmt_turn_open ? Str("true") : Str("false"))
+                  ->test_id("editor-fmt-turn-into")
+                  ->on_pointer_down([](Event& e) { e.prevent_default(); }),
+              turn_menu);
 
   Node* link_btn = nullptr;
   if (state->config->command("openLinkEditor")) {
@@ -1811,8 +1782,7 @@ inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
     const Str cls = linked ? Str("rounded-none bg-primary-text/15 text-primary-text hover:bg-primary-text/20 "
                                  "hover:text-primary-text")
                            : Str("rounded-none text-foreground hover:bg-primary-text/10 hover:text-primary-text");
-    link_btn = Button(ui,
-                      ButtonProps{.variant = ButtonVariant::Ghost,
+    link_btn = Button(ButtonProps{.variant = ButtonVariant::Ghost,
                                   .size = ButtonSize::IconXs,
                                   .classes = cls,
                                   .on_click =
@@ -1820,22 +1790,21 @@ inline Node* FloatingFormatBar(Ui& ui, const FloatingFormatBarProps& p) {
                                         app->fmt_turn_open = false;
                                         run_named_editor_cmd(app, "openLinkEditor");
                                       }},
-                      ui.icon("", icons::Link))
+                      ui::icon("", icons::Link))
                    ->aria("label", "Link")
                    ->attr("aria-pressed", linked ? Str("true") : Str("false"))
                    ->test_id("editor-fmt-link")
                    ->on_pointer_down([](Event& e) { e.prevent_default(); });
   }
 
-  return ui
-      .div("absolute top-0 left-0 z-20 flex items-center gap-0.5 rounded-none border border-border bg-popover p-1 "
-           "text-popover-foreground shadow-lg",
-           turn_trigger, ui.div("mx-0.5 h-4 w-px shrink-0 bg-border"),
-           fmt_btn("strong", "Bold", "editor-fmt-bold", icons::Bold),
-           fmt_btn("em", "Italic", "editor-fmt-italic", icons::Italic),
-           fmt_btn("code", "Inline code", "editor-fmt-code", icons::Code),
-           fmt_btn("strike", "Strikethrough", "editor-fmt-strike", icons::Strikethrough),
-           fmt_btn("highlight", "Highlight", "editor-fmt-highlight", icons::Highlighter), link_btn)
+  return ui::div("absolute top-0 left-0 z-20 flex items-center gap-0.5 rounded-none border border-border bg-popover p-1 "
+                 "text-popover-foreground shadow-lg",
+                 turn_trigger, ui::div("mx-0.5 h-4 w-px shrink-0 bg-border"),
+                 fmt_btn("strong", "Bold", "editor-fmt-bold", icons::Bold),
+                 fmt_btn("em", "Italic", "editor-fmt-italic", icons::Italic),
+                 fmt_btn("code", "Inline code", "editor-fmt-code", icons::Code),
+                 fmt_btn("strike", "Strikethrough", "editor-fmt-strike", icons::Strikethrough),
+                 fmt_btn("highlight", "Highlight", "editor-fmt-highlight", icons::Highlighter), link_btn)
       ->ref(app->fmt_bar_el)
       ->role("toolbar")
       ->aria("label", "Formatting toolbar")
@@ -1901,13 +1870,13 @@ inline void open_doc_context_menu(App* app, Event& e) {
   link_pop_bump(app);
 }
 
-inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
+inline Node* DocContextMenu(const DocContextMenuProps& p) {
   App* app = p.app;
-  app->ctx_tick = ui.use_state<u32>(0);
-  app->ctx_el = ui.use_ref<Element*>(nullptr);
-  Document* doc = ui.document();
+  app->ctx_tick = ui::use_state<u32>(0);
+  app->ctx_el = ui::use_ref<Element*>(nullptr);
+  Document* doc = ui::document();
   const bool open = !p.suppressed && app->ctx_open && app->ed.alive();
-  ui.use_layout_effect(
+  ui::use_layout_effect(
       [app, open] {
         if (open) place_ctx_menu(app);
       },
@@ -1929,8 +1898,8 @@ inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
                        "text-xs text-muted-foreground opacity-50 outline-none")
                  : Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1 text-left "
                        "text-xs text-popover-foreground outline-none hover:bg-primary-text/10 hover:text-primary-text");
-    Node* n = ui.el(Tag::Button, cls, ui.icon("size-3.5 shrink-0 text-muted-foreground", icon),
-                    ui.text("min-w-0 flex-1 truncate", cstr(label)))
+    Node* n = ui::el(Tag::Button, cls, ui::icon("size-3.5 shrink-0 text-muted-foreground", icon),
+                     ui::txt("min-w-0 flex-1 truncate", cstr(label)))
                   ->role("menuitem")
                   ->test_id(cstr(tid))
                   ->on_pointer_down([](Event& e) { e.prevent_default(); });
@@ -1943,9 +1912,9 @@ inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
     return n;
   };
 
-  auto sep = [&]() -> Node* { return ui.div("my-1 h-px w-full shrink-0 bg-border"); };
+  auto sep = [&]() -> Node* { return ui::div("my-1 h-px w-full shrink-0 bg-border"); };
 
-  Node** rows = ui.alloc<Node*>(32);
+  Node** rows = ui::alloc<Node*>(32);
   usize nr = 0;
 
   rows[nr++] = item_row("Cut", icons::Scissors, !can_edit || !has_sel, "editor-ctx-cut", [app, doc] {
@@ -1976,8 +1945,7 @@ inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
         const bool active = editor_mark_active(*state, cstr(mark_name));
         const Str cls = active ? Str("rounded-none bg-primary-text/15 text-primary-text hover:bg-primary-text/20")
                                : Str("rounded-none text-popover-foreground hover:bg-primary-text/10 hover:text-primary-text");
-        return Button(ui,
-                      ButtonProps{.variant = ButtonVariant::Ghost,
+        return Button(ButtonProps{.variant = ButtonVariant::Ghost,
                                   .size = ButtonSize::IconXs,
                                   .classes = cls,
                                   .on_click =
@@ -1986,13 +1954,13 @@ inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
                                         run_mark_editor_cmd(app, mark_name);
                                         focus_document(app, doc, false);
                                       }},
-                      ui.icon("", icon))
+                      ui::icon("", icon))
             ->aria("label", cstr(label))
             ->attr("aria-pressed", active ? Str("true") : Str("false"))
             ->test_id(cstr(tid))
             ->on_pointer_down([](Event& e) { e.prevent_default(); });
       };
-      Node** fmt_btns = ui.alloc<Node*>(5);
+      Node** fmt_btns = ui::alloc<Node*>(5);
       usize nf = 0;
       auto push_fmt = [&](Node* b) {
         if (b) fmt_btns[nf++] = b;
@@ -2004,7 +1972,7 @@ inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
       push_fmt(mark_btn("highlight", "Highlight", "editor-ctx-highlight", icons::Highlighter));
       if (nf) {
         rows[nr++] = sep();
-        rows[nr++] = ui.div("flex items-center justify-between gap-0.5 px-1 py-0.5", Slice<Node*>(fmt_btns, nf));
+        rows[nr++] = ui::div("flex items-center justify-between gap-0.5 px-1 py-0.5", Slice<Node*>(fmt_btns, nf));
       }
       if (state->config->command("openLinkEditor")) {
         rows[nr++] = sep();
@@ -2044,13 +2012,13 @@ inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
     } else {
       rows[nr++] = sep();
       rows[nr++] =
-          ui.el(Tag::Button,
-                "flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1 text-left text-xs "
-                "text-popover-foreground outline-none hover:bg-primary-text/10 hover:text-primary-text",
-                ui.icon("size-3.5 shrink-0 text-muted-foreground", icons::Pilcrow),
-                ui.text("min-w-0 flex-1 truncate", "Turn into"),
-                ui.icon("size-3 shrink-0 text-muted-foreground",
-                        app->ctx_turn_open ? icons::ChevronDown : icons::ChevronRight))
+          ui::el(Tag::Button,
+                 "flex w-full shrink-0 cursor-default items-center gap-2 rounded-none px-2 py-1 text-left text-xs "
+                 "text-popover-foreground outline-none hover:bg-primary-text/10 hover:text-primary-text",
+                 ui::icon("size-3.5 shrink-0 text-muted-foreground", icons::Pilcrow),
+                 ui::txt("min-w-0 flex-1 truncate", "Turn into"),
+                 ui::icon("size-3 shrink-0 text-muted-foreground",
+                          app->ctx_turn_open ? icons::ChevronDown : icons::ChevronRight))
               ->role("menuitem")
               ->attr("aria-expanded", app->ctx_turn_open ? Str("true") : Str("false"))
               ->test_id("editor-ctx-turn-into")
@@ -2061,7 +2029,7 @@ inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
               });
       if (app->ctx_turn_open) {
         const Str cur_kind = active_block_kind(*state);
-        Node** t_items = ui.alloc<Node*>(IW_COUNT(kTurnIntoItems));
+        Node** t_items = ui::alloc<Node*>(IW_COUNT(kTurnIntoItems));
         usize nt = 0;
         for (usize i = 0; i < IW_COUNT(kTurnIntoItems); ++i) {
           const TurnIntoItem& it = kTurnIntoItems[i];
@@ -2071,17 +2039,17 @@ inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
           tid.append("editor-ctx-turn-");
           tid.append(cstr(it.kind));
           t_items[nt++] =
-              ui.el(Tag::Button,
-                    active ? Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none "
-                                 "bg-primary-text/15 py-1 pr-2 pl-6 text-left text-xs text-primary-text outline-none "
-                                 "hover:bg-primary-text/20")
-                           : Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none py-1 pr-2 pl-6 "
-                                 "text-left text-xs text-popover-foreground outline-none hover:bg-primary-text/10 "
-                                 "hover:text-primary-text"),
-                    ui.icon("size-3.5 shrink-0 text-muted-foreground", it.icon),
-                    ui.text("min-w-0 truncate", cstr(it.label)))
+              ui::el(Tag::Button,
+                     active ? Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none "
+                                  "bg-primary-text/15 py-1 pr-2 pl-6 text-left text-xs text-primary-text outline-none "
+                                  "hover:bg-primary-text/20")
+                            : Str("flex w-full shrink-0 cursor-default items-center gap-2 rounded-none py-1 pr-2 pl-6 "
+                                  "text-left text-xs text-popover-foreground outline-none hover:bg-primary-text/10 "
+                                  "hover:text-primary-text"),
+                     ui::icon("size-3.5 shrink-0 text-muted-foreground", it.icon),
+                     ui::txt("min-w-0 truncate", cstr(it.label)))
                   ->role("menuitem")
-                  ->test_id(ui.str(tid.str()))
+                  ->test_id(ui::str(tid.str()))
                   ->on_pointer_down([](Event& e) { e.prevent_default(); })
                   ->on_click([app, doc, kind = it.kind] {
                     ctx_menu_close(app);
@@ -2090,7 +2058,7 @@ inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
                   })
                   ->key((u32)i);
         }
-        if (nt) rows[nr++] = ui.div("flex flex-col", Slice<Node*>(t_items, nt));
+        if (nt) rows[nr++] = ui::div("flex flex-col", Slice<Node*>(t_items, nt));
       }
       rows[nr++] = item_row("Duplicate block", icons::Copy, false, "editor-ctx-dup-block", [app, doc] {
         ctx_menu_close(app);
@@ -2105,10 +2073,9 @@ inline Node* DocContextMenu(Ui& ui, const DocContextMenuProps& p) {
     }
   }
 
-  return ui
-      .div("absolute top-0 left-0 z-30 flex max-h-[80vh] w-56 flex-col overflow-y-auto rounded-none border "
-           "border-border bg-popover p-1 text-popover-foreground shadow-lg",
-           Slice<Node*>(rows, nr))
+  return ui::div("absolute top-0 left-0 z-30 flex max-h-[80vh] w-56 flex-col overflow-y-auto rounded-none border "
+                 "border-border bg-popover p-1 text-popover-foreground shadow-lg",
+                 Slice<Node*>(rows, nr))
       ->ref(app->ctx_el)
       ->role("menu")
       ->aria("label", "Document context menu")
@@ -2153,12 +2120,12 @@ struct MediaDialogProps {
   bool operator==(const MediaDialogProps&) const = default;
 };
 
-inline Node* MediaDialog(Ui& ui, const MediaDialogProps& p) {
+inline Node* MediaDialog(const MediaDialogProps& p) {
   App* app = p.app;
-  app->media_tick = ui.use_state<u32>(0);
+  app->media_tick = ui::use_state<u32>(0);
   (void)app->media_tick.get();
-  app->media_src_el = ui.use_ref<Element*>(nullptr);
-  Document* doc = ui.document();
+  app->media_src_el = ui::use_ref<Element*>(nullptr);
+  Document* doc = ui::document();
   const bool open = app->media_open != MediaKind::None;
   const bool is_image = app->media_open != MediaKind::Attachment;
   const u32 rev = app->media_field_rev;
@@ -2171,84 +2138,81 @@ inline Node* MediaDialog(Ui& ui, const MediaDialogProps& p) {
   };
   Node* browse_btn =
       app->host.file_dialog
-          ? Button(ui,
-                   ButtonProps{.variant = ButtonVariant::Outline,
+          ? Button(ButtonProps{.variant = ButtonVariant::Outline,
                                .size = ButtonSize::Sm,
                                .disabled = app->dialog,
                                .on_click = [app] { media_browse(app); }},
                    "Browse...")
                 ->test_id("editor-media-browse")
           : nullptr;
-  Node* src_row = ui.div(
+  Node* src_row = ui::div(
       "flex items-center gap-2",
-      Input(ui, InputProps{.classes = "h-8 flex-1 text-xs",
-                           .placeholder = is_image ? Str("Path or image URL (e.g. assets/photo.png)")
-                                                   : Str("File path or URL (e.g. docs/report.pdf)"),
-                           .default_value = ui.str(app->media_src.str()),
-                           .invalid = app->media_error.len() > 0,
-                           .on_input =
-                               [app](Event& e) {
-                                 app->media_src.clear();
-                                 app->media_src.append(e.text);
-                                 app->media_size = -1;
-                                 app->media_mime.clear();
-                                 if (app->media_error.len()) {
-                                   app->media_error.clear();
-                                   media_bump(app);
-                                 }
-                               }})
+      Input(InputProps{.classes = "h-8 flex-1 text-xs",
+                       .placeholder = is_image ? Str("Path or image URL (e.g. assets/photo.png)")
+                                               : Str("File path or URL (e.g. docs/report.pdf)"),
+                       .default_value = ui::str(app->media_src.str()),
+                       .invalid = app->media_error.len() > 0,
+                       .on_input =
+                           [app](Event& e) {
+                             app->media_src.clear();
+                             app->media_src.append(e.text);
+                             app->media_size = -1;
+                             app->media_mime.clear();
+                             if (app->media_error.len()) {
+                               app->media_error.clear();
+                               media_bump(app);
+                             }
+                           }})
           ->ref(app->media_src_el)
           ->key(rev)
           ->aria("label", is_image ? Str("Image path or URL") : Str("Attachment path or URL"))
           ->test_id("editor-media-src")
           ->on(EventType::KeyDown, submit_on_enter),
       browse_btn);
-  Node* alt_row = ui.div(
+  Node* alt_row = ui::div(
       "flex flex-col gap-1",
-      ui.text("text-xs font-medium text-foreground", is_image ? Str("Alt text") : Str("Display name")),
-      Input(ui, InputProps{.classes = "h-8 text-xs",
-                           .placeholder = is_image ? Str("Describe the image for accessibility")
-                                                   : Str("Shown on the attachment card"),
-                           .default_value = ui.str(app->media_alt.str()),
-                           .on_input =
-                               [app](Event& e) {
-                                 app->media_alt.clear();
-                                 app->media_alt.append(e.text);
-                               }})
+      ui::txt("text-xs font-medium text-foreground", is_image ? Str("Alt text") : Str("Display name")),
+      Input(InputProps{.classes = "h-8 text-xs",
+                       .placeholder = is_image ? Str("Describe the image for accessibility")
+                                               : Str("Shown on the attachment card"),
+                       .default_value = ui::str(app->media_alt.str()),
+                       .on_input =
+                           [app](Event& e) {
+                             app->media_alt.clear();
+                             app->media_alt.append(e.text);
+                           }})
           ->key(rev)
           ->aria("label", is_image ? Str("Alt text") : Str("Display name"))
           ->test_id("editor-media-alt")
           ->on(EventType::KeyDown, submit_on_enter));
   Node* cap_row =
       is_image
-          ? ui.div("flex flex-col gap-1",
-                   ui.text("text-xs font-medium text-foreground", "Caption (optional)"),
-                   Input(ui, InputProps{.classes = "h-8 text-xs",
-                                        .placeholder = "Optional caption shown below the image",
-                                        .default_value = ui.str(app->media_caption.str()),
-                                        .on_input =
-                                            [app](Event& e) {
-                                              app->media_caption.clear();
-                                              app->media_caption.append(e.text);
-                                            }})
-                       ->key(rev)
-                       ->aria("label", "Caption")
-                       ->test_id("editor-media-caption")
-                       ->on(EventType::KeyDown, submit_on_enter))
+          ? ui::div("flex flex-col gap-1",
+                    ui::txt("text-xs font-medium text-foreground", "Caption (optional)"),
+                    Input(InputProps{.classes = "h-8 text-xs",
+                                     .placeholder = "Optional caption shown below the image",
+                                     .default_value = ui::str(app->media_caption.str()),
+                                     .on_input =
+                                         [app](Event& e) {
+                                           app->media_caption.clear();
+                                           app->media_caption.append(e.text);
+                                         }})
+                        ->key(rev)
+                        ->aria("label", "Caption")
+                        ->test_id("editor-media-caption")
+                        ->on(EventType::KeyDown, submit_on_enter))
           : nullptr;
   Node* err_row = app->media_error.len()
-                      ? ui.text("text-xs text-destructive", ui.str(app->media_error.str()))
+                      ? ui::txt("text-xs text-destructive", ui::str(app->media_error.str()))
                             ->test_id("editor-media-error")
                       : nullptr;
   return Dialog(
-      ui,
       DialogProps{.open = open,
                   .on_open_change =
                       [app](bool next) {
                         if (!next) media_close(app);
                       }},
       DialogContent(
-          ui,
           DialogContentProps{.classes = "sm:max-w-md",
                              .on_open_auto_focus =
                                  [app, doc](Event& e) {
@@ -2268,36 +2232,32 @@ inline Node* MediaDialog(Ui& ui, const MediaDialogProps& p) {
                                    if (e.target && e.target->text_field() && e.target->text_field()->ime.active)
                                      e.prevent_default();
                                  }},
-          DialogHeader(ui, {},
-                       DialogTitle(ui, DialogTextProps{}, is_image ? Str("Insert Image") : Str("Insert Attachment")),
-                       DialogDescription(ui, DialogTextProps{},
+          DialogHeader({}, DialogTitle(DialogTextProps{}, is_image ? Str("Insert Image") : Str("Insert Attachment")),
+                       DialogDescription(DialogTextProps{},
                                          is_image ? Str("Choose a local image file or enter a relative path or URL.")
                                                   : Str("Choose a file to attach or enter a relative path or URL."))),
-          ui.div("flex flex-col gap-3",
-                 ui.div("flex flex-col gap-1",
-                        ui.text("text-xs font-medium text-foreground", "Path or URL"), src_row),
-                 alt_row, cap_row, err_row)
+          ui::div("flex flex-col gap-3",
+                  ui::div("flex flex-col gap-1", ui::txt("text-xs font-medium text-foreground", "Path or URL"), src_row),
+                  alt_row, cap_row, err_row)
               ->test_id("editor-media-dialog"),
-          DialogFooter(ui, {},
-                       Button(ui,
-                              ButtonProps{.variant = ButtonVariant::Outline,
-                                          .on_click = [app] { media_close(app); }},
+          DialogFooter({},
+                       Button(ButtonProps{.variant = ButtonVariant::Outline, .on_click = [app] { media_close(app); }},
                               "Cancel")
                            ->test_id("editor-media-cancel"),
-                       Button(ui, ButtonProps{.on_click = [app] { media_submit(app); }}, "Insert")
+                       Button(ButtonProps{.on_click = [app] { media_submit(app); }}, "Insert")
                            ->test_id("editor-media-submit"))));
 }
 
-inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
+inline Node* EditorApp(const EditorAppProps& p) {
   App* app = p.app;
-  app->tick = ui.use_state<u32>(0);
-  app->ed = editor::use_editor(ui, [app] { return first_state(app); });
-  app->column = ui.use_ref<Element*>(nullptr);
-  Document* doc = ui.document();
-  ui.use_layout_effect([app, doc] { focus_document(app, doc, false); });
+  app->tick = ui::use_state<u32>(0);
+  app->ed = editor::use_editor([app] { return first_state(app); });
+  app->column = ui::use_ref<Element*>(nullptr);
+  Document* doc = ui::document();
+  ui::use_layout_effect([app, doc] { focus_document(app, doc, false); });
   const bool dirty = is_dirty(app);
   app->shown_dirty = dirty;
-  ui.use_effect([app] { update_title(app); }, dirty, app->name_rev);
+  ui::use_effect([app] { update_title(app); }, dirty, app->name_rev);
 
   // A menu closing after its entry ran gives the focus back to the document, not to its trigger
   // (the unsaved changes dialog, when the entry opened it, takes it instead).
@@ -2312,18 +2272,18 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
       focus_document(app, doc, last_input_keyboard(doc));
   };
   const model::StateRef state = app->ed.state();
-  Node** menus = ui.alloc<Node*>(kMenuCount);
+  Node** menus = ui::alloc<Node*>(kMenuCount);
   usize count = 0;
   for (u32 m = 0; m < kMenuCount; ++m) {
     if (!state || !menu_available(m, *state)) continue;
     const Str name = cstr(kMenuNames[m]);
-    menus[count++] = MenubarMenu(ui, MenubarMenuProps{.value = name}, MenubarTrigger(ui, MenuTriggerProps{}, name),
-                                 MenubarContent(ui, MenubarContentProps{.on = on}, ui.c(MenuList, MenuListProps{.app = app, .menu = m})))
+    menus[count++] = MenubarMenu(MenubarMenuProps{.value = name}, MenubarTrigger(MenuTriggerProps{}, name),
+                                 MenubarContent(MenubarContentProps{.on = on}, ui::component(MenuList, MenuListProps{.app = app, .menu = m})))
                          ->key(name);
   }
-  Node* bar = ui.div("flex shrink-0 items-center",
-                     Menubar(ui, MenubarProps{.classes = "h-8 border-0 bg-transparent p-0 shadow-none"},
-                             Slice<Node*>{menus, count}))
+  Node* bar = ui::div("flex shrink-0 items-center",
+                      Menubar(MenubarProps{.classes = "h-8 border-0 bg-transparent p-0 shadow-none"},
+                              Slice<Node*>{menus, count}))
                   // Escape on a closed menu's trigger: back to the document.
                   ->on(EventType::KeyDown, [app, doc](Event& e) {
                     if (e.prevented || e.mods || e.key != platform::Key::Escape || !e.target) return;
@@ -2332,16 +2292,16 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
                     e.prevent_default();
                     focus_document(app, doc, true);
                   });
-  Node* dot = dirty ? ui.div("size-2 shrink-0 rounded-full bg-primary-text group-data-[active=false]/titlebar:bg-muted-foreground")
+  Node* dot = dirty ? ui::div("size-2 shrink-0 rounded-full bg-primary-text group-data-[active=false]/titlebar:bg-muted-foreground")
                           ->role("img")
                           ->aria("label", "Unsaved changes")
                           ->test_id("editor-dirty")
                     : nullptr;
-  Node* title = ui.div("flex min-w-0 items-center gap-1.5 px-3",
-                       ui.text("min-w-0 shrink truncate text-sm group-data-[active=false]/titlebar:text-muted-foreground",
-                               ui.str(name_of(app)))
-                           ->test_id("editor-title"),
-                       dot);
+  Node* title = ui::div("flex min-w-0 items-center gap-1.5 px-3",
+                        ui::txt("min-w-0 shrink truncate text-sm group-data-[active=false]/titlebar:text-muted-foreground",
+                                ui::str(name_of(app)))
+                            ->test_id("editor-title"),
+                        dot);
   // The textbox spans the window, so a press beside the text lands in the document. Its padding
   // leaves 40 px on each side, and on the right the outline's column too (200 px and a 24 px gap)
   // when the window is at least 900 px wide and the document has a heading: in a 1366 px window
@@ -2351,8 +2311,8 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
   app->shown_outline = outline;
   const Str box = outline ? Str("min-h-0 w-full flex-1 pl-10 pr-10 py-6 outline-none min-[900px]:pr-[264px]")
                           : Str("min-h-0 w-full flex-1 pl-10 pr-10 py-6 outline-none");
-  const Ref<Element*> observed_col = ui.use_ref<Element*>(nullptr);
-  ui.use_layout_effect(
+  const Ref<Element*> observed_col = ui::use_ref<Element*>(nullptr);
+  ui::use_layout_effect(
       [app, observed_col]() -> Fn<void()> {
         Element* col = app->column.get();
         if (observed_col.get() != col) {
@@ -2417,82 +2377,82 @@ inline Node* EditorApp(Ui& ui, const EditorAppProps& p) {
                       .block_text = block_placeholder,
                       .current_block_text = current_block_placeholder,
                       .only_current = false}};
-  app->theme_button = ui.use_ref<Element*>(nullptr);
-  Node* theme_btn = ui.div(
+  app->theme_button = ui::use_ref<Element*>(nullptr);
+  Node* theme_btn = ui::div(
       "flex shrink-0 items-center",
-      Tooltip(ui, TooltipProps{},
-              TooltipTrigger(ui, TooltipTriggerProps{},
-                             ui.el(Tag::Button,
-                                   "me-1 inline-flex size-8 shrink-0 items-center justify-center rounded-none text-muted-foreground "
-                                   "transition-colors outline-none hover:bg-primary-text/10 hover:text-primary-text "
-                                   "active:bg-primary-text/15 focus-visible:ring-1 focus-visible:ring-ring [&_svg]:size-4",
-                                   ui.icon("", icons::Palette))
+      Tooltip(TooltipProps{},
+              TooltipTrigger(TooltipTriggerProps{},
+                             ui::el(Tag::Button,
+                                    "me-1 inline-flex size-8 shrink-0 items-center justify-center rounded-none text-muted-foreground "
+                                    "transition-colors outline-none hover:bg-primary-text/10 hover:text-primary-text "
+                                    "active:bg-primary-text/15 focus-visible:ring-1 focus-visible:ring-ring [&_svg]:size-4",
+                                    ui::icon("", icons::Palette))
                                  ->aria("label", "Theme")
                                  ->test_id("editor-theme-button")
                                  ->on_click([app] { theme_open(app); })),
-              TooltipContent(ui, TooltipContentProps{.side = SideBottom}, ui.el(Tag::P, "", "Theme"))))
+              TooltipContent(TooltipContentProps{.side = SideBottom}, ui::el(Tag::P, "", "Theme"))))
                         ->ref(app->theme_button);
   const bool modal_open =
       app->ask != Then::None || app->drop_open || app->theme_open || app->media_open != MediaKind::None;
   const bool menu_open = state && menu_is_visible(app, *state);
   const bool can_edit_doc = editable(app);
-  return ui
-      .div("flex h-screen flex-col overflow-hidden bg-background text-sm text-foreground",
-           TitleBar(ui, TitleBarProps{.classes = "h-10 gap-1 ps-2"}, bar, ui.div("flex-1"), title, ui.div("flex-1"),
-                    theme_btn),
-           file_banner(ui, app),
-           ui.div("relative flex min-h-0 flex-1 flex-col", editor::editor_view(ui, app->ed, view),
-                  ui.c(FindHighlights, FindHighlightsProps{.app = app, .outline = outline}),
-                  ui.c(OutlineArea, OutlineAreaProps{.app = app}), ui.c(SuggestMenu, SuggestMenuProps{.app = app}),
-                  ui.c(FindBar, FindBarProps{.app = app, .outline = outline}),
-                  ui.c(LinkPopover,
-                       LinkPopoverProps{.app = app, .suppressed = modal_open || app->ctx_open || menu_open}),
-                  ui.c(LinkBar, LinkBarProps{.app = app}),
-                  ui.c(FloatingFormatBar,
-                       FloatingFormatBarProps{.app = app,
-                                              .suppressed = modal_open || !can_edit_doc || app->find_open ||
-                                                            app->ctx_open || menu_open}),
-                  ui.c(DocContextMenu,
-                       DocContextMenuProps{.app = app, .suppressed = modal_open, .read_only = !can_edit_doc}))
-               ->ref(app->column)
-               ->on(EventType::FocusOut,
-                    [app](Event& e) {
-                      if (el_contains(app->column.get(), e.related)) return;
-                      if (app->ctx_open) ctx_menu_close(app);
-                      if (app->fmt_turn_open) {
-                        app->fmt_turn_open = false;
-                        fmt_bar_bump(app);
-                      }
-                    })
-               ->on(EventType::KeyDown,
-                    [app, doc](Event& e) {
-                      if (e.prevented || e.mods || e.key != platform::Key::Escape) return;
-                      if (app->ed.is_composing()) return;
-                      if (e.target && e.target->text_field() && e.target->text_field()->ime.active) return;
-                      if (app->ctx_open) {
-                        e.prevent_default();
-                        ctx_menu_close(app);
-                        focus_document(app, doc, true);
-                      } else if (app->fmt_turn_open) {
-                        e.prevent_default();
-                        app->fmt_turn_open = false;
-                        fmt_bar_bump(app);
-                        focus_document(app, doc, true);
-                      } else if (fmt_bar_should_show(app)) {
-                        const model::StateRef st = app->ed.state();
-                        if (st) {
-                          e.prevent_default();
-                          app->fmt_dismissed_doc = st->doc.get();
-                          app->fmt_dismissed_from = st->selection.from();
-                          app->fmt_dismissed_to = st->selection.to();
-                          fmt_bar_bump(app);
-                          focus_document(app, doc, true);
-                        }
-                      }
-                    }),
-           status_line(ui, app, dirty), ask_dialog(ui, app, doc), drop_dialog(ui, app, doc),
-           ui.c(ThemeDialog, ThemeDialogProps{.app = app}),
-           ui.c(MediaDialog, MediaDialogProps{.app = app}))
+  return ui::div("flex h-screen flex-col overflow-hidden bg-background text-sm text-foreground",
+                 TitleBar(TitleBarProps{.classes = "h-10 gap-1 ps-2"}, bar, ui::div("flex-1"), title, ui::div("flex-1"),
+                          theme_btn),
+                 file_banner(app),
+                 ui::div("relative flex min-h-0 flex-1 flex-col", editor::editor_view(app->ed, view),
+                         ui::component(FindHighlights, FindHighlightsProps{.app = app, .outline = outline}),
+                         ui::component(OutlineArea, OutlineAreaProps{.app = app}),
+                         ui::component(SuggestMenu, SuggestMenuProps{.app = app}),
+                         ui::component(FindBar, FindBarProps{.app = app, .outline = outline}),
+                         ui::component(LinkPopover,
+                                       LinkPopoverProps{.app = app, .suppressed = modal_open || app->ctx_open || menu_open}),
+                         ui::component(LinkBar, LinkBarProps{.app = app}),
+                         ui::component(FloatingFormatBar,
+                                       FloatingFormatBarProps{.app = app,
+                                                              .suppressed = modal_open || !can_edit_doc || app->find_open ||
+                                                                            app->ctx_open || menu_open}),
+                         ui::component(DocContextMenu,
+                                       DocContextMenuProps{.app = app, .suppressed = modal_open, .read_only = !can_edit_doc}))
+                     ->ref(app->column)
+                     ->on(EventType::FocusOut,
+                          [app](Event& e) {
+                            if (el_contains(app->column.get(), e.related)) return;
+                            if (app->ctx_open) ctx_menu_close(app);
+                            if (app->fmt_turn_open) {
+                              app->fmt_turn_open = false;
+                              fmt_bar_bump(app);
+                            }
+                          })
+                     ->on(EventType::KeyDown,
+                          [app, doc](Event& e) {
+                            if (e.prevented || e.mods || e.key != platform::Key::Escape) return;
+                            if (app->ed.is_composing()) return;
+                            if (e.target && e.target->text_field() && e.target->text_field()->ime.active) return;
+                            if (app->ctx_open) {
+                              e.prevent_default();
+                              ctx_menu_close(app);
+                              focus_document(app, doc, true);
+                            } else if (app->fmt_turn_open) {
+                              e.prevent_default();
+                              app->fmt_turn_open = false;
+                              fmt_bar_bump(app);
+                              focus_document(app, doc, true);
+                            } else if (fmt_bar_should_show(app)) {
+                              const model::StateRef st = app->ed.state();
+                              if (st) {
+                                e.prevent_default();
+                                app->fmt_dismissed_doc = st->doc.get();
+                                app->fmt_dismissed_from = st->selection.from();
+                                app->fmt_dismissed_to = st->selection.to();
+                                fmt_bar_bump(app);
+                                focus_document(app, doc, true);
+                              }
+                            }
+                          }),
+                 status_line(app, dirty), ask_dialog(app, doc), drop_dialog(app, doc),
+                 ui::component(ThemeDialog, ThemeDialogProps{.app = app}),
+                 ui::component(MediaDialog, MediaDialogProps{.app = app}))
       // Outside-click dismissal for context menu and formatting toolbar's Turn Into dropdown.
       ->on(
           EventType::PointerDown,

@@ -865,12 +865,12 @@ inline void editor_mark_bind(EditorCore* c, const ui::detail::PaintRef& box, con
 // by translation. The box paints nothing (invisible); the part of its fill inside it shows. A
 // selection rect paints under the block's text, in the selection's color. A plugin's classes
 // (editor_hooks.h) replace the fill's color; another look binds the new mark.
-inline ui::Node* editor_mark(ui::Ui& ui, const EditorMarkProps& p) {
-  const ui::detail::PaintRef box = ui::use_ref(ui);
-  const ui::detail::PaintRef fill = ui::use_ref(ui);
+inline ui::Node* editor_mark(const EditorMarkProps& p) {
+  const ui::detail::PaintRef box = ui::use_ref();
+  const ui::detail::PaintRef fill = ui::use_ref();
   const ui::Ref<EditorCore> core = p.core;
   const u64 at = (u64)p.slot | (u64)p.index << 32 | (u64)p.kind << 48;
-  ui.use_layout_effect(
+  ui::use_layout_effect(
       [core, box, fill, at] {
         if (EditorCore* c = core.ptr()) editor_mark_bind(c, box, fill, at);
       },
@@ -883,9 +883,9 @@ inline ui::Node* editor_mark(ui::Ui& ui, const EditorMarkProps& p) {
   Str ink = rect ? Str("visible h-full w-full bg-(--iw-sel)") : Str("visible h-full w-full bg-foreground");
   if (c && p.look && p.slot < c->slots.len) {
     const Str look = editor_look(c, p.kind, c->slots[p.slot].shown.node.get());
-    if (!look.empty()) ink = ui.fmt("visible h-full w-full %.*s", (int)look.len(), look.ptr);
+    if (!look.empty()) ink = ui::fmt("visible h-full w-full %.*s", (int)look.len(), look.ptr);
   }
-  return ui.div(clip, ui.div(ink)->ref(fill)->aria("hidden", "true"))->ref(box)->aria("hidden", "true");
+  return ui::div(clip, ui::div(ink)->ref(fill)->aria("hidden", "true"))->ref(box)->aria("hidden", "true");
 }
 
 // The owner renders again for marks of other kinds or count. Twice in a frame (it rendered, then
@@ -1534,16 +1534,16 @@ inline void editor_place(EditorCore* c) {
 
 // Mounted after the view's list. Every state change and every owner mount ticks it; it places the
 // marks once per tick (and when the caret width changes), after layout, and renders nothing.
-inline ui::Node* editor_placer(ui::Ui& ui, const EditorPlacerProps& p) {
-  const ui::StateHandle<u32> tick = ui.use_state<u32>(0);
+inline ui::Node* editor_placer(const EditorPlacerProps& p) {
+  const ui::StateHandle<u32> tick = ui::use_state<u32>(0);
   const ui::Ref<EditorCore> core = p.core;
-  ui.use_layout_effect([core, tick] {
+  ui::use_layout_effect([core, tick] {
     return [core, tick] {
       EditorCore* c = core.ptr();
       if (c && editor_same(c->placer, tick)) c->placer = {};
     };
   });
-  ui.use_layout_effect(
+  ui::use_layout_effect(
       [core] {
         if (EditorCore* c = core.ptr()) editor_place(c);
       },
@@ -1553,7 +1553,7 @@ inline ui::Node* editor_placer(ui::Ui& ui, const EditorPlacerProps& p) {
     c->seen_doc_changes = c->doc_changes;
     c->seen_preedit = c->preedit.serial;
   }
-  return ui.fragment();
+  return ui::fragment();
 }
 
 }  // namespace iw::editor::detail
