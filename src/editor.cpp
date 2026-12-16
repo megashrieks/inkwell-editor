@@ -28,6 +28,7 @@
 #include "bench.h"
 #endif
 #include "editor_app.h"
+#include "editor_fonts.h"
 #if IW_DEBUG
 #include "screenshot.h"
 #endif
@@ -428,7 +429,8 @@ int main(int argc, char** argv) {
   title.append(name_of(app));
   title.append(" - Editor");
 
-  ui::AppWindow* win = heap_new<ui::AppWindow>();
+  text::FontCollection* fonts = create_editor_fonts();
+  ui::AppWindow* win = heap_new<ui::AppWindow>(ui::RuntimeOptions{.fonts = fonts});
   win->rt.set_system_theme(pf::system_theme());
   if (app->settings.theme) win->rt.theme.set_row(*app->settings.theme);
   win->rt.theme.set_mode(app->settings.mode);
@@ -533,6 +535,7 @@ int main(int argc, char** argv) {
     }
   }
   heap_delete(win);
+  text::fonts_destroy(fonts);
   heap_delete(app);
 #if IW_DEV
   if (seed.len()) remove_file(seed.str());

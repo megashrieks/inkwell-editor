@@ -154,11 +154,12 @@ do_link() {
 
 if [ -n "$TESTS_ONLY" ]; then
   do_compile src/inkwell_debug.cpp "$OBJ/inkwell_test.o" -I "$INKWELL_ABS/tests" -DIW_EXCLUDE_FS -include test_hooks.h
+  do_compile src/editor_fonts.cpp "$OBJ/editor_fonts.o" --embed-dir="$INKWELL_ABS/tools/docsite/assets/fonts"
   do_compile tests/editor_tests.cpp "$OBJ/editor_tests.o" -I "$INKWELL_ABS/tests"
   if [ -n "$CPU_OBJ" ]; then
-    do_link "$OUT/editor_tests" "$OBJ/editor_tests.o" "$OBJ/inkwell_test.o" "$CPU_OBJ"
+    do_link "$OUT/editor_tests" "$OBJ/editor_tests.o" "$OBJ/editor_fonts.o" "$OBJ/inkwell_test.o" "$CPU_OBJ"
   else
-    do_link "$OUT/editor_tests" "$OBJ/editor_tests.o" "$OBJ/inkwell_test.o"
+    do_link "$OUT/editor_tests" "$OBJ/editor_tests.o" "$OBJ/editor_fonts.o" "$OBJ/inkwell_test.o"
   fi
   "$OUT/editor_tests" "$@"
   exit 0
@@ -171,6 +172,7 @@ else
 fi
 
 do_compile "$INKWELL_TU" "$OBJ/inkwell.o"
+do_compile src/editor_fonts.cpp "$OBJ/editor_fonts.o" --embed-dir="$INKWELL_ABS/tools/docsite/assets/fonts"
 if [ -n "${IW_APP_VERSION:-}" ]; then
   do_compile src/editor.cpp "$OBJ/editor.o" "-DIW_APP_VERSION=\"$IW_APP_VERSION\""
 else
@@ -178,9 +180,9 @@ else
 fi
 
 if [ -n "$CPU_OBJ" ]; then
-  do_link "$OUT/editor" "$OBJ/editor.o" "$OBJ/inkwell.o" "$CPU_OBJ"
+  do_link "$OUT/editor" "$OBJ/editor.o" "$OBJ/editor_fonts.o" "$OBJ/inkwell.o" "$CPU_OBJ"
 else
-  do_link "$OUT/editor" "$OBJ/editor.o" "$OBJ/inkwell.o"
+  do_link "$OUT/editor" "$OBJ/editor.o" "$OBJ/editor_fonts.o" "$OBJ/inkwell.o"
 fi
 
 if [ "$CONFIG" = release ]; then

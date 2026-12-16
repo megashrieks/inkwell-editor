@@ -139,8 +139,9 @@ if not "%CONFIG%"=="release" goto :skip_x86_64_v2
 
 if not defined TESTS_ONLY goto :build_app
 "%CC%" %FLAGS% %INCLUDES% /I "%INKWELL_ABS%\tests" /DIW_EXCLUDE_FS /FI test_hooks.h /c src\inkwell_debug.cpp /Fo"%OBJ%\inkwell_test.obj" || exit /b 1
+"%CC%" %FLAGS% %INCLUDES% "/clang:--embed-dir=%INKWELL_ABS%\tools\docsite\assets\fonts" /c src\editor_fonts.cpp /Fo"%OBJ%\editor_fonts.obj" || exit /b 1
 "%CC%" %FLAGS% %INCLUDES% /I "%INKWELL_ABS%\tests" /c tests\editor_tests.cpp /Fo"%OBJ%\editor_tests.obj" || exit /b 1
-"%CC%" %RTFLAGS% "%OBJ%\editor_tests.obj" "%OBJ%\inkwell_test.obj" /Fe"%OUT%\editor_tests.exe" %LFLAGS% /SUBSYSTEM:CONSOLE user32.lib gdi32.lib dwmapi.lib || exit /b 1
+"%CC%" %RTFLAGS% "%OBJ%\editor_tests.obj" "%OBJ%\editor_fonts.obj" "%OBJ%\inkwell_test.obj" /Fe"%OUT%\editor_tests.exe" %LFLAGS% /SUBSYSTEM:CONSOLE user32.lib gdi32.lib dwmapi.lib || exit /b 1
 "%OUT%\editor_tests.exe"!TEST_ARGS! || exit /b 1
 exit /b 0
 :build_app
@@ -151,8 +152,9 @@ if "%CONFIG%"=="release" (
   set "INKWELL_TU=src\inkwell_debug.cpp"
 )
 "%CC%" %FLAGS% %INCLUDES% /c "%INKWELL_TU%" /Fo"%OBJ%\inkwell.obj" || exit /b 1
+"%CC%" %FLAGS% %INCLUDES% "/clang:--embed-dir=%INKWELL_ABS%\tools\docsite\assets\fonts" /c src\editor_fonts.cpp /Fo"%OBJ%\editor_fonts.obj" || exit /b 1
 "%CC%" %FLAGS% %INCLUDES% %VERSION_DEF% /c src\editor.cpp /Fo"%OBJ%\editor.obj" || exit /b 1
-"%CC%" %RTFLAGS% "%OBJ%\editor.obj" "%OBJ%\inkwell.obj" /Fe"%OUT%\editor.exe" %LFLAGS% %GUI% user32.lib gdi32.lib dwmapi.lib || exit /b 1
+"%CC%" %RTFLAGS% "%OBJ%\editor.obj" "%OBJ%\editor_fonts.obj" "%OBJ%\inkwell.obj" /Fe"%OUT%\editor.exe" %LFLAGS% %GUI% user32.lib gdi32.lib dwmapi.lib || exit /b 1
 for %%f in ("%OUT%\editor.exe") do echo %OUT%\editor.exe: %%~zf bytes
 exit /b 0
 

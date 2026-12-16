@@ -117,7 +117,7 @@ jobs:
           $stage = "build\dist\inkwell-editor-$ver-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item build\release\editor.exe $stage\
-          Copy-Item LICENSE, README.md $stage\
+          Copy-Item LICENSE, FONTS-LICENSE.txt, README.md $stage\
           New-Item -ItemType Directory -Force -Path build\artifacts | Out-Null
           Compress-Archive -Path "$stage\*" -DestinationPath "build\artifacts\inkwell-editor-$ver-windows-x64.zip" -Force
 
@@ -140,7 +140,7 @@ jobs:
           plat="${{ matrix.platform }}"
           stage="build/dist/inkwell-editor-$ver-$plat"
           mkdir -p "$stage" build/artifacts
-          cp build/release/editor LICENSE README.md "$stage/"
+          cp build/release/editor LICENSE FONTS-LICENSE.txt README.md "$stage/"
           tar -czf "build/artifacts/inkwell-editor-$ver-$plat.tar.gz" -C build/dist "inkwell-editor-$ver-$plat"
 
       - name: Upload release archive
